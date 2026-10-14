@@ -2921,9 +2921,10 @@ const LOSS_ITEM: u64 = 48;
 /// index, beside its source rows ([`model::source_rows`]), charged before its worker
 /// returns it (scalable-ingestion plan, "Reservation Model", source and thread rows).
 ///
-/// - **Thread and relationship rows:** its thread's row as `normalize` builds it, with its
-///   entry in the thread map and its slot in the reconciliation input, and its
-///   relationship row when its session metadata names a parent.
+/// - **Thread and relationship rows:** its thread's row as `normalize` builds it, sized
+///   from its strings without building it ([`thread_row_heap`]), with its entry in the
+///   thread map and its slot in the reconciliation input, and its relationship row when
+///   its session metadata names a parent.
 /// - **The session index's reserve:** the thread's session entry and copy, the paths of
 ///   this rollout and of the source its evidence cites, and the relationship's copy.
 /// - **`normalize`'s per-thread entries:** the thread's name in its set of native threads,
@@ -2941,7 +2942,7 @@ fn normalized_rows(source: &ParsedSource, entry: &ManifestEntry) -> Result<u64, 
     let text = allocation(size(thread.len()));
     let own = source.metas.own.as_deref();
     let parent = own.is_some_and(|(meta, _)| meta.parent().is_some());
-    let row = thread_row(thread, thread_identity(thread)?, own).heap();
+    let row = thread_row_heap(thread, &thread_identity(thread)?, own);
     let relationship = size(size_of::<Relationship>());
     let evidence = allocation(size(size_of::<EvidenceRef>()));
     let link = if parent { 3 * relationship + evidence } else { 0 };
@@ -3028,14 +3029,41 @@ fn thread_row(
     }
 }
 
+/// The deep size of the row [`thread_row`] builds for `native` with `identity` and `meta`,
+/// from the lengths of the strings it copies, without building it: the identity, the
+/// native key's one entry, the copied metadata strings, the execution environment and the
+/// one-element evidence vector.
+fn thread_row_heap(
+    native: &str,
+    identity: &StoredIdentity,
+    meta: Option<&(SessionMeta, EvidenceRef)>,
+) -> u64 {
+    use model::{allocation, btree_map, sized_vec};
+    let text = |text: &str| allocation(count(text.len()));
+    let copied = |field: Option<&String>| field.map_or(0, |value| text(value));
+    let string = count(size_of::<String>());
+    let meta = meta.map(|(meta, _)| meta);
+    identity.heap()
+        + btree_map(1, string, string)
+        + text("thread_id")
+        + text(native)
+        + copied(meta.and_then(|meta| meta.source.as_ref()))
+        + copied(meta.and_then(|meta| meta.thread_source.as_ref()))
+        + text("local")
+        + copied(meta.and_then(|meta| meta.project.as_ref()))
+        + if meta.is_some() { sized_vec(1, count(size_of::<EvidenceRef>())) } else { 0 }
+}
+
 /// The modeled heap of building the rollouts' observations (scalable-ingestion plan,
 /// "Phases and Checkpoints"), from exact counts once every worker has joined: the
 /// construction estimate of the model ([`model::construction_estimate`]) over the waiting
 /// rollouts' records and payloads and the observed rollouts' built state; plus, held once,
 /// the rows decoding charged for each rollout's thread and normalization
-/// ([`normalized_rows`]), the per-thread pricing entries and settings snapshots waiting
-/// rollouts will observe, one waiting rollout's observation bases at a time, the bases of
-/// `normalize`'s own maps and vectors, the manifest and the vector of rollouts.
+/// ([`normalized_rows`]), 3 × each row of a worker-observed rollout's diagnostics and gaps
+/// for `normalize`'s doubling vectors, the per-thread pricing entries and settings
+/// snapshots waiting rollouts will observe, one waiting rollout's observation bases at a
+/// time, the bases of `normalize`'s own maps and vectors, the manifest and the vector of
+/// rollouts. [`model::ConstructionCounts::metadata`] stays zero: these terms replace it.
 fn construction_estimate(rollouts: &[DecodedRollout], manifest: &SnapshotManifest) -> u64 {
     let mut counts = model::ConstructionCounts::default();
     let mut held = manifest.entries.heap()
@@ -3095,6 +3123,12 @@ fn construction_estimate(rollouts: &[DecodedRollout], manifest: &SnapshotManifes
                 counts.built_observations += observed.observations.heap()
                     + observed.diagnostics.heap()
                     + observed.gaps.heap();
+                // `normalize` appends the rollout's diagnostics and gaps to its own vectors,
+                // which double while this rollout's are live: 3 × each row. Their heap moves
+                // with the rows.
+                held += 3
+                    * (count(observed.diagnostics.len()) * model::sizes::DIAGNOSTIC
+                        + count(observed.gaps.len()) * count(size_of::<CoverageGap>()));
                 counts.decoded_payload += observed.metas.heap()
                     + observed.root_turns.heap()
                     + observed.file_thread.heap();
@@ -3732,6 +3766,28 @@ mod tests {
     fn decode(decoder: &mut SourceDecoder, line: &str) -> RecordDisposition {
         let evidence = EvidenceRef::new(0, 0, u64::try_from(line.len()).unwrap());
         decoder.decode(&RawRecord { evidence: &evidence, bytes: line.as_bytes(), line: 1 })
+    }
+
+    /// `normalized_rows` sizes a thread row from its strings exactly as the built row's deep
+    /// size, with and without session metadata and its optional strings.
+    #[test]
+    fn a_thread_row_is_sized_without_building_it() {
+        use crate::ledger::admission::deep_size::DeepSize as _;
+        let native = "019f0000-0000-7000-8000-000000000001";
+        let evidence = EvidenceRef::new(3, 10, 20);
+        let full = super::SessionMeta {
+            source: Some("cli".to_owned()),
+            thread_source: Some("subagent-review".to_owned()),
+            project: Some("a-project-name-longer-than-sixteen".to_owned()),
+            ..super::SessionMeta::default()
+        };
+        let empty = super::SessionMeta::default();
+        for meta in [None, Some((empty, evidence)), Some((full, evidence))] {
+            let identity = super::thread_identity(native).unwrap();
+            let sized = super::thread_row_heap(native, &identity, meta.as_ref());
+            let built = super::thread_row(native, identity, meta.as_ref()).heap();
+            assert_eq!(sized, built, "{:?}", meta.as_ref().map(|(meta, _)| &meta.project));
+        }
     }
 
     #[test]
