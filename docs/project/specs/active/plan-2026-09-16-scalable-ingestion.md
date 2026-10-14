@@ -1530,13 +1530,20 @@ Choices made while implementing, where this design left room:
     after, within the line’s own need.
     Each structure’s one-time base is charged at its first push
     (`model::grown_vec_base`).
+  - **One decoding thread** (slice 4’s `sources::parallel`). With one thread,
+    `run_in_parallel` pushes each result into a vector that doubles as results arrive,
+    as a worker’s `done` vector does, instead of an exact-size `collect` that allocated
+    every source’s result slot before the first source was read and charged.
+    `join_copies`, charged per source as it finishes, covers the vector.
+    PROVENANCE.md records the change to this ported file.
   - **Thread rows** (`normalized_rows`), charged to `Sources` before the worker returns
-    a rollout: its thread’s row as `normalize` builds it (now `thread_row`, built once
-    on the worker to size it), its relationship, the session-index reserve (the session
-    entry, the thread’s copy, this rollout’s and its evidence source’s paths, the
-    relationship’s copy), `normalize`’s per-thread map entries and the orphan
-    diagnostic, and the rollout’s share of the source table, the duplicate-location
-    index and its snapshot’s diagnostics and gap.
+    a rollout: its thread’s row as `normalize` builds it, sized from its strings without
+    building it (`thread_row_heap`, which a test checks against the built row’s deep
+    size), its relationship, the session-index reserve (the session entry, the thread’s
+    copy, this rollout’s and its evidence source’s paths, the relationship’s copy),
+    `normalize`’s per-thread map entries and the orphan diagnostic, and the rollout’s
+    share of the source table, the duplicate-location index and its snapshot’s
+    diagnostics and gap.
     A thread several rollouts record is charged per rollout.
   - **Observation.** A rollout observed on its worker charges its thread name, its own
     observation vectors (`source_observations`) and `charges::OBSERVE_BASES`: the
@@ -1556,7 +1563,10 @@ Choices made while implementing, where this design left room:
     (`charges::NORMALIZE_BASES`), the manifest and the rollout vector.
     It also replaces the charge for shared versions, since the source rows are built
     only after reconciliation.
-    `ConstructionCounts::metadata` is unused for Codex.
+    `ConstructionCounts::metadata` stays zero for Codex, whose own terms replace it:
+    `normalize` appends each worker-observed rollout’s diagnostics and gaps to its own
+    vectors, which double while the rollout’s are live, so they are held at 3 × their
+    rows (their heap moves with the rows).
     `normalize` now frees its per-thread maps before reconciliation, which changes no
     output, so only the input, the manifest and the dialect versions stay through it.
   - **Reconciliation** runs through `Decoding::reconcile`, whose stage callback
@@ -1569,9 +1579,12 @@ Choices made while implementing, where this design left room:
     finalize push that counts cannot predict: the diagnostics reconciliation raises, a
     split key’s candidate structures, an ambiguous request’s owners, and the request
     vector’s growth past its presized capacity.
-    Each group’s pushes are reported once its requests are built, before the next group,
-    and charged there; `kept` pushes stay until the ledger is finalized, so later
-    checkpoints carry them.
+    The request vector’s growth past its presized capacity is reported before the part
+    that needs it is pushed, so it is charged before the vector reallocates.
+    A group’s other pushes, its diagnostics, candidate structures and ambiguous owners,
+    are reported once its requests are built, before the next group, so live heap can
+    pass their charge by at most one group’s pushes; `kept` pushes stay until the ledger
+    is finalized, so later checkpoints carry them.
     A refusal returns the new `ReconcileError::Admission`, which `AdapterError` converts
     to the capacity error.
     `ReconcileCounts::of` moved from the harness into the model.
@@ -1584,34 +1597,73 @@ Choices made while implementing, where this design left room:
     per Codex rollout its own paths, which its locator thread matches; and each
     relationship’s copy at 4 × its row plus its heap.
     Slice 7’s session-index checkpoint replaces the reserve.
-  - **Harness.** `MemoryAdmission::with_heap_mirror` stores every new `E` and whether
-    workers are decoding in a `HeapMirror` the counting allocator reads.
-    The harness ingests every Codex fixture and generated home under an unlimited ledger
-    with `b` = 0 and the discovery held (`codex_rollout::discovery_heap`, which includes
-    the thread-ID map built from the locators), and fails when live heap above the level
-    before discovery passes `E` at any allocation, plus, while workers decode, the
-    slots’ Rust heap; 1 KiB covers the ledger’s own copy of its holds at each
-    transition. All pass at one and eight workers; on the generated homes of 5,400
-    records the peak is 34% of the largest `E` with a new snapshot on every count and
-    55% with one every 50. Scaling records and κ, or the construction estimate, down by
-    1,000 fails both bounds.
+  - **Harness.** `MemoryAdmission::with_heap_mirror` stores every new `E`, and the
+    phase, in a `HeapMirror` the counting allocator reads; both are hidden harness
+    hooks. The harness ingests every Codex fixture and generated home under an unlimited
+    ledger with `b` = 0 and the discovery held (`codex_rollout::discovery_heap`, which
+    includes the thread-ID map built from the locators), and fails when live heap above
+    the level before discovery passes `E` at any allocation, plus, while workers decode,
+    the slots’ Rust heap; 1 KiB covers the ledger’s own copy of its holds at each
+    transition. It reports each phase’s closest approach, the least `E` exceeded live
+    heap by. Round-1 review A of PR #40 found the fixtures and the homes of up to 9
+    rollouts too small for the bound to see a missing charge, and two real excesses (the
+    one-thread read and the destination copies above), so five generated homes now make
+    one family of charges dominant, each with a largest `E` of at least 10 × the slot
+    term at one worker (33–102 ×): 2,000 small rollouts with two token counts and with
+    none, 4 worker-observed rollouts with 2,000 estimate diagnostics each, 4 rollouts of
+    500 turns with 2,048 B model names and turn IDs, and 4 rollouts of 2,000 usage-free
+    snapshots. Everything passes at one and eight workers.
+    Restoring the presized one-thread `collect` fails the decode bound on the small
+    rollouts by 1,254,243 B, and dropping the destination copies fails the later bound
+    on the estimates by 103,211 B.
+  - **Mutations.** Each of the review’s single-family drops was rerun against the
+    harness and the admission tests.
+    The harness fails without decode’s payloads (by 4,449,913 B on the long strings) and
+    without the thread rows held at construction (2,550,639 B on the small rollouts).
+    The decode pins below fail without decode’s thread rows, its observation charge, its
+    limit rows, observation’s diagnostic charges or its extra limit rows; the
+    decode-dominance test also fails without the payloads, the thread rows, the
+    observation charge or the limit rows.
+    A unit test fails when `Decoding::reconcile` charges no push.
+    Two remain undetected, covered by slack: reconciliation’s `held` (the manifest and
+    versions beside the input; 2,288,016 B of manifest on the 2,000 small rollouts,
+    against a grouping closest approach of 7,036,624 B) and `after` (the source rows
+    built at finalize; 2,464,016 B against 10,187,104 B). Both phases’ estimates charge
+    threads, relationships and the source table at 3 × for thread reconciliation, which
+    these corpora never use in full.
   - **Tests.** A committed Codex ingest holds exactly its `Retained` total with no
-    discovery hold or slot left; at the threshold `T` computed from a successful run’s
-    largest heap term the ledger is the unlimited one’s, and `T` − 1 refuses with one
-    identical error at one and eight workers; a budget of one slot refuses while
-    reading, with no estimate.
+    discovery hold or slot left.
+    At the threshold `T` computed from a successful run’s largest heap term the ledger
+    is the unlimited one’s, and `T` − 1 refuses while decoding with one identical error
+    at one and eight workers, in this process and in fresh processes of the test binary,
+    whose intern tables start cold.
+    A 4 KiB slot gives eight slots at both budgets, so eight threads decode, charge and
+    intern concurrently (`Decoding::threads`), on 16 rollouts of usage records whose
+    largest `E` falls in decode.
+    A budget of one real slot and the work order refuses while reading, with no
+    estimate. Decode pins: after an unlimited ingest of every Codex fixture and four
+    generated homes, `Records` equals each decoded record and its vector’s base, `Kappa`
+    covers κ per observation and, where workers observe every rollout, more, `Limits`
+    covers a row per limit observation, `Payloads` covers each estimate diagnostic, and
+    `Sources` covers the retained threads and relationships beyond the manifest and
+    source rows. Decode dominance: with no slot charge, plain homes refuse one byte below
+    their threshold while decoding.
+    In fresh processes, the bytes the name, overflow and pricing tables gain equal what
+    the ledger charges to `Interns`, at one and eight workers, so an unscoped intern
+    fails a test. The index reserve covers the session index built from each Codex
+    fixture and two generated homes.
     A history with a new snapshot on every count and a model per turn refuses at the
     budget its plain twin needs, whose row-shell count admits every request, and padding
     skipped content changes no charge.
-    Thresholds also hold in fresh processes of the test binary, whose intern tables
-    start cold, at one and eight workers across repeated runs; the CLI stays unlimited
-    until slice 7, which moves them to the binary.
+    The CLI stays unlimited until slice 7, which moves the threshold tests to the
+    binary.
 
 - **Left to later slices.** Slice 6: the same for Claude, including its thread graph,
   which uses `with_capacity` and removes entries, so it is charged by capacity and by
-  cumulative inserts. Slice 7: the statistics line from `PhaseEstimate`, the discovery
-  and coordinating holds (`COORDINATING_CACHES`, `uro-2hzh`), and the session-index
-  checkpoint, which replaces the index reserve.
+  cumulative inserts, and the cold-intern equality test for Claude.
+  Slice 7: the statistics line from `PhaseEstimate`, the discovery and coordinating
+  holds (`COORDINATING_CACHES`, `uro-2hzh`), and the session-index checkpoint, which
+  replaces the index reserve.
   Slice 8: per-allocator `F` and `H`, with `F` measured on Linux directly, and the query
   constants from the calibration matrix.
 
