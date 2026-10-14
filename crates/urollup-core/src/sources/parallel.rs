@@ -230,7 +230,15 @@ where
 {
     let worker_count = workers.get().min(items.len());
     if worker_count <= 1 {
-        return Ok(items.iter().enumerate().map(|(index, item)| read(index, item)).collect());
+        // Pushed one at a time, so the vector doubles as results arrive, as a worker's
+        // `done` vector does. An exact-size `collect` would allocate every item's slot
+        // before the first is read, while admission charges each item's share as it
+        // finishes (the admission model's `join_copies`).
+        let mut results = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            results.push(read(index, item));
+        }
+        return Ok(results);
     }
     let weights: Vec<u64> = items.iter().map(weight).collect();
     let order = heaviest_first(&weights);
