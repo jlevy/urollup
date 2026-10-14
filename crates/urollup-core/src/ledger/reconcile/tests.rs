@@ -230,6 +230,60 @@ fn codes(ledger: &super::Ledger) -> Vec<DiagnosticCode> {
     ledger.diagnostics.iter().map(|d| d.code).collect()
 }
 
+/// Observations whose reconciliation pushes state its counts cannot predict: a
+/// conflicting re-read, a key split by conflicting sessions, and an ambiguous owner.
+fn pushing_input() -> ReconcileInput {
+    let mut reread = observed(0, 10, "msg_reread", 7);
+    let mut changed = reread.clone();
+    changed.usage = Some(usage(100, 8));
+    reread.owner = OwnerEvidence::Proven(thread("t1"));
+    let mut split_a = observed(1, 10, "msg_split", 3);
+    split_a.invariants.push(("session", "s-a".into()));
+    let mut split_b = observed(2, 10, "msg_split", 3);
+    split_b.invariants.push(("session", "s-b".into()));
+    let mut owned_a = observed(3, 10, "msg_owned", 1);
+    owned_a.owner = OwnerEvidence::Proven(thread("t2"));
+    let owned_b = observed(4, 10, "msg_owned", 1);
+    ReconcileInput {
+        requests: vec![reread, changed, split_a, split_b, owned_a, owned_b],
+        source_table: test_sources(),
+        ..ReconcileInput::default()
+    }
+}
+
+/// An adapter's reconciliation charges, component by component, exactly what the stages
+/// report pushing: `Decoding::reconcile` passes every push to its ledger.
+#[test]
+fn decoding_charges_every_push_reconciliation_reports() {
+    use std::num::NonZeroUsize;
+
+    use crate::adapters::Decoding;
+    use crate::ledger::admission::{Component, MemoryAdmission};
+    use crate::selection::Agent;
+    let capacity = crate::ledger::capacity::ObservationCapacity::from_rows(usize::MAX);
+    let mut reported = Vec::new();
+    reconcile_with_stages(pushing_input(), &LatestRevision, &capacity, &mut |stage| {
+        if let ReconcileStage::Pushed { component, bytes, .. } = stage {
+            reported.push((component, bytes));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(!reported.is_empty());
+    let admission = MemoryAdmission::unlimited();
+    let workers = NonZeroUsize::new(1).unwrap();
+    let decoding = Decoding { admission: &admission, workers, slot: 0 };
+    decoding.reconcile(Agent::Claude, pushing_input(), &LatestRevision, 0, 0).unwrap();
+    for component in Component::ALL {
+        let pushed: u64 = reported
+            .iter()
+            .filter(|(pushed, _)| *pushed == component)
+            .map(|(_, bytes)| bytes)
+            .sum();
+        assert_eq!(admission.charged_by(component), pushed, "{component:?}");
+    }
+}
+
 /// Reconciliation reports what it pushes beyond its counts at the stage where it pushes it:
 /// a conflicting re-read's diagnostic before `Canonical`, then each group's diagnostics, its
 /// split key's candidate structures and its ambiguous owners, and the unresolved candidate's
@@ -239,24 +293,7 @@ fn codes(ledger: &super::Ledger) -> Vec<DiagnosticCode> {
 fn pushed_state_is_reported_where_it_is_pushed_and_a_refused_push_stops() {
     use crate::ledger::admission::{CapacityError, Component, Phase, model};
     use crate::selection::Agent;
-    let input = || {
-        let mut reread = observed(0, 10, "msg_reread", 7);
-        let mut changed = reread.clone();
-        changed.usage = Some(usage(100, 8));
-        reread.owner = OwnerEvidence::Proven(thread("t1"));
-        let mut split_a = observed(1, 10, "msg_split", 3);
-        split_a.invariants.push(("session", "s-a".into()));
-        let mut split_b = observed(2, 10, "msg_split", 3);
-        split_b.invariants.push(("session", "s-b".into()));
-        let mut owned_a = observed(3, 10, "msg_owned", 1);
-        owned_a.owner = OwnerEvidence::Proven(thread("t2"));
-        let owned_b = observed(4, 10, "msg_owned", 1);
-        ReconcileInput {
-            requests: vec![reread, changed, split_a, split_b, owned_a, owned_b],
-            source_table: test_sources(),
-            ..ReconcileInput::default()
-        }
-    };
+    let input = pushing_input;
     let capacity = crate::ledger::capacity::ObservationCapacity::from_rows(usize::MAX);
     let mut seen = Vec::new();
     let ledger = reconcile_with_stages(input(), &LatestRevision, &capacity, &mut |stage| {
@@ -326,6 +363,68 @@ fn pushed_state_is_reported_where_it_is_pushed_and_a_refused_push_stops() {
     });
     assert_eq!(result, Err(refusal));
     assert!(!after.contains(&ReconcileStage::Requests), "{after:?}");
+}
+
+/// A split part past the request vector's presized capacity reports the vector's growth
+/// before it is pushed: with one linked set presized for one request, the growth is the
+/// first push after `Order`, ahead of the split key's diagnostic and structures, which
+/// follow its group, and refusing it stops reconciliation there, before any other push.
+#[test]
+fn request_growth_is_reported_before_the_part_that_needs_it_is_pushed() {
+    use crate::ledger::admission::{CapacityError, Component, Phase, model};
+    use crate::selection::Agent;
+    let input = || {
+        let mut split_a = observed(1, 10, "msg_split", 3);
+        split_a.invariants.push(("session", "s-a".into()));
+        let mut split_b = observed(2, 10, "msg_split", 3);
+        split_b.invariants.push(("session", "s-b".into()));
+        ReconcileInput {
+            requests: vec![split_a, split_b],
+            source_table: test_sources(),
+            ..ReconcileInput::default()
+        }
+    };
+    let capacity = crate::ledger::capacity::ObservationCapacity::from_rows(usize::MAX);
+    let mut seen = Vec::new();
+    let ledger = reconcile_with_stages(input(), &LatestRevision, &capacity, &mut |stage| {
+        seen.push(stage);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ledger.requests.len(), 2);
+    let order = seen
+        .iter()
+        .position(|stage| matches!(stage, ReconcileStage::Order { sets: 1, .. }))
+        .unwrap();
+    let growth = model::split_growth(2);
+    assert_eq!(
+        seen[order + 1],
+        ReconcileStage::Pushed { component: Component::Kappa, bytes: growth, kept: false },
+        "{seen:?}"
+    );
+    let structures = ReconcileStage::Pushed {
+        component: Component::Kappa,
+        bytes: model::conflicting_key(2),
+        kept: true,
+    };
+    assert!(seen[order + 2..].contains(&structures), "{seen:?}");
+
+    let refusal = ReconcileError::Admission(CapacityError::Memory {
+        phase: Phase::Grouping(Agent::Claude),
+        estimate: None,
+        budget: 1,
+        label: "test".into(),
+    });
+    let mut after = Vec::new();
+    let result = reconcile_with_stages(input(), &LatestRevision, &capacity, &mut |stage| {
+        if matches!(stage, ReconcileStage::Pushed { kept: false, .. }) {
+            return Err(refusal.clone());
+        }
+        after.push(stage);
+        Ok(())
+    });
+    assert_eq!(result, Err(refusal));
+    assert!(!after.iter().any(|stage| matches!(stage, ReconcileStage::Pushed { .. })), "{after:?}");
 }
 
 #[test]

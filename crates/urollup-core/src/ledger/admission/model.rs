@@ -380,7 +380,7 @@ pub struct RequestStructure {
     /// Grouping: the observation, the key graph and one alias to the dialect's key bound,
     /// the first key and grouping order, the request vector as presized (33/32 of a request
     /// per linked set), and one evidence reference. Requests that conflicting keys split
-    /// past the presized capacity are charged where they are pushed ([`split_growth`]).
+    /// past the presized capacity are charged before they are pushed ([`split_growth`]).
     pub grouping: u64,
     /// Finalize: the request vector at 3 × (vector, sorted copy and shrink), its
     /// permutation, and the canonical-ID map's entry for each alias.
@@ -440,7 +440,8 @@ pub const fn request_structure(agent: Agent) -> RequestStructure {
 }
 
 /// The request vector once split parts push it past its presized capacity: all of it at
-/// the doubling rate. Charged where the first such part is pushed.
+/// the doubling rate. Reconciliation reports the growth before each such part is pushed,
+/// so the charge precedes any reallocation.
 pub const fn split_growth(requests: u64) -> u64 {
     grown_vec(requests, sizes::REQUEST)
 }

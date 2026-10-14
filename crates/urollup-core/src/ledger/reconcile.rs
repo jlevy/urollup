@@ -547,14 +547,16 @@ pub enum ReconcileStage {
     Sorted,
     /// Limits, tool actions and diagnostics are finalized, just before the ledger returns.
     Finalized,
-    /// State that the counts a checkpoint sees cannot predict was just built and is about
-    /// to be held: `bytes`, by the cost model, of `component`, which admission charges where
-    /// it is pushed (scalable-ingestion plan, "Phases and Checkpoints"). The state is the
-    /// diagnostics reconciliation raises, the candidate structures and ambiguous owners a
-    /// conflicting key or request leaves, and the request vector's growth past its presized
-    /// capacity. `kept` state lasts until the ledger is finalized, so every later
-    /// checkpoint inside reconciliation carries it; the vector's growth does not, since the
-    /// finalize estimate covers every request.
+    /// State that the counts a checkpoint sees cannot predict: `bytes`, by the cost model,
+    /// of `component`, which admission charges where it is pushed (scalable-ingestion plan,
+    /// "Phases and Checkpoints"). The request vector's growth past its presized capacity is
+    /// reported before the push that may reallocate it, as the growth so far. The
+    /// diagnostics reconciliation raises, and the candidate structures and ambiguous owners
+    /// a conflicting key or request leaves, are reported once their group's requests are
+    /// built, before the next group, so they pass the charge by at most one group's worth.
+    /// `kept` state lasts until the ledger is finalized, so every later checkpoint inside
+    /// reconciliation carries it; the vector's growth does not, since the finalize estimate
+    /// covers every request.
     Pushed {
         /// What the state is charged as.
         component: Component,
@@ -675,6 +677,13 @@ pub fn reconcile_with_stages(
                         structures.saturating_add(model::ambiguous_owners(count(candidates.len())));
                 }
                 split_ids.push(request.id().clone());
+                // A part past the presized capacity charges the vector's growth before the
+                // push that may reallocate it.
+                if requests.len() >= presized {
+                    let grown = model::split_growth(count(requests.len() + 1));
+                    push(stage, Component::Kappa, grown.saturating_sub(growth), false)?;
+                    growth = growth.max(grown);
+                }
                 requests.push(request);
             }
             if !split.is_empty() {
@@ -693,11 +702,6 @@ pub fn reconcile_with_stages(
         }
         push(stage, Component::Payloads, diagnostics_cost(&diagnostics[raised..]), true)?;
         push(stage, Component::Kappa, structures, true)?;
-        if requests.len() > presized {
-            let grown = model::split_growth(count(requests.len()));
-            push(stage, Component::Kappa, grown.saturating_sub(growth), false)?;
-            growth = growth.max(grown);
-        }
         // The group's request is built; free what its observations own before the next.
         for (_, index) in group {
             if let Some(observation) = observations.get_mut(*index as usize) {
