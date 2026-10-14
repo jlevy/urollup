@@ -129,6 +129,10 @@ static LEDGER_BASE: AtomicU64 = AtomicU64::new(0);
 static SLOT_TERM: AtomicU64 = AtomicU64::new(0);
 static DECODE_EXCESS: AtomicU64 = AtomicU64::new(0);
 static LATER_EXCESS: AtomicU64 = AtomicU64::new(0);
+/// The least that `E` exceeded live heap by at any allocation of a tracked ingest, per
+/// phase the mirror reports (`HeapMirror::PHASES`): how much a charge that phase holds
+/// must exceed for dropping it to fail the bound.
+static PHASE_MARGIN: [AtomicU64; 8] = [const { AtomicU64::new(u64::MAX) }; 8];
 
 fn grow(size: usize) {
     REQUESTED.fetch_add(size as u64, Ordering::Relaxed);
@@ -145,6 +149,8 @@ fn grow(size: usize) {
         if live > limit {
             let excess = if decoding { &DECODE_EXCESS } else { &LATER_EXCESS };
             excess.fetch_max(live - limit, Ordering::Relaxed);
+        } else if let Some(margin) = PHASE_MARGIN.get(MIRROR.phase()) {
+            margin.fetch_min(limit - live, Ordering::Relaxed);
         }
     }
     if large(size) {
@@ -395,6 +401,8 @@ struct Tracked {
     decode_excess: u64,
     /// From the construction checkpoint to the commit, above `E`.
     later_excess: u64,
+    /// The least `E` exceeded live heap by in each phase, by name.
+    margins: Vec<(&'static str, u64)>,
     /// The largest `E`.
     largest: u64,
     /// The slots' Rust heap.
@@ -445,6 +453,9 @@ fn ingest_tracked(agent: Agent, roots: &[PathBuf], count: usize) -> Tracked {
     SLOT_TERM.store(slot_term, Ordering::Relaxed);
     DECODE_EXCESS.store(0, Ordering::Relaxed);
     LATER_EXCESS.store(0, Ordering::Relaxed);
+    for margin in &PHASE_MARGIN {
+        margin.store(u64::MAX, Ordering::Relaxed);
+    }
     TRACKING.store(true, Ordering::Relaxed);
     let decoding = Decoding { admission: &admission, workers: workers(count), slot: 0 };
     let ingested = match agent {
@@ -460,6 +471,12 @@ fn ingest_tracked(agent: Agent, roots: &[PathBuf], count: usize) -> Tracked {
         ingested,
         decode_excess: DECODE_EXCESS.load(Ordering::Relaxed),
         later_excess: LATER_EXCESS.load(Ordering::Relaxed),
+        margins: HeapMirror::PHASES
+            .iter()
+            .zip(&PHASE_MARGIN)
+            .map(|(name, margin)| (*name, margin.load(Ordering::Relaxed)))
+            .filter(|(_, margin)| *margin != u64::MAX)
+            .collect(),
         largest: admission.largest(),
         slot_term,
     }
@@ -1536,6 +1553,13 @@ fn charges_decode(agent: Agent) -> bool {
 /// after the fact, and checks what a fresh coordinating thread keeps once the result is
 /// dropped.
 fn check_ingest(report: &mut Report, agent: Agent, case: &str, root: &Path) {
+    check_ingest_with(report, agent, case, root, false);
+}
+
+/// [`check_ingest`], also requiring, when `sensitive`, that the largest `E` at one worker is
+/// at least 10 × the slot term, so that a missing charge of the family the corpus makes
+/// dominant passes live heap rather than hiding in the slots' allowance.
+fn check_ingest_with(report: &mut Report, agent: Agent, case: &str, root: &Path, sensitive: bool) {
     // The first run warms lazily initialized state: interned names, timezone data and
     // thread-local caches, which belong to the baseline or to process interns.
     drop(ingest(agent, root, 1));
@@ -1565,12 +1589,41 @@ fn check_ingest(report: &mut Report, agent: Agent, case: &str, root: &Path) {
             // while workers decode.
             report.bound_total("decode above E", &label, tracked.decode_excess, 0);
             report.bound_total("later above E", &label, tracked.later_excess, 0);
+            if sensitive && count == 1 {
+                let ratio = tracked.largest / tracked.slot_term.max(1);
+                report.note("E over slot term", &label, format!("{ratio}× (at least 10×)"));
+                // What the adapter holds beside reconciliation's input, for the margins.
+                report.note(
+                    "beside reconcile",
+                    &label,
+                    format!(
+                        "manifest {}, source rows {}",
+                        ingested.manifest.entries.heap(),
+                        ingested.sources.heap()
+                    ),
+                );
+                if tracked.largest < 10 * tracked.slot_term {
+                    report.violations.push(format!(
+                        "E over slot term {label}: largest E {} is below 10 × the slot term {}",
+                        tracked.largest, tracked.slot_term
+                    ));
+                }
+            }
             report.note(
                 "ingest E",
                 &label,
                 format!(
-                    "peak {} with largest E {} and slot term {} ({} requested retained)",
-                    measured.peak, tracked.largest, tracked.slot_term, measured.retained_requested
+                    "peak {} with largest E {} and slot term {} ({} requested retained); closest approach {}",
+                    measured.peak,
+                    tracked.largest,
+                    tracked.slot_term,
+                    measured.retained_requested,
+                    tracked
+                        .margins
+                        .iter()
+                        .map(|(phase, margin)| format!("{phase} {margin}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
                 ),
             );
         } else {
@@ -1713,6 +1766,112 @@ fn codex_corpus(
                             "last_token_usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}},
                         "rate_limits": {"limit_id": "codex", "primary": {"used_percent": record / limit_period, "window_minutes": 300},
                             "secondary": {"used_percent": 1, "window_minutes": 10080}}}}));
+            }
+        }
+        let name = format!("sessions/2026/09/02/rollout-2026-09-02T17-00-00-{thread}.jsonl");
+        write_lines(&root.path().join(name), &lines);
+    }
+    root
+}
+
+/// Generated Codex homes in which one family of charges dominates `E` (review A4 on
+/// PR #40), so that dropping that family's charge lets live heap pass `E`.
+#[derive(Clone, Copy, Debug)]
+enum CodexShape {
+    /// Many small rollouts: session metadata, a turn and `counts` token counts each, so
+    /// per-rollout rows and the read's result slots dominate.
+    ManySmall { rollouts: usize, counts: usize },
+    /// Rollouts a worker observes, each with a direct usage record and a counted token
+    /// count, then `estimates` token counts with zero input and output and a positive
+    /// total, each of which raises an estimate diagnostic on the worker.
+    WorkerDiagnostics { rollouts: usize, estimates: usize },
+    /// Few requests and long strings: `turns` turns per rollout, each with its own model
+    /// name and turn ID of `length` bytes, and one token count at the end.
+    LongStrings { rollouts: usize, turns: usize, length: usize },
+    /// Rate limits without usage: `counts` token counts per rollout that report no usage
+    /// and a new snapshot each, and one counted token count at the end.
+    Snapshots { rollouts: usize, counts: usize },
+}
+
+impl CodexShape {
+    fn label(self) -> String {
+        match self {
+            Self::ManySmall { rollouts, counts } => format!("{rollouts} small rollouts ×{counts}"),
+            Self::WorkerDiagnostics { rollouts, estimates } => {
+                format!("{rollouts} observed rollouts ×{estimates} estimates")
+            }
+            Self::LongStrings { rollouts, turns, length } => {
+                format!("{rollouts} rollouts ×{turns} turns of {length} B strings")
+            }
+            Self::Snapshots { rollouts, counts } => {
+                format!("{rollouts} rollouts ×{counts} snapshots")
+            }
+        }
+    }
+}
+
+/// A generated Codex home of `shape`.
+fn codex_shaped(shape: CodexShape) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temporary corpus root");
+    let usage = |input: usize, output: usize, total: usize| json!({"input_tokens": input, "output_tokens": output, "total_tokens": total});
+    let count = |total: serde_json::Value, last: serde_json::Value| {
+        json!({"timestamp": "2026-09-02T17:00:02.000Z", "type": "event_msg",
+            "payload": {"type": "token_count",
+                "info": {"total_token_usage": total, "last_token_usage": last}}})
+    };
+    let rollouts = match shape {
+        CodexShape::ManySmall { rollouts, .. }
+        | CodexShape::WorkerDiagnostics { rollouts, .. }
+        | CodexShape::LongStrings { rollouts, .. }
+        | CodexShape::Snapshots { rollouts, .. } => rollouts,
+    };
+    for rollout in 0..rollouts {
+        let thread = format!("019f0000-0000-7000-8000-{rollout:012}");
+        let mut lines =
+            vec![json!({"timestamp": "2026-09-02T17:00:00.000Z", "type": "session_meta",
+            "payload": {"id": thread, "cwd": "/home/example/project", "cli_version": "0.150.0",
+                "source": "cli", "model_provider": "openai"}})];
+        match shape {
+            CodexShape::ManySmall { counts, .. } => {
+                lines.push(json!({"type": "turn_context",
+                    "payload": {"turn_id": format!("turn-{rollout}"), "model": "gpt-test"}}));
+                for step in 1..=counts {
+                    lines
+                        .push(count(usage(100 * step, 10 * step, 110 * step), usage(100, 10, 110)));
+                }
+            }
+            CodexShape::WorkerDiagnostics { estimates, .. } => {
+                lines.push(json!({"type": "token_usage_record",
+                    "payload": {"thread_id": thread, "response_id": format!("resp-{rollout}"),
+                        "usage": usage(100, 10, 110)}}));
+                lines.push(count(usage(300, 30, 330), usage(200, 20, 220)));
+                for estimate in 1..=estimates {
+                    lines.push(count(usage(300, 30, 330 + 5 * estimate), usage(0, 0, 5)));
+                }
+            }
+            CodexShape::LongStrings { turns, length, .. } => {
+                for turn in 0..turns {
+                    let text = |prefix: &str| {
+                        let head = format!("{prefix}-{rollout}-{turn}-");
+                        let pad = length.saturating_sub(head.len());
+                        head + &"x".repeat(pad)
+                    };
+                    lines.push(json!({"type": "turn_context",
+                        "payload": {"turn_id": text("turn"), "model": text("model")}}));
+                }
+                lines.push(count(usage(100, 10, 110), usage(100, 10, 110)));
+            }
+            CodexShape::Snapshots { counts, .. } => {
+                for step in 0..counts {
+                    lines.push(
+                        json!({"timestamp": "2026-09-02T17:00:02.000Z", "type": "event_msg",
+                        "payload": {"type": "token_count", "info": null,
+                            "rate_limits": {"limit_id": "codex",
+                                "primary": {"used_percent": step, "window_minutes": 300},
+                                "secondary": {"used_percent": rollout, "window_minutes": 10080}}}}),
+                    );
+                }
+                lines.push(count(usage(100, 10, 110), usage(100, 10, 110)));
             }
         }
         let name = format!("sessions/2026/09/02/rollout-2026-09-02T17-00-00-{thread}.jsonl");
@@ -2236,6 +2395,16 @@ fn main() {
         let corpus = codex_corpus(rollouts, records, period, padding);
         let case = format!("generated {rollouts}×{records} limits/{period} pad {padding}");
         check_ingest(&mut report, Agent::Codex, &case, corpus.path());
+    }
+    for shape in [
+        CodexShape::ManySmall { rollouts: 2_000, counts: 2 },
+        CodexShape::ManySmall { rollouts: 2_000, counts: 0 },
+        CodexShape::WorkerDiagnostics { rollouts: 4, estimates: 2_000 },
+        CodexShape::LongStrings { rollouts: 4, turns: 500, length: 2_048 },
+        CodexShape::Snapshots { rollouts: 4, counts: 2_000 },
+    ] {
+        let corpus = codex_shaped(shape);
+        check_ingest_with(&mut report, Agent::Codex, &shape.label(), corpus.path(), true);
     }
     report.note("time", "ingest", format!("{} ms", started.elapsed().as_millis()));
     {

@@ -436,6 +436,95 @@ fn slot_of(root: &std::path::Path) -> u64 {
     worker_slot(&[&discover(&codex_rollout::rollout_roots(&[root.to_owned()]))])
 }
 
+/// A worker slot small enough that every threshold budget in these tests gives eight
+/// slots, so eight workers decode on eight threads and charge and intern concurrently. The
+/// slot's own charge is not what these tests check.
+const SMALL_SLOT: u64 = 4 << 10;
+
+/// A Codex home of `rollouts` rollouts of `records` direct usage records each, every
+/// seventh after a turn naming a model of its own, each rollout with its own provider and
+/// CLI version, and one usage past `u32::MAX` input tokens: its decode charges its largest
+/// `E`, and it interns names, pricing contexts and an overflow pattern.
+fn codex_usage_rollouts(rollouts: usize, records: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a synthetic Codex home");
+    let sessions = root.path().join("sessions/2026/09/02");
+    fs::create_dir_all(&sessions).expect("a sessions directory");
+    for rollout in 0..rollouts {
+        let thread = format!("019f0000-0000-7000-8000-{rollout:012}");
+        let mut lines = vec![json!({"type": "session_meta", "payload": {"id": thread,
+            "cwd": "/home/example/project", "cli_version": format!("0.150.{rollout}"),
+            "source": "cli", "model_provider": format!("provider-{rollout}")}})];
+        for record in 0..records {
+            if record % 7 == 0 {
+                lines.push(json!({"type": "turn_context", "payload": {
+                    "turn_id": format!("turn-{rollout}-{record}"),
+                    "model": format!("gpt-{rollout}-{record}"), "effort": "high"}}));
+            }
+            let input: u64 = if rollout == 0 && record == 0 { 5_000_000_000 } else { 100 };
+            lines.push(json!({"type": "token_usage_record", "payload": {"thread_id": thread,
+                "turn_id": format!("turn-{rollout}-{}", record / 7 * 7),
+                "response_id": format!("resp-{rollout}-{record}"),
+                "usage": {"input_tokens": input, "output_tokens": 10, "total_tokens": input + 10}}}));
+        }
+        let text: String = lines.iter().map(|line| line.to_string() + "\n").collect();
+        fs::write(sessions.join(format!("rollout-2026-09-02T17-00-00-{thread}.jsonl")), text)
+            .expect("a rollout is written");
+    }
+    root
+}
+
+/// A Codex home of `rollouts` rollouts that their workers observe, each with a direct
+/// usage record and a counted token count, then `estimates` token counts with zero input
+/// and output and a positive total, each of which raises an estimate diagnostic on the
+/// worker.
+fn codex_estimates(rollouts: usize, estimates: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a synthetic Codex home");
+    let sessions = root.path().join("sessions/2026/09/02");
+    fs::create_dir_all(&sessions).expect("a sessions directory");
+    let usage = |input: usize, output: usize, total: usize| json!({"input_tokens": input, "output_tokens": output, "total_tokens": total});
+    let count = |total: serde_json::Value, last: serde_json::Value| {
+        json!({"type": "event_msg", "payload": {"type": "token_count",
+            "info": {"total_token_usage": total, "last_token_usage": last}}})
+    };
+    for rollout in 0..rollouts {
+        let thread = format!("019f0000-0000-7000-8000-{rollout:012}");
+        let mut lines = vec![
+            json!({"type": "session_meta", "payload": {"id": thread}}),
+            json!({"type": "token_usage_record", "payload": {"thread_id": thread,
+                "response_id": format!("resp-{rollout}"), "usage": usage(100, 10, 110)}}),
+            count(usage(300, 30, 330), usage(200, 20, 220)),
+        ];
+        for estimate in 1..=estimates {
+            lines.push(count(usage(300, 30, 330 + 5 * estimate), usage(0, 0, 5)));
+        }
+        let text: String = lines.iter().map(|line| line.to_string() + "\n").collect();
+        fs::write(sessions.join(format!("rollout-2026-09-02T17-00-00-{thread}.jsonl")), text)
+            .expect("a rollout is written");
+    }
+    root
+}
+
+/// [`ingest_codex`] with the worker slot `slot`.
+fn ingest_codex_with(
+    root: &std::path::Path,
+    admission: &MemoryAdmission,
+    count: usize,
+    slot: u64,
+) -> Result<urollup_core::adapters::Ingested, AdapterError> {
+    let discovery = discover(&codex_rollout::rollout_roots(&[root.to_owned()]));
+    codex_rollout::ingest_discovery_with_admission(
+        discovery,
+        true,
+        &Decoding { admission, workers: workers(count), slot },
+    )
+}
+
+/// The threads a Codex ingest of `count` workers decodes on under a budget of `bytes`.
+fn decode_threads(bytes: u64, count: usize, slot: u64) -> usize {
+    let admission = budget(bytes);
+    Decoding { admission: &admission, workers: workers(count), slot }.threads().get()
+}
+
 #[test]
 fn a_codex_ingest_commits_what_it_retains_and_releases_its_decode() {
     use urollup_core::adapters::Retained;
@@ -481,30 +570,37 @@ fn a_codex_ingest_commits_what_it_retains_and_releases_its_decode() {
 }
 
 /// The budget at which a Codex ingest succeeds is exact and the same for one and eight
-/// workers: one byte less refuses with the same error, and a budget that holds one worker
-/// slot and the work order but not the first record refuses while reading, naming no
-/// estimate.
+/// workers: one byte less refuses with the same error. With a small slot the threshold
+/// budgets give eight slots, so eight workers decode on eight threads, and the history's
+/// largest `E` falls in decode, where their charges interleave. A budget that holds one
+/// real worker slot and the work order but not the first record refuses while reading,
+/// naming no estimate.
 #[test]
 fn codex_refusal_is_exact_and_independent_of_the_worker_count() {
     use urollup_core::ledger::admission::{CapacityError, Phase};
     use urollup_core::selection::Agent;
-    let root = codex_families(3, 120, 0, true, true);
-    let slot = slot_of(root.path());
+    let root = codex_usage_rollouts(16, 200);
     // A first run interns the home's names, which later runs in this process share.
-    let expected = ingest_codex(root.path(), &MemoryAdmission::unlimited(), 1).expect("ingests");
-    let threshold = threshold(slot, |admission| ingest_codex(root.path(), admission, 1).is_ok());
+    let expected = ingest_codex_with(root.path(), &MemoryAdmission::unlimited(), 1, SMALL_SLOT)
+        .expect("ingests");
+    let threshold = threshold(SMALL_SLOT, |admission| {
+        ingest_codex_with(root.path(), admission, 1, SMALL_SLOT).is_ok()
+    });
     let mut refusals = Vec::new();
     for count in [1, 8] {
+        assert_eq!(decode_threads(threshold, count, SMALL_SLOT), count);
+        assert_eq!(decode_threads(threshold - 1, count, SMALL_SLOT), count);
         for _ in 0..3 {
-            let at = ingest_codex(root.path(), &budget(threshold), count)
+            let at = ingest_codex_with(root.path(), &budget(threshold), count, SMALL_SLOT)
                 .expect("the threshold budget succeeds");
             assert_eq!(at.ledger, expected.ledger, "{count} workers");
-            let error = ingest_codex(root.path(), &budget(threshold - 1), count)
+            let error = ingest_codex_with(root.path(), &budget(threshold - 1), count, SMALL_SLOT)
                 .expect_err("one byte less refuses");
-            let AdapterError::Capacity(CapacityError::Memory { budget, .. }) = &error else {
+            let AdapterError::Capacity(CapacityError::Memory { budget, phase, .. }) = &error else {
                 panic!("{count} workers: unexpected error {error}");
             };
             assert_eq!(*budget, threshold - 1);
+            assert_eq!(*phase, Phase::Decode(Agent::Codex), "{error}");
             refusals.push(error.to_string());
         }
     }
@@ -512,6 +608,8 @@ fn codex_refusal_is_exact_and_independent_of_the_worker_count() {
     assert_eq!(refusals.len(), 1, "{refusals:#?}");
 
     // One slot and the work order, and not the first record.
+    let root = codex_families(3, 120, 0, true, true);
+    let slot = slot_of(root.path());
     let sources = discover(&codex_rollout::rollout_roots(&[root.path().to_owned()])).sources.len();
     let floor = ProcessModel::DEFAULT.whole_process(slot + model::work_order(sources as u64));
     let error = ingest_codex(root.path(), &budget(floor), 1).expect_err("decode refuses");
@@ -562,37 +660,64 @@ fn high_cardinality_codex_histories_refuse_where_row_shells_admitted_them() {
 }
 
 /// The variable that makes [`threshold_child`] ingest once in a fresh process: the agent,
-/// the home, the budget in bytes or `unlimited`, and the worker count, separated by tabs.
+/// the home, the budget in bytes or `unlimited`, the worker count and the worker slot,
+/// separated by tabs.
 const CHILD: &str = "UROLLUP_ADMISSION_THRESHOLD_CHILD";
 
 /// Ingests once and prints the outcome, when [`in_child`] runs this binary for it: in a
 /// fresh process, no other ingest has interned a name, so every run charges the same new
-/// interns, whichever worker interns each first. Without the variable it does nothing.
+/// interns, whichever worker interns each first. A success also reports the bytes the
+/// process's intern tables gained, per table, and what the ledger charged to `Interns`.
+/// Without the variable it does nothing.
 #[test]
 fn threshold_child() {
+    use urollup_core::ledger::{entities, names, tokens};
     let Some(request) = std::env::var_os(CHILD) else { return };
     let request = request.into_string().expect("the request is UTF-8");
     let fields: Vec<&str> = request.split('\t').collect();
-    let [agent, root, bytes, count] = fields[..] else { panic!("four fields: {request}") };
+    let [agent, root, bytes, count, slot] = fields[..] else { panic!("five fields: {request}") };
     let admission = match bytes {
         "unlimited" => MemoryAdmission::unlimited(),
         bytes => budget(bytes.parse().expect("a byte budget")),
     };
     let count = count.parse().expect("a worker count");
+    let slot = slot.parse().expect("a worker slot");
+    let tables = || {
+        [
+            names::interned_bytes(),
+            tokens::overflow_interned_bytes(),
+            entities::interned_pricing_bytes(),
+        ]
+    };
+    let before = tables();
     let result = match agent {
-        "codex" => ingest_codex(std::path::Path::new(root), &admission, count),
+        "codex" => ingest_codex_with(std::path::Path::new(root), &admission, count, slot),
         agent => panic!("no adapter for {agent}"),
     };
+    let after = tables();
     match result {
-        Ok(_) => println!("outcome: ok largest {}", admission.largest()),
+        Ok(_) => println!(
+            "outcome: ok largest {} names {} overflow {} pricing {} charged {}",
+            admission.largest(),
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2],
+            admission.charged_by(Component::Interns),
+        ),
         Err(error) => println!("outcome: refused {error}"),
     }
 }
 
 /// Runs [`threshold_child`] in a fresh process of this binary and returns its outcome.
-fn in_child(agent: &str, root: &std::path::Path, bytes: Option<u64>, count: usize) -> String {
+fn in_child(
+    agent: &str,
+    root: &std::path::Path,
+    bytes: Option<u64>,
+    count: usize,
+    slot: u64,
+) -> String {
     let bytes = bytes.map_or_else(|| "unlimited".to_owned(), |bytes| bytes.to_string());
-    let request = format!("{agent}\t{}\t{bytes}\t{count}", root.display());
+    let request = format!("{agent}\t{}\t{bytes}\t{count}\t{slot}", root.display());
     let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
         .args(["--exact", "threshold_child", "--nocapture", "--test-threads", "1"])
         .env(CHILD, request)
@@ -607,40 +732,47 @@ fn in_child(agent: &str, root: &std::path::Path, bytes: Option<u64>, count: usiz
         .to_owned()
 }
 
-/// The largest heap term a successful child outcome reports.
-fn largest_of(outcome: &str) -> u64 {
-    outcome
-        .strip_prefix("ok largest ")
-        .and_then(|largest| largest.parse().ok())
-        .unwrap_or_else(|| panic!("not a success: {outcome}"))
+/// The number after `field` in a successful child outcome.
+fn outcome_field(outcome: &str, field: &str) -> u64 {
+    let mut words = outcome.split_whitespace();
+    assert_eq!(words.next(), Some("ok"), "not a success: {outcome}");
+    while let Some(word) = words.next() {
+        if word == field {
+            return words.next().and_then(|value| value.parse().ok()).expect("a number");
+        }
+    }
+    panic!("no {field} in {outcome}")
 }
 
 /// Admission's determinism in fresh processes (scalable-ingestion plan, "Admission
 /// Tests", worker determinism): the threshold `T` computed from a successful run's
 /// largest heap term succeeds and `T` − 1 refuses, with identical outcomes, on one and
-/// eight workers across repeated runs, while new interns are charged cold in each.
+/// eight workers across repeated runs, while new interns are charged cold in each. The
+/// small slot gives eight decoding threads at both budgets, and decode charges the
+/// largest `E`, so eight threads charge and intern concurrently.
 #[test]
 fn codex_thresholds_hold_in_fresh_processes_at_one_and_eight_workers() {
-    let root = codex_families(3, 120, 0, true, true);
-    let slot = slot_of(root.path());
+    let root = codex_usage_rollouts(16, 200);
     let slots = |bytes: Option<u64>| {
-        bytes.map_or(8, |bytes| budget(bytes).worker_slots(slot, Some(workers(8))).get())
+        bytes.map_or(8, |bytes| budget(bytes).worker_slots(SMALL_SLOT, Some(workers(8))).get())
     };
     let mut probe = None;
     let threshold = loop {
-        let largest = largest_of(&in_child("codex", root.path(), probe, 1));
-        let threshold = ProcessModel::DEFAULT.whole_process(largest);
+        let outcome = in_child("codex", root.path(), probe, 1, SMALL_SLOT);
+        let threshold = ProcessModel::DEFAULT.whole_process(outcome_field(&outcome, "largest"));
         if slots(Some(threshold)) == slots(probe) {
             break threshold;
         }
         probe = Some(threshold);
     };
+    assert_eq!(decode_threads(threshold, 8, SMALL_SLOT), 8);
+    assert_eq!(decode_threads(threshold - 1, 8, SMALL_SLOT), 8);
     let mut at = Vec::new();
     let mut below = Vec::new();
     for count in [1, 8] {
         for _ in 0..3 {
-            at.push(in_child("codex", root.path(), Some(threshold), count));
-            below.push(in_child("codex", root.path(), Some(threshold - 1), count));
+            at.push(in_child("codex", root.path(), Some(threshold), count, SMALL_SLOT));
+            below.push(in_child("codex", root.path(), Some(threshold - 1), count, SMALL_SLOT));
         }
     }
     at.dedup();
@@ -649,4 +781,146 @@ fn codex_thresholds_hold_in_fresh_processes_at_one_and_eight_workers() {
     assert!(at[0].starts_with("ok "), "{at:#?}");
     assert_eq!(below.len(), 1, "{below:#?}");
     assert!(below[0].starts_with("refused estimated memory"), "{below:#?}");
+    assert!(below[0].contains("Codex"), "{below:#?}");
+}
+
+/// Every process intern a Codex ingest makes is charged to its ledger: in a fresh
+/// process, the bytes the name, overflow and pricing tables gain equal what the ledger
+/// charges to `Interns`, on one and eight workers. An intern made outside the ledger's
+/// scope would be free, and this equality would fail.
+#[test]
+fn cold_codex_interns_are_charged_exactly() {
+    let root = codex_usage_rollouts(4, 40);
+    for count in [1, 8] {
+        let outcome = in_child("codex", root.path(), None, count, SMALL_SLOT);
+        let tables: Vec<u64> = ["names", "overflow", "pricing"]
+            .into_iter()
+            .map(|table| outcome_field(&outcome, table))
+            .collect();
+        assert!(tables.iter().all(|bytes| *bytes > 0), "every table gains: {outcome}");
+        assert_eq!(tables.iter().sum::<u64>(), outcome_field(&outcome, "charged"), "{outcome}");
+    }
+}
+
+/// The index reserve a Codex commit holds bounds the session index built from its result,
+/// on every Codex fixture and on generated homes with forks and with many rollouts.
+#[test]
+fn the_codex_index_reserve_covers_the_built_session_index() {
+    use urollup_core::adapters::Retained;
+    use urollup_core::ledger::admission::deep_size::DeepSize as _;
+    use urollup_core::selection::{Agent, SessionIndex};
+    let families = codex_families(3, 60, 0, true, true);
+    let usage = codex_usage_rollouts(40, 5);
+    let generated = [("families", families.path()), ("usage rollouts", usage.path())]
+        .map(|(case, root)| (case.to_owned(), codex_rollout::rollout_roots(&[root.to_owned()])));
+    for (case, roots) in fixture_cases("codex-rollout").into_iter().chain(generated) {
+        let discovery = discover(&roots);
+        let slot = worker_slot(&[&discovery]);
+        let admission = MemoryAdmission::unlimited();
+        let ingested = codex_rollout::ingest_discovery_with_admission(
+            discovery,
+            true,
+            &Decoding { admission: &admission, workers: workers(2), slot },
+        )
+        .expect("the case ingests");
+        let mut index = SessionIndex::default();
+        index.add(Agent::Codex, &ingested).expect("the index adds");
+        let reserve = Retained::of(Agent::Codex, &ingested).index_reserve;
+        assert!(reserve >= index.heap(), "{case}: reserve {reserve} for {} built", index.heap());
+    }
+}
+
+/// What Codex decode charges is pinned to what the ingest keeps, read afterwards: each
+/// decoded record and, per rollout with records, its vector's base; κ for at least every
+/// observation; a limit row for at least every limit observation; and, beyond the manifest
+/// entries and source rows, source and thread rows that cover the threads and
+/// relationships the ledger retains. Each pin fails when decode drops that family's
+/// charge, which the model-bound harness cannot see where the charge reserves state built
+/// in a later phase.
+#[test]
+fn codex_decode_charges_are_pinned_to_what_the_ingest_keeps() {
+    use urollup_core::ledger::admission::deep_size::DeepSize as _;
+    use urollup_core::selection::Agent;
+    let families = codex_families(3, 60, 0, true, true);
+    let plain = codex_families(3, 60, 0, false, false);
+    let usage = codex_usage_rollouts(8, 30);
+    let estimates = codex_estimates(4, 300);
+    let generated = [
+        ("families", families.path()),
+        ("plain families", plain.path()),
+        ("usage rollouts", usage.path()),
+        ("estimates", estimates.path()),
+    ]
+    .map(|(case, root)| (case.to_owned(), codex_rollout::rollout_roots(&[root.to_owned()])));
+    let record = model::decoded_record(Agent::Codex);
+    for (case, roots) in fixture_cases("codex-rollout").into_iter().chain(generated) {
+        let discovery = discover(&roots);
+        let slot = worker_slot(&[&discovery]);
+        let admission = MemoryAdmission::unlimited();
+        let ingested = codex_rollout::ingest_discovery_with_admission(
+            discovery,
+            true,
+            &Decoding { admission: &admission, workers: workers(2), slot },
+        )
+        .expect("the case ingests");
+        let entries = &ingested.manifest.entries;
+        let decoded: u64 = entries.iter().map(|entry| entry.counters.decoded).sum();
+        let with_records = entries.iter().filter(|entry| entry.counters.decoded > 0).count();
+        assert_eq!(
+            admission.charged_by(Component::Records),
+            decoded * record + with_records as u64 * model::grown_vec_base(record / 3),
+            "{case}: records"
+        );
+        let observations = ingested.ledger.coverage.observations;
+        let kappa = observations * model::kappa(Agent::Codex);
+        assert!(admission.charged_by(Component::Kappa) >= kappa, "{case}: κ");
+        if case == "usage rollouts" {
+            // Every rollout is observed on its worker, which charges its observation
+            // vectors and bases beyond κ.
+            assert!(admission.charged_by(Component::Kappa) > kappa, "{case}: observation");
+        }
+        if case == "estimates" {
+            // Each estimate diagnostic a worker raised was charged where it was pushed,
+            // beyond the payloads of the few strings this home holds.
+            let estimates: u64 = ingested
+                .ledger
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.detail.contains("estimate"))
+                .map(|diagnostic| {
+                    diagnostic.occurrences
+                        * model::diagnostic(diagnostic.detail.capacity() as u64, 1)
+                })
+                .sum();
+            assert!(estimates > 0, "{case}: estimates raised");
+            assert!(admission.charged_by(Component::Payloads) >= estimates, "{case}: diagnostics");
+        }
+        let limits = ingested.limit_observations.len() as u64;
+        assert!(admission.charged_by(Component::Limits) >= limits * model::limit_row(), "{case}");
+        let sources = entries.len() as u64;
+        let rows = admission.charged_by(Component::Sources)
+            - sources * model::join_copies()
+            - (entries.heap() + ingested.sources.heap());
+        let threads = ingested.threads.heap() + ingested.relationships.heap();
+        assert!(rows >= threads, "{case}: {rows} thread rows for {threads} retained");
+    }
+}
+
+/// With no slot charge, a plain Codex home refuses one byte below its threshold while
+/// decoding: decode's records, κ and payloads reserve what later phases build, so the
+/// refusal comes before the rest of the input is read.
+#[test]
+fn a_plain_codex_home_refuses_below_its_threshold_while_decoding() {
+    use urollup_core::ledger::admission::{CapacityError, Phase};
+    use urollup_core::selection::Agent;
+    for root in [codex_families(4, 200, 0, false, false), codex_usage_rollouts(8, 100)] {
+        let threshold =
+            threshold(0, |admission| ingest_codex_with(root.path(), admission, 1, 0).is_ok());
+        let error = ingest_codex_with(root.path(), &budget(threshold - 1), 1, 0)
+            .expect_err("one byte less refuses");
+        let AdapterError::Capacity(CapacityError::Memory { phase, .. }) = error else {
+            panic!("unexpected error {error}");
+        };
+        assert_eq!(phase, Phase::Decode(Agent::Codex));
+    }
 }
