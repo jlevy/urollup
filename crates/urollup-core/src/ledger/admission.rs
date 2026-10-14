@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -398,17 +398,20 @@ pub struct MemoryAdmission {
 
 /// Where a ledger also stores `E` and whether workers are decoding, for a counting
 /// allocator that compares live heap with `E` at every allocation, as the model-bound
-/// harness does ([`MemoryAdmission::with_heap_mirror`]).
+/// harness does ([`MemoryAdmission::with_heap_mirror`]). It is a harness hook, not part
+/// of the supported API.
+#[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct HeapMirror {
     heap: AtomicU64,
     decoding: AtomicBool,
+    phase: AtomicU8,
 }
 
 impl HeapMirror {
     /// A mirror of an empty ledger.
     pub const fn new() -> Self {
-        Self { heap: AtomicU64::new(0), decoding: AtomicBool::new(false) }
+        Self { heap: AtomicU64::new(0), decoding: AtomicBool::new(false), phase: AtomicU8::new(0) }
     }
 
     /// The latest `E`.
@@ -419,6 +422,38 @@ impl HeapMirror {
     /// Whether the latest phase is a decode, whose worker slots are in use.
     pub fn decoding(&self) -> bool {
         self.decoding.load(Ordering::Relaxed)
+    }
+
+    /// The names of the phases [`Self::phase`] reports, by its code: the ledger's phases
+    /// without their agent, and the commit.
+    pub const PHASES: [&'static str; 8] = [
+        "discovery",
+        "decode",
+        "construction",
+        "grouping",
+        "finalize",
+        "session index",
+        "query",
+        "committed",
+    ];
+
+    /// The latest phase, as an index into [`Self::PHASES`].
+    pub fn phase(&self) -> usize {
+        usize::from(self.phase.load(Ordering::Relaxed))
+    }
+
+    fn enter(&self, phase: Phase) {
+        let code = match phase {
+            Phase::Discovery => 0,
+            Phase::Decode(_) => 1,
+            Phase::Construction(_) => 2,
+            Phase::Grouping(_) => 3,
+            Phase::Finalize(_) => 4,
+            Phase::SessionIndex(_) => 5,
+            Phase::Query => 6,
+        };
+        self.decoding.store(code == 1, Ordering::Relaxed);
+        self.phase.store(code, Ordering::Relaxed);
     }
 }
 
@@ -534,7 +569,9 @@ impl MemoryAdmission {
 
     /// Also stores every new `E`, and whether workers are decoding, in `mirror`, so that a
     /// counting allocator can compare live heap with `E` at every allocation, as the
-    /// model-bound harness does. A ledger keeps the first mirror it is given.
+    /// model-bound harness does. A ledger keeps the first mirror it is given. It is a
+    /// harness hook, not part of the supported API.
+    #[doc(hidden)]
     #[must_use]
     pub fn with_heap_mirror(self, mirror: &'static HeapMirror) -> Self {
         mirror.heap.store(self.charged(), Ordering::Relaxed);
@@ -817,7 +854,11 @@ impl MemoryAdmission {
     pub fn commit(&self, agent: Agent, retained: u64) -> Result<(), CapacityError> {
         self.transition(Some(Phase::Finalize(agent)), Some(0), |next| {
             set_holds(next, &[(Hold::Discovery(agent), 0), (Hold::Ledger(agent), retained)]);
-        })
+        })?;
+        if let Some(mirror) = self.shared.mirror.get() {
+            mirror.phase.store(7, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// The current modeled heap `E`.
@@ -885,7 +926,7 @@ impl MemoryAdmission {
                 if let Some(phase) = phase {
                     *lock(&shared.phase) = phase;
                     if let Some(mirror) = shared.mirror.get() {
-                        mirror.decoding.store(matches!(phase, Phase::Decode(_)), Ordering::Relaxed);
+                        mirror.enter(phase);
                     }
                 }
                 if estimate.is_some() {
