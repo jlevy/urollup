@@ -5,7 +5,7 @@ title: Enforce a conservative process-wide memory admission budget
 kind: task
 status: open
 priority: 1
-version: 8
+version: 22
 spec_path: docs/project/specs/active/plan-2026-09-16-scalable-ingestion.md
 labels:
   - milestone-0.1
@@ -18,8 +18,22 @@ dependencies:
 parent_id: is-01m2pkgv1mh7268dh4sxbptdmg
 child_order_hints:
   - is-01m4p720gxeqghmsm4dyz3zj03
+  - is-01m97dgaee3t341wajrmgrz01g
+  - is-01m97dgbzg62fm2fynbyh8s6mk
+  - is-01m97dgdratac54dbn594gzmfz
+  - is-01m97dgffq58pwsfs5h2ak8eem
+  - is-01m97dggyvxd95yhb4qsmadmss
+  - is-01m97dgjgk6d27hjwn218970yg
+  - is-01m97dgm78b0r80384jzt973j9
+  - is-01m97dgnshynx8hhgg672hk08f
+  - is-01m97dgqhrzx61pedn3ds43wat
+  - is-01m97dgstq7hpaxt982kynnrpq
+  - is-01m97dgw29fsmcn818pde8b2cg
+  - is-01m97dgy10rbceze3ta0e069xv
+  - is-01m97dgzxtfxhqzqd8bf7ysjgc
+  - is-01m97dh1nnme2cjcwwea9kqfcr
 created_at: 2026-09-27T07:16:07.152Z
-updated_at: 2026-10-23T23:03:06.153Z
+updated_at: 2026-12-07T04:52:22.835Z
 ---
 Required for 0.1 under the approved scalability policy. Replace per-agent row-shell estimates with one invocation-wide conservative reservation model covering both retained ledgers, observations and pending rows, request/reconciliation construction, variable payloads, intern tables, discovery metadata and worker buffers, with explicit headroom for allocator/measurement overhead. Preserve max-rows as a separate observation ceiling and define migration of max-ram semantics honestly. Respect container/process allowances where discoverable; document fallback and overrides. Refuse before allocating beyond the budget with an actionable diagnostic and no partial successful report. Test combined-agent, high-cardinality, dense-record and low-budget cases; preserve exact output and worker determinism. Measured footprint must stay within the validated envelope. A sampled watchdog is a validation backstop, not the runtime budget.
 
