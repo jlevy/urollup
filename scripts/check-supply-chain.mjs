@@ -924,9 +924,13 @@ async function verifyBootstrap(policy, root, context) {
       item.files.map(async (file) => [file, await readFile(path.join(root, file), "utf8")]),
     );
     for (const [file, text] of fileTexts) {
+      const literalUrl = `github.com/${item.repository}/releases/download/`;
+      const varUrl = item.repositoryVar
+        ? text.includes(`${item.repositoryVar}="${item.repository}"`) &&
+          text.includes(`github.com/\${${item.repositoryVar}}/releases/download/`)
+        : false;
       const missingDirectDownload =
-        item.requireAssetDigestsInFiles &&
-        !text.includes(`github.com/${item.repository}/releases/download/`);
+        item.requireAssetDigestsInFiles && !text.includes(literalUrl) && !varUrl;
       if (!text.includes(item.version) || missingDirectDownload) {
         fail(`${file} does not pin bootstrap release ${item.repository}@${item.version}`);
       }

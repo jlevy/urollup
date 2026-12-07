@@ -153,7 +153,7 @@ prototype is kept in
 
 The workspace has two crates: `crates/urollup-core`, the accounting library, and
 `crates/urollup`, the executable.
-Rust 1.98.0 is pinned in `rust-toolchain.toml`, and the minimum supported Rust version
+Rust 1.100.0 is pinned in `rust-toolchain.toml`, and the minimum supported Rust version
 is 1.85. Work is tracked as [tbd](https://github.com/jlevy/tbd) beads (prefix `uro`).
 Development-only tools are pinned with [uv](https://docs.astral.sh/uv/) (softschema,
 flowmark) and npm (tryscript, taplo).

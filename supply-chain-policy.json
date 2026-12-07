@@ -67,6 +67,23 @@
         }
       },
       {
+        "repository": "github/gh-stack",
+        "repositoryVar": "GH_STACK_REPO",
+        "tag": "v0.1.0",
+        "version": "v0.1.0",
+        "requireAssetDigestsInFiles": true,
+        "files": [
+          ".claude/scripts/ensure-gh-cli.sh",
+          ".codex/ensure-gh-cli.sh"
+        ],
+        "assets": {
+          "darwin-amd64": "sha256:712266939bf40349dce6c8893037b88e0453334d30d06750b61ce1a6c8640bb9",
+          "darwin-arm64": "sha256:5ca98241a265d6de018095cdae5f3c40da5ca782450eec0ea91aa8e3eb183103",
+          "linux-amd64": "sha256:358552dd7dce0a46ce153fe196270cec482b84f080947890aad4061a8d44bc0b",
+          "linux-arm64": "sha256:a79649e121845b7404109de21d65601c09c8c6d021d93738a3428d23986a8841"
+        }
+      },
+      {
         "repository": "astral-sh/uv",
         "tag": "0.13.9",
         "version": "0.13.9",

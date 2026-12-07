@@ -42,7 +42,10 @@ It checks against the authoritative services:
   pull-request jobs grant no write permission, set `persist-credentials: false`, write
   no reusable cache, and run `npm ci --ignore-scripts`.
 - **Scripts:** any shell script under `.claude`, `.codex` or `scripts` that downloads or
-  executes packages is inventoried in the policy; tbd hook copies stay identical.
+  executes packages is inventoried in the policy; shared tbd hook copies stay identical
+  (except `.claude/scripts/ensure-gh-cli.sh` and `.codex/ensure-gh-cli.sh`, which
+  `tbd 0.13.0` generates with agent-specific `GH_SKILL_AGENT` defaults while keeping
+  both files inventoried with asset SHA-256 digests under `bootstrap.githubReleases`).
 
 GitHub API checks use `GITHUB_TOKEN` or `GH_TOKEN` when provided and otherwise reuse the
 local GitHub CLI credential without invoking a shell or printing it.
@@ -289,6 +292,7 @@ Every Cargo crate builds on the 1.85.0 MSRV.
 | uv (CI and `UV_MIN_VERSION`) | 0.13.9 | 2026-11-17 | `uv.lock` upgraded to version 1 revision 5; 0.13.13 held back |
 | cargo-deny | 0.22.0 | 2026-11-19 | 0.22.3 held back |
 | gh (bootstrap, managed by tbd 0.13.0) | 2.97.0 | 2026-07-31 | Pinned with SHA-256 digests in `.claude/scripts/ensure-gh-cli.sh` and `.codex/ensure-gh-cli.sh` |
+| gh-stack (opt-in `--with-stack`, managed by tbd 0.13.0) | 0.1.0 | 2026-07-29 | Pinned with 4 platform SHA-256 digests and skill commit `a1b4a3d` in `.claude/scripts/ensure-gh-cli.sh` and `.codex/ensure-gh-cli.sh` |
 | get-tbd (repo setup / fallback) | 0.13.0 / 0.11.0 | 2026-12-04 / 2026-11-09 | First-party; `tbd setup --auto` upgraded repo surfaces to 0.13.0 (`tbd_fallback_version: 0.11.0`) |
 | tryscript (npm) | 0.4.0 | 2026-11-17 | First-party |
 | softschema (PyPI) | 0.11.0 | 2026-11-30 | First-party |
