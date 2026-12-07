@@ -2030,10 +2030,14 @@ fn reconcile_input(
                 admission.try_charge(Component::Payloads, model::diagnostic_of(&diagnostic))?;
                 diagnostics.push(diagnostic);
             }
-            // Check raw record and advisor token counts against MAX_PLAUSIBLE_TOKENS before
-            // `observe` calls `claude_usage` (`checked_add`), so implausible advisor counts
-            // degrade cleanly to a coverage gap instead of aborting (`uro-3vde`).
-            if !record_counts_plausible(&record) {
+            // Check raw record and advisor token counts (including cumulative sums across
+            // advisor iterations) against MAX_PLAUSIBLE_TOKENS before `observe` calls
+            // `claude_usage` (`checked_add`), so implausible original counts degrade cleanly
+            // to a coverage gap instead of aborting (`uro-3vde`). Copies never invoke
+            // `claude_usage` and must not emit spurious coverage gaps.
+            let is_copy =
+                record.forced_copy || record.is_replayed(&owners) || record.is_foreign_session();
+            if !is_copy && !record_counts_plausible(&record) {
                 let thread = ids.get(&record.native_owner()).cloned();
                 let diagnostic = Diagnostic::new(
                     DiagnosticCode::UsageInconsistency,
@@ -2621,6 +2625,11 @@ fn record_counts_plausible(record: &ParsedRecord) -> bool {
     if raw_counts.into_iter().flatten().any(|v| v > MAX_PLAUSIBLE_TOKENS) {
         return false;
     }
+    let mut sum_input = record.count(Count::Input).unwrap_or(0);
+    let mut sum_cache_read = record.count(Count::CacheRead).unwrap_or(0);
+    let mut sum_cache_write = record.count(Count::CacheWrite).unwrap_or(0);
+    let mut sum_output = record.count(Count::Output).unwrap_or(0);
+    let mut sum_reasoning = record.count(Count::Reasoning).unwrap_or(0);
     for iteration in record.advisors() {
         let advisor_counts = [
             iteration.input,
@@ -2630,6 +2639,21 @@ fn record_counts_plausible(record: &ParsedRecord) -> bool {
             iteration.reasoning,
         ];
         if advisor_counts.into_iter().flatten().any(|v| v > MAX_PLAUSIBLE_TOKENS) {
+            return false;
+        }
+        let add_checked = |acc: &mut u64, add: Option<u64>| -> bool {
+            let Some(next) = acc.checked_add(add.unwrap_or(0)) else {
+                return false;
+            };
+            *acc = next;
+            next <= MAX_PLAUSIBLE_TOKENS
+        };
+        if !add_checked(&mut sum_input, iteration.input)
+            || !add_checked(&mut sum_cache_read, iteration.cache_read)
+            || !add_checked(&mut sum_cache_write, iteration.cache_write)
+            || !add_checked(&mut sum_output, iteration.output)
+            || !add_checked(&mut sum_reasoning, iteration.reasoning)
+        {
             return false;
         }
     }

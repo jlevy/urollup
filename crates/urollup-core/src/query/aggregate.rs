@@ -80,14 +80,17 @@ pub fn report(
 /// Builds daily calendar rows over selected threads.
 pub fn daily(
     sources: &[QuerySource<'_>],
+    index: &SessionIndex,
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<DailyDocument, QueryError> {
-    let aggregate = aggregate_totals(sources, selected, all, None)?;
+    let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
+    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
     let requests: Vec<_> = selected_requests(sources, selected, all).collect();
-    let coverage = coverage_summary(sources, selected, all, None, &requests, &aggregate)?;
+    let coverage =
+        coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
     let mut dated: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
     for selected_request in &requests {
         let date = request_date(selected_request.request, timezone).map(|date| date.to_string());
@@ -117,7 +120,7 @@ pub fn daily(
         query: metadata,
         coverage,
         rows,
-        diagnostics: diagnostic_summaries(sources, selected, all, None)?,
+        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
     })
 }
 
@@ -504,8 +507,7 @@ fn gap_summaries(
                 count: acc.count,
                 threads: usize_count(acc.threads.len(), "affected threads")?,
                 excluded_requests: acc.excluded_requests,
-                excluded_tokens: TokenCounts::from_measures(acc.excluded_tokens)
-                    .unwrap_or_default(),
+                excluded_tokens: TokenCounts::from_measures_saturating(acc.excluded_tokens),
             })
         })
         .collect()
@@ -1173,6 +1175,7 @@ mod tests {
         .expect("report builds");
         let daily = daily(
             &source,
+            &index,
             &selected,
             true,
             QueryMetadata::new("daily", "all", Scope::SelfOnly, &timezone),
@@ -1392,6 +1395,7 @@ mod tests {
         for thread in &selected {
             let days = daily(
                 &source,
+                &index,
                 &BTreeSet::from([thread.clone()]),
                 false,
                 QueryMetadata::new("daily", "session", Scope::SelfOnly, &timezone),

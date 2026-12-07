@@ -84,6 +84,14 @@ fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
     {
         return Ok(zone);
     }
+    if stripped.starts_with('/')
+        && let Ok(meta) = std::fs::metadata(stripped)
+        && meta.len() <= 1024 * 1024
+        && let Ok(bytes) = std::fs::read(stripped)
+        && let Ok(zone) = TimeZone::tzif(stripped, &bytes)
+    {
+        return Ok(zone);
+    }
     let source = TimeZone::get(stripped).expect_err("already failed above");
     Err(QueryError::InvalidTimeZone { name: text.to_owned(), source })
 }
@@ -217,6 +225,23 @@ impl TokenCounts {
             provider_only: measures.provider_only,
             total: measures.total()?,
         })
+    }
+
+    pub(crate) fn from_measures_saturating(measures: TokenMeasures) -> Self {
+        let cache_write = measures.cache_write().unwrap_or(Some(u64::MAX));
+        let total = measures.total().unwrap_or(Some(u64::MAX));
+        Self {
+            uncached_input: measures.uncached_input,
+            cache_read: measures.cache_read,
+            cache_write,
+            cache_write_5m: measures.cache_write_5m,
+            cache_write_1h: measures.cache_write_1h,
+            cache_write_unspecified: measures.cache_write_unspecified,
+            output: measures.output,
+            reasoning: measures.reasoning,
+            provider_only: measures.provider_only,
+            total,
+        }
     }
 }
 

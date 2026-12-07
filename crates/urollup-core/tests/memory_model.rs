@@ -2082,7 +2082,7 @@ fn check_query(report: &mut Report, case: &str, sources: &[(Agent, &Ingested)]) 
     );
     drop((document, text));
     let (document, measured) = measure(|| {
-        query::daily(&query_sources, &selected, true, metadata(), &timezone).expect("daily")
+        query::daily(&query_sources, &index, &selected, true, metadata(), &timezone).expect("daily")
     });
     report.bound("query daily", case, measured.peak, &document_terms(document.rows.len()));
     drop(document);

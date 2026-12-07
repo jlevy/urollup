@@ -1341,7 +1341,7 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<String, 
             }
         }
         Command::Daily(_) => {
-            let document = daily(&sources, &selected, all, metadata, &timezone)
+            let document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
             match args.format {
                 OutputFormat::Table => crate::render::daily(&document, color),

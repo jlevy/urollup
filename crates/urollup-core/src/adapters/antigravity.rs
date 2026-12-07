@@ -365,7 +365,13 @@ pub fn ingest_discovery_with_admission(
         return Err(refusal.into());
     }
 
-    let construction_est = construction_estimate(&decoded, &summaries, &discovery.skipped_links);
+    let construction_est = construction_estimate(
+        &decoded,
+        &summaries,
+        &discovery.skipped_links,
+        &extra_diagnostics,
+        &extra_gaps,
+    );
     decoding.construct(Agent::Antigravity, construction_est)?;
 
     let mut manifest = SnapshotManifest {
@@ -451,12 +457,14 @@ pub fn ingest_discovery_with_admission(
             let evidence = source_slot
                 .map(|slot| EvidenceRef::new(slot, item.entry.cutoff.complete_through, 0))
                 .into_iter();
-            extra_diagnostics.push(Diagnostic::new(
+            let diag = Diagnostic::new(
                 DiagnosticCode::PendingTail,
                 Some(thread_id.clone()),
                 evidence,
                 "unterminated trailing record in Antigravity transcript was deferred",
-            ));
+            );
+            decoding.admission.try_charge(Component::Payloads, model::diagnostic_of(&diag))?;
+            extra_diagnostics.push(diag);
         }
 
         for record in item.records {
@@ -651,6 +659,8 @@ fn construction_estimate(
     decoded: &[DecodedSource],
     summaries: &BTreeMap<String, SummaryMetadata>,
     skipped_links: &[crate::sources::manifest::SkippedLink],
+    extra_diagnostics: &[Diagnostic],
+    extra_gaps: &[CoverageGap],
 ) -> u64 {
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let mut counts = model::ConstructionCounts::default();
@@ -662,6 +672,12 @@ fn construction_estimate(
     .saturating_add(model::sized_vec(count(decoded.len()), model::sizes::MANIFEST_ENTRY))
     .saturating_add(model::KEY_DERIVATION)
     .saturating_add(summaries_heap(summaries));
+    for diag in extra_diagnostics {
+        held = held.saturating_add(model::diagnostic_of(diag));
+    }
+    for gap in extra_gaps {
+        held = held.saturating_add(3 * count(size_of::<CoverageGap>())).saturating_add(gap.heap());
+    }
     for item in decoded {
         counts.decoded_records = counts.decoded_records.saturating_add(count(item.records.len()));
         counts.request_records = counts.request_records.saturating_add(count(item.records.len()));

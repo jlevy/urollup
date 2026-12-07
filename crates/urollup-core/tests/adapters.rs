@@ -1090,6 +1090,7 @@ fn request_scoped_diagnostics_and_gap_magnitudes_survive_session_selection() {
     let codex_source = [QuerySource { agent: Agent::Codex, ingested: &codex_unverified }];
     let daily_doc = daily(
         &codex_source,
+        &codex_index,
         &BTreeSet::new(),
         true,
         QueryMetadata::new("daily", "all", Scope::SelfOnly, &tz),
@@ -1163,6 +1164,44 @@ fn multi_agent_session_selection_isolates_untouched_agent_gaps_after_release_dis
         rep.coverage
     );
     assert!(rep.coverage.gaps.is_empty());
+
+    // Selecting a 0-request Codex thread in `daily` after `release_discovery()` must still
+    // retain Codex's threadless gap (via SessionIndex agent lookup, B1 / uro-28dy).
+    let empty_root = tempfile::tempdir().unwrap();
+    let empty_sessions = empty_root.path().join("sessions/2026/09/01");
+    std::fs::create_dir_all(&empty_sessions).unwrap();
+    std::fs::write(
+        empty_sessions
+            .join("rollout-2026-09-01T10-00-00-019f0000-0000-7000-8000-00cc00000001.jsonl"),
+        r#"{"timestamp":"2026-09-01T10:00:00.000Z","type":"session_meta","payload":{"id":"019f0000-0000-7000-8000-00cc00000001","cli_version":"0.150.0","cwd":"/tmp/demo","source":"cli"}}"#,
+    )
+    .unwrap();
+    let mut empty_codex = ingest_codex(empty_root.path()).unwrap();
+    empty_codex.ledger.gaps.push(CoverageGap::new(
+        UnobservedReason::UnreadableSource,
+        None,
+        Vec::new(),
+    ));
+    let mut daily_index = SessionIndex::default();
+    daily_index.add(Agent::Claude, &claude).unwrap();
+    daily_index.add(Agent::Codex, &empty_codex).unwrap();
+    let empty_codex_threads: BTreeSet<_> = empty_codex.threads.keys().cloned().collect();
+    empty_codex.release_discovery();
+    let daily_sources = [
+        QuerySource { agent: Agent::Claude, ingested: &claude },
+        QuerySource { agent: Agent::Codex, ingested: &empty_codex },
+    ];
+    let daily_doc = urollup_core::query::daily(
+        &daily_sources,
+        &daily_index,
+        &empty_codex_threads,
+        false,
+        QueryMetadata::new("daily", "session", Scope::SelfOnly, &tz),
+        &tz,
+    )
+    .unwrap();
+    assert!(!daily_doc.coverage.complete, "0-request Codex thread must keep Codex threadless gap");
+    assert_eq!(daily_doc.coverage.gaps.len(), 1);
 }
 
 #[test]
