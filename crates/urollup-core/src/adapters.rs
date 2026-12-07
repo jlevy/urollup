@@ -67,10 +67,16 @@ pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
         if seg == ".codex"
             && segments.get(index + 1) == Some(&"worktrees")
             && is_home_prefix(&segments[..index])
-            && let Some(&repo) = segments.get(index + 3)
-            && !is_windows_drive(repo)
         {
-            return Some(repo);
+            if let Some(&repo) = segments.get(index + 3)
+                && !is_windows_drive(repo)
+            {
+                return Some(repo);
+            }
+            // Do not fall through to the `<repo>/.codex/worktrees/<name>` rule when the
+            // prefix is a user home directory, or a truncated path would return the OS
+            // username.
+            continue;
         }
         let is_two_part_worktree = matches!(seg, ".claude" | ".codex" | ".git")
             && segments.get(index + 1) == Some(&"worktrees")
@@ -845,6 +851,8 @@ mod tests {
             project_name_from_cwd(r"C:\Users\alice\.codex\worktrees\8f3a\urollup\src"),
             Some("urollup")
         );
+        // Truncated home-prefix Codex worktree path must not fall back to the OS username.
+        assert_eq!(project_name_from_cwd("/Users/alice/.codex/worktrees/8f3a"), Some("8f3a"));
         // A4: Normalize `..` segments and accept POSIX basenames containing `:`.
         assert_eq!(project_name_from_cwd("/Users/dev/urollup/sub/.."), Some("urollup"));
         assert_eq!(
