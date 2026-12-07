@@ -38,7 +38,7 @@ Total tokens   10,469
 
 COST (list-price estimate)
 Estimate  $0.0209
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (10,469 priced / 0 unpriced tokens)
 
 CACHE
@@ -57,6 +57,13 @@ VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
 unknown         3  10,214     255  10,469  $0.0209
 -------  --------  ------  ------  ------  -------
 TOTAL           3  10,214     255  10,469  $0.0209
+
+AGENT BREAKDOWN
+VALUE   REQUESTS   INPUT  OUTPUT   TOTAL     COST
+------  --------  ------  ------  ------  -------
+claude         3  10,214     255  10,469  $0.0209
+------  --------  ------  ------  ------  -------
+TOTAL          3  10,214     255  10,469  $0.0209
 
 EFFORT BREAKDOWN
 VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
@@ -109,7 +116,7 @@ $ urollup report --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.0208995"
@@ -160,6 +167,34 @@ $ urollup report --all --format json --timezone UTC
       {
         "group": "account",
         "value": "unknown",
+        "requests": {
+          "owned": 3,
+          "ambiguous": 0,
+          "unknown": 0
+        },
+        "tokens": {
+          "uncached_input": 14,
+          "cache_read": 6150,
+          "cache_write": 4050,
+          "cache_write_5m": 4050,
+          "cache_write_1h": 0,
+          "output": 255,
+          "total": 10469
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.0208995"
+          },
+          "priced_tokens": 10469,
+          "unpriced_tokens": 0,
+          "complete": true
+        }
+      }
+    ],
+    "agent": [
+      {
+        "group": "agent",
+        "value": "claude",
         "requests": {
           "owned": 3,
           "ambiguous": 0,
@@ -295,7 +330,7 @@ TOTAL              3        14       6,150        4,050     255  10,469  $0.0209
 
 COST (list-price estimate)
 Estimate  $0.0209
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (10,469 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -332,7 +367,7 @@ $ urollup daily --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.0208995"
@@ -393,7 +428,7 @@ TOTAL (2)                                                                    3  
 
 COST (list-price estimate)
 Estimate  $0.0209
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (10,469 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -430,7 +465,7 @@ $ urollup sessions --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.0208995"
@@ -530,7 +565,7 @@ TOTAL (2)                                                                    3  
 
 COST (list-price estimate)
 Estimate  $0.0209
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (10,469 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -567,7 +602,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.0208995"

@@ -38,7 +38,7 @@ Total tokens   9,994
 
 COST (list-price estimate)
 Estimate  $0.0111
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  7 default-assumed  0 partial  0 unpriced  (9,994 priced / 0 unpriced tokens)
 
 CACHE
@@ -58,6 +58,13 @@ unknown         7  9,696     298  9,994  $0.0111
 -------  --------  -----  ------  -----  -------
 TOTAL           7  9,696     298  9,994  $0.0111
 
+AGENT BREAKDOWN
+VALUE   REQUESTS  INPUT  OUTPUT  TOTAL     COST
+------  --------  -----  ------  -----  -------
+claude         7  9,696     298  9,994  $0.0111
+------  --------  -----  ------  -----  -------
+TOTAL          7  9,696     298  9,994  $0.0111
+
 EFFORT BREAKDOWN
 VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
 -------  --------  -----  ------  -----  -------
@@ -68,8 +75,8 @@ TOTAL           7  9,696     298  9,994  $0.0111
 MODEL BREAKDOWN
 VALUE              REQUESTS  INPUT  OUTPUT  TOTAL     COST
 -----------------  --------  -----  ------  -----  -------
-claude-haiku-4-5          3  2,424      98  2,522  $0.0026
 claude-sonnet-4-5         4  7,272     200  7,472  $0.0085
+claude-haiku-4-5          3  2,424      98  2,522  $0.0026
 -----------------  --------  -----  ------  -----  -------
 TOTAL                     7  9,696     298  9,994  $0.0111
 
@@ -110,7 +117,7 @@ $ urollup report --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.0111125"
@@ -161,6 +168,34 @@ $ urollup report --all --format json --timezone UTC
       {
         "group": "account",
         "value": "unknown",
+        "requests": {
+          "owned": 7,
+          "ambiguous": 0,
+          "unknown": 0
+        },
+        "tokens": {
+          "uncached_input": 46,
+          "cache_read": 7100,
+          "cache_write": 2550,
+          "cache_write_5m": 2550,
+          "cache_write_1h": 0,
+          "output": 298,
+          "total": 9994
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.0111125"
+          },
+          "priced_tokens": 9994,
+          "unpriced_tokens": 0,
+          "complete": true
+        }
+      }
+    ],
+    "agent": [
+      {
+        "group": "agent",
+        "value": "claude",
         "requests": {
           "owned": 7,
           "ambiguous": 0,
@@ -322,7 +357,7 @@ TOTAL              7        46       7,100        2,550     298  9,994  $0.0111
 
 COST (list-price estimate)
 Estimate  $0.0111
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  7 default-assumed  0 partial  0 unpriced  (9,994 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -359,7 +394,7 @@ $ urollup daily --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.0111125"
@@ -422,7 +457,7 @@ TOTAL (4)                                                                    7  
 
 COST (list-price estimate)
 Estimate  $0.0111
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  7 default-assumed  0 partial  0 unpriced  (9,994 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -459,7 +494,7 @@ $ urollup sessions --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.0111125"
@@ -625,7 +660,7 @@ TOTAL (4)                                                                    7  
 
 COST (list-price estimate)
 Estimate  $0.0111
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  7 default-assumed  0 partial  0 unpriced  (9,994 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -662,7 +697,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.0111125"

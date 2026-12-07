@@ -16,8 +16,10 @@ pins Codex producer evidence to `6b9826e3aa83b1a5947db50f4332cb9c65f1b340`
 [paginated-subagent research](../project/research/research-2026-10-10-codex-paginated-subagent-boundary.md)
 covers the later legacy-to-paginated rollout migration.
 Direct `token_usage_record` evidence begins with `rust-v0.153.0`; older formats use
-cumulative events. These are evidence points, not a tested compatibility claim for every
-intervening or later release.
+cumulative events. Schema compatibility is verified through Codex CLI `0.173.0`; newer
+rollout versions emit a non-fatal `format-drift` diagnostic.
+These are evidence points, not a tested compatibility claim for every intervening or
+later release.
 
 ## Discovery and Framing
 

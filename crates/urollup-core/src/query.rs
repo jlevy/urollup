@@ -103,6 +103,8 @@ fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
 /// A report grouping supported in milestone 0.1.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum GroupBy {
+    /// Coding agent (`claude`, `codex`, `antigravity`).
+    Agent,
     /// Logical project from the owning thread.
     Project,
     /// Stable account attribution.
@@ -117,6 +119,7 @@ impl GroupBy {
     /// The stable output token.
     pub const fn token(self) -> &'static str {
         match self {
+            Self::Agent => "agent",
             Self::Project => "project",
             Self::Account => "account",
             Self::Model => "model",

@@ -885,7 +885,13 @@ fn pricing_and_breakdowns(
     groups: &BTreeSet<GroupBy>,
 ) -> Result<(PricingSummary, BTreeMap<String, Vec<GroupRow>>), QueryError> {
     let requested = if groups.is_empty() {
-        BTreeSet::from([GroupBy::Project, GroupBy::Account, GroupBy::Model, GroupBy::Effort])
+        BTreeSet::from([
+            GroupBy::Agent,
+            GroupBy::Project,
+            GroupBy::Account,
+            GroupBy::Model,
+            GroupBy::Effort,
+        ])
     } else {
         groups.clone()
     };
@@ -925,7 +931,7 @@ fn pricing_and_breakdowns(
                     }
                     continue;
                 }
-                let value = group_value(group, selected.0, index);
+                let value = group_value(group, *agent, selected.0, index);
                 rows.entry(value).or_default().add(ownership, measures, &priced)?;
             }
         }
@@ -942,8 +948,9 @@ fn pricing_and_breakdowns(
     Ok((pricing_acc.into_summary(), result))
 }
 
-fn group_value(group: GroupBy, request: &Request, index: &SessionIndex) -> String {
+fn group_value(group: GroupBy, agent: Agent, request: &Request, index: &SessionIndex) -> String {
     match group {
+        GroupBy::Agent => agent.token().to_owned(),
         GroupBy::Project => project_for_owners(request, index),
         // No adapter records a stable account identifier yet.
         GroupBy::Account => "unknown".to_owned(),
@@ -1466,7 +1473,9 @@ mod tests {
             sessions.rows[0].session.as_deref(),
             Some("00000000-0000-4000-8000-000200000001")
         );
-        assert_eq!(report.breakdowns.len(), 4);
+        assert_eq!(report.breakdowns.len(), 5);
+        assert!(report.breakdowns.contains_key(GroupBy::Agent.token()));
+        assert_eq!(report.breakdowns[GroupBy::Agent.token()][0].value, "claude");
         assert!(report.breakdowns.contains_key(GroupBy::Model.token()));
     }
 

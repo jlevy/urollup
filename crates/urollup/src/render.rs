@@ -1,7 +1,9 @@
 //! Deterministic, aligned terminal-table rendering for milestone 0.1 reports.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 
 use clap::builder::styling::{AnsiColor, Style as AnsiStyle};
 
@@ -137,7 +139,7 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     out
 }
 
-pub(crate) fn report(document: &ReportDocument, color: bool) -> String {
+pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZeroUsize>) -> String {
     let mut output = String::new();
     let _ = writeln!(output, "{}", paint("urollup report", STYLE_HEADING, color));
     write_query(&mut output, &document.query);
@@ -186,25 +188,61 @@ pub(crate) fn report(document: &ReportDocument, color: bool) -> String {
             ("TOTAL", Align::Right),
             ("COST", Align::Right),
         ]);
+        let mut sorted_rows: Vec<_> = rows.iter().collect();
+        sorted_rows.sort_by(|left, right| {
+            Reverse(left.tokens.total.unwrap_or(0))
+                .cmp(&Reverse(right.tokens.total.unwrap_or(0)))
+                .then_with(|| {
+                    Reverse(request_total(left.requests))
+                        .cmp(&Reverse(request_total(right.requests)))
+                })
+                .then_with(|| left.value.cmp(&right.value))
+        });
+        let visible_limit = top.map_or(sorted_rows.len(), NonZeroUsize::get);
         let mut sum_requests = 0_u64;
         let mut sum_input = OptionalSum::default();
         let mut sum_output = OptionalSum::default();
         let mut sum_total = OptionalSum::default();
         let mut sum_cost = CostRollup::default();
-        for row in rows {
+        let mut other_count = 0_u64;
+        let mut other_requests = 0_u64;
+        let mut other_input = OptionalSum::default();
+        let mut other_output = OptionalSum::default();
+        let mut other_total = OptionalSum::default();
+        let mut other_cost = CostRollup::default();
+        for (index, row) in sorted_rows.into_iter().enumerate() {
             let reqs = request_total(row.requests);
             sum_requests = sum_requests.saturating_add(reqs);
             sum_input.add(inclusive_input_value(&row.tokens));
             sum_output.add(row.tokens.output);
             sum_total.add(row.tokens.total);
             sum_cost.add(&row.cost);
+            if index < visible_limit {
+                table.push(vec![
+                    truncate_label(&row.value, MAX_LABEL_WIDTH),
+                    number(reqs),
+                    input(&row.tokens),
+                    optional_number(row.tokens.output),
+                    optional_number(row.tokens.total),
+                    format_cost(&row.cost),
+                ]);
+            } else {
+                other_count = other_count.saturating_add(1);
+                other_requests = other_requests.saturating_add(reqs);
+                other_input.add(inclusive_input_value(&row.tokens));
+                other_output.add(row.tokens.output);
+                other_total.add(row.tokens.total);
+                other_cost.add(&row.cost);
+            }
+        }
+        if other_count > 0 {
             table.push(vec![
-                truncate_label(&row.value, MAX_LABEL_WIDTH),
-                number(reqs),
-                input(&row.tokens),
-                optional_number(row.tokens.output),
-                optional_number(row.tokens.total),
-                format_cost(&row.cost),
+                format!("other ({} more)", number(other_count)),
+                number(other_requests),
+                optional_number(other_input.value),
+                optional_number(other_output.value),
+                optional_number(other_total.value),
+                other_cost.format(),
             ]);
         }
         if !rows.is_empty() {
@@ -545,23 +583,41 @@ fn format_amounts(amounts: &BTreeMap<String, Decimal>, complete: bool) -> String
 
 fn format_decimal_currency(currency: &str, amount: Decimal) -> String {
     let text = amount.to_string();
-    let display = if let Some((whole, frac)) = text.split_once('.') {
-        if frac.len() < 2 {
-            format!("{whole}.{frac:0<2}")
-        } else if frac.len() <= 4 {
-            text
-        } else {
-            round_half_up_4(whole, frac)
-        }
+    let (whole, frac) = text.split_once('.').unwrap_or((text.as_str(), ""));
+    let (rounded_whole, rounded_frac) = if whole.len() >= 2 {
+        round_half_up(whole, frac, 2)
+    } else if frac.len() <= 2 {
+        (whole.to_owned(), format!("{frac:0<2}"))
+    } else if frac.len() <= 4 {
+        (whole.to_owned(), frac.to_owned())
     } else {
-        format!("{text}.00")
+        let (w, f) = round_half_up(whole, frac, 4);
+        if w.len() >= 2 { round_half_up(&w, &f, 2) } else { (w, f) }
     };
+    let display = format!("{}.{rounded_frac}", insert_thousands_commas(&rounded_whole));
     if currency == "USD" { format!("${display}") } else { format!("{currency} {display}") }
 }
 
-fn round_half_up_4(whole: &str, frac: &str) -> String {
-    let mut digits: Vec<u8> = whole.bytes().chain(frac.bytes().take(4)).map(|b| b - b'0').collect();
-    let round_up = frac.as_bytes().get(4).is_some_and(|&b| b >= b'5');
+fn insert_thousands_commas(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - index;
+        if index > 0 && remaining.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn round_half_up(whole: &str, frac: &str, places: usize) -> (String, String) {
+    let mut digits: Vec<u8> = whole
+        .bytes()
+        .chain(frac.bytes().take(places))
+        .chain(std::iter::repeat_n(b'0', places.saturating_sub(frac.len())))
+        .map(|b| b - b'0')
+        .collect();
+    let round_up = frac.as_bytes().get(places).is_some_and(|&b| b >= b'5');
     if round_up {
         let mut carry = 1_u8;
         for d in digits.iter_mut().rev() {
@@ -578,15 +634,10 @@ fn round_half_up_4(whole: &str, frac: &str) -> String {
             digits.insert(0, carry);
         }
     }
-    let split = digits.len() - 4;
-    let mut out = String::with_capacity(digits.len() + 1);
-    for (i, d) in digits.into_iter().enumerate() {
-        if i == split {
-            out.push('.');
-        }
-        out.push(char::from(b'0' + d));
-    }
-    out
+    let split = digits.len() - places;
+    let out_whole: String = digits[..split].iter().map(|&d| char::from(b'0' + d)).collect();
+    let out_frac: String = digits[split..].iter().map(|&d| char::from(b'0' + d)).collect();
+    (out_whole, out_frac)
 }
 
 fn write_coverage(output: &mut String, coverage: &CoverageSummary, color: bool) {
@@ -725,7 +776,12 @@ mod tests {
         assert_eq!(super::format_decimal_currency("USD", dec("0.0395985")), "$0.0396");
         assert_eq!(super::format_decimal_currency("USD", dec("0.14875")), "$0.1488");
         assert_eq!(super::format_decimal_currency("USD", dec("0.99999")), "$1.0000");
+        assert_eq!(super::format_decimal_currency("USD", dec("9.99999")), "$10.00");
+        assert_eq!(super::format_decimal_currency("USD", dec("10.005")), "$10.01");
+        assert_eq!(super::format_decimal_currency("USD", dec("1600.2421")), "$1,600.24");
+        assert_eq!(super::format_decimal_currency("USD", dec("198396.826")), "$198,396.83");
         assert_eq!(super::format_decimal_currency("EUR", dec("0.25")), "EUR 0.25");
+        assert_eq!(super::format_decimal_currency("EUR", dec("1234.567")), "EUR 1,234.57");
     }
 
     #[test]
@@ -798,5 +854,79 @@ mod tests {
         assert!(!out.contains("No Claude Code"));
 
         assert_eq!(super::truncate_label("bad\nname\twith\rctrl", 40), "bad name with ctrl");
+    }
+
+    #[test]
+    fn report_breakdowns_sort_by_usage_desc_and_rollup_tail_with_top() {
+        use std::collections::BTreeMap;
+        use std::num::NonZeroUsize;
+        use urollup_core::accounting::money::Decimal;
+        use urollup_core::query::{
+            AggregateTotals, CacheSummary, GroupRow, ReportDocument, SizeSummary,
+        };
+
+        let timezone = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let row = |value: &str, reqs: u64, total: u64, cost: &str| GroupRow {
+            group: "project".to_owned(),
+            value: value.to_owned(),
+            requests: RequestCounts { owned: reqs, ..RequestCounts::default() },
+            tokens: TokenCounts {
+                uncached_input: Some(total),
+                output: Some(0),
+                total: Some(total),
+                ..TokenCounts::default()
+            },
+            cost: CostSummary {
+                known_amounts: BTreeMap::from([(
+                    "USD".to_owned(),
+                    cost.parse::<Decimal>().unwrap(),
+                )]),
+                priced_tokens: total,
+                unpriced_tokens: 0,
+                complete: true,
+            },
+        };
+        let mut breakdowns = BTreeMap::new();
+        breakdowns.insert(
+            "project".to_owned(),
+            vec![
+                row("alpha", 1, 100, "0.10"),
+                row("beta", 3, 500, "0.50"),
+                row("gamma", 2, 250, "0.25"),
+                row("delta", 4, 100, "0.15"),
+            ],
+        );
+        let doc = ReportDocument {
+            schema_version: 2,
+            query: QueryMetadata::new("report", "all", Scope::SelfOnly, &timezone),
+            coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
+            pricing: PricingSummary::default(),
+            cache: CacheSummary::default(),
+            diagnostics: Vec::new(),
+            breakdowns,
+            sizes: SizeSummary::default(),
+            totals: AggregateTotals {
+                requests: RequestCounts { owned: 10, ..RequestCounts::default() },
+                tokens: TokenCounts { total: Some(950), ..TokenCounts::default() },
+                unresolved: urollup_core::query::SideTotals::default(),
+                possible: urollup_core::query::SideTotals::default(),
+            },
+        };
+
+        let full = super::report(&doc, false, None);
+        let beta_pos = full.find("beta").unwrap();
+        let gamma_pos = full.find("gamma").unwrap();
+        let delta_pos = full.find("delta").unwrap();
+        let alpha_pos = full.find("alpha").unwrap();
+        assert!(beta_pos < gamma_pos && gamma_pos < delta_pos && delta_pos < alpha_pos);
+
+        let top2 = super::report(&doc, false, NonZeroUsize::new(2));
+        assert!(top2.contains("beta"));
+        assert!(top2.contains("gamma"));
+        assert!(!top2.contains("delta"));
+        assert!(!top2.contains("alpha"));
+        assert!(top2.contains("other (2 more)"));
+        assert!(top2.contains("$0.25")); // 0.10 + 0.15 rolled into other
+        assert!(top2.contains("$1.00")); // total conserved
     }
 }

@@ -255,6 +255,10 @@ struct ReportArgs {
     // `--agent`, `--since`, and `--until` and precedes `--source`.
     #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 9)]
     group_by: Vec<GroupByArg>,
+
+    /// Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON output stays complete
+    #[arg(long, value_name = "N")]
+    top: Option<NonZeroUsize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -299,6 +303,7 @@ enum OutputFormat {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum GroupByArg {
+    Agent,
     Project,
     Account,
     Model,
@@ -308,6 +313,7 @@ enum GroupByArg {
 impl From<GroupByArg> for GroupBy {
     fn from(value: GroupByArg) -> Self {
         match value {
+            GroupByArg::Agent => Self::Agent,
             GroupByArg::Project => Self::Project,
             GroupByArg::Account => Self::Account,
             GroupByArg::Model => Self::Model,
@@ -1452,7 +1458,7 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             let document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.format {
-                OutputFormat::Table => crate::render::report(&document, color),
+                OutputFormat::Table => crate::render::report(&document, color, report_args.top),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
             };
@@ -1936,10 +1942,11 @@ mod tests {
             "--no-default-sources",
         ])
         .expect("selection flags parse");
-        let Command::Report(ReportArgs { selection, group_by }) = cli.command else {
+        let Command::Report(ReportArgs { selection, group_by, top }) = cli.command else {
             panic!("expected report command");
         };
         assert!(group_by.is_empty());
+        assert!(top.is_none());
         assert!(selection.current);
         assert_eq!(selection.sessions, ["native-one", "thr-two"]);
         assert!(selection.all);

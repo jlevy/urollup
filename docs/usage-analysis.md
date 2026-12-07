@@ -66,10 +66,12 @@ lists each open fix.
 
 Each command currently rereads the logs.
 Separate commands can observe different input when sessions are active.
-`report --group-by project,model` produces separate project and model breakdowns, not
-project × model rows.
-Only `report` takes `--group-by`; `daily` and `sessions` reject it as a usage error
-(exit 2) until joint grouping is implemented.
+`report --group-by agent,project,model` produces separate agent, project and model
+breakdowns, not joint cross-product rows.
+Breakdown tables sort by total tokens descending; pass `--top <N>` to cap each breakdown
+table and roll remaining rows into an `other` row (JSON output stays complete).
+Only `report` takes `--group-by` and `--top`; `daily` and `sessions` reject them as
+usage errors (exit 2) until joint grouping is implemented.
 
 `sessions` prints one row per session, plus one `unowned` row per agent for requests no
 single session owns, such as a response two sessions both record.
@@ -92,7 +94,7 @@ diagnostic detail; keep it local unless you have reviewed it for the intended re
 | Token totals and model breakdown | Available in `report` | Joint dimensions and metric coverage |
 | Daily totals | Available in the selected timezone | Group by day together with agent/provider/model |
 | Weeks and months | No native command yet; daily token sums can be rebucketed externally | Native calendar queries and explicit week start |
-| Claude, Codex and Antigravity | Session rows identify agent; `--agent` filters discovery and reports | First-class agent grouping across joint dimensions |
+| Claude, Codex and Antigravity | `report --group-by agent` prints an `AGENT BREAKDOWN`; session rows identify agent; `--agent` filters discovery and reports | First-class agent grouping across joint dimensions |
 | Provider and account | Provider grouping absent; `report --group-by account` is accepted, but every row is `unknown` because no adapter records an account | Recorded or explicitly mapped provider basis; unknown account retained |
 | Cache-read and cache-write tokens | Available; `report` also exposes cache-read/write request counts and known/unknown cache coverage (`cache`) | Per-dimension cache breakdowns |
 | Tool calls and usage durations | Not exposed by current reports | Native evidence, tool counts and separate time measures |

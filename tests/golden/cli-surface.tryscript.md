@@ -87,7 +87,7 @@ No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check 
 
 COST (list-price estimate)
 Estimate  -
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  0 default-assumed  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -108,7 +108,7 @@ No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check 
 
 COST (list-price estimate)
 Estimate  -
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  0 default-assumed  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -140,12 +140,13 @@ Options:
       --agent <AGENT>            Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
       --since <DATE_OR_INSTANT>  Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
       --until <DATE_OR_INSTANT>  Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
-      --group-by <DIMENSION>     One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: project, account, model, effort]
+      --group-by <DIMENSION>     One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: agent, project, account, model, effort]
       --source <PATH>            Add a source root or JSONL artifact; repeatable
       --no-default-sources       Read only paths named by --source
       --max-ram <SIZE>           Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
       --max-rows <N>             Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
       --require-priced           Exit with status 3 if any counted request or token lacks a matching list-price rate
+      --top <N>                  Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON output stays complete
   -h, --help                     Print help (see more with '--help')
 ? 0
 ```
