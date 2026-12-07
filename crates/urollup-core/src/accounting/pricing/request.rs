@@ -97,6 +97,7 @@ fn price_model(
                     } else {
                         UnpricedReason::MissingModel
                     }),
+                    assumed_cache_write_lifetime: false,
                 },
             });
         }
@@ -128,5 +129,9 @@ fn price_model(
         defaults.geography
     });
     let key = PriceKey { provider, channel, tier, speed, geography, model: model_name };
-    Ok(ModelPrice { model, assumed, price: price_component(table, key, date, &usage)? })
+    let price = price_component(table, key, date, &usage)?;
+    if price.assumed_cache_write_lifetime {
+        assumed.push("cache_write_lifetime");
+    }
+    Ok(ModelPrice { model, assumed, price })
 }

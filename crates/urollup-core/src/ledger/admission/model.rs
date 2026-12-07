@@ -776,7 +776,7 @@ pub const QUERY_FIXED: u64 = 64 << 10;
 
 /// One-time process-static built-in list-price table initialized on the first priced query
 /// (including the interned built-in model/provider names).
-pub const BUILTIN_PRICE_TABLE: u64 = 512 << 10;
+pub const BUILTIN_PRICE_TABLE: u64 = 768 << 10;
 
 /// A phase's modeled heap, broken down by the ledger's charge components, as slice 7's
 /// statistics line prints it. [`PhaseEstimate::total`] is what a checkpoint compares.
@@ -843,9 +843,11 @@ pub const fn render(rendered: u64) -> u64 {
 }
 
 /// The query's working set over `requests` counted requests that yields `rows` rows and
-/// renders `rendered` bytes: the document and its rendering.
+/// renders `rendered` bytes: the process-static price table intern, the document, and its
+/// rendering.
 pub const fn query(requests: u64, rows: u64, rendered: u64) -> PhaseEstimate {
     PhaseEstimate {
+        interns: BUILTIN_PRICE_TABLE,
         reserves: query_document(requests, rows).saturating_add(render(rendered)),
         ..PhaseEstimate::ZERO
     }
@@ -990,10 +992,11 @@ impl ReconcileCounts {
             .map(|model| model.name.as_str())
             .collect();
         // Each dimension's distinct names, as its conflict lists them.
-        let mut pricing: [BTreeSet<&str>; 4] = Default::default();
+        let mut pricing: [BTreeSet<&str>; 5] = Default::default();
         for context in input.requests.iter().filter_map(|observation| observation.pricing) {
             let names = [
                 context.provider,
+                context.billing_channel,
                 context.service_tier.map(|tier| tier.name),
                 context.speed,
                 context.inference_geo,
@@ -1609,7 +1612,7 @@ mod tests {
         };
         assert_eq!(
             (parts(Agent::Codex), parts(Agent::Claude)),
-            ((40, 86, 24, 191, 93, 182, 48, 0), (134, 255, 24, 191, 93, 182, 48, 68))
+            ((40, 86, 24, 191, 93, 183, 48, 0), (134, 255, 24, 191, 93, 183, 48, 68))
         );
         for agent in [Agent::Codex, Agent::Claude] {
             for members in [0, 1, 2, 7, 100, 1_000, 100_000] {
@@ -1734,6 +1737,9 @@ mod tests {
         }
         let saturated = ReconcileCounts { observations: u64::MAX, ..counts };
         assert_eq!(grouping_estimate(Agent::Claude, &saturated).total(), u64::MAX);
-        assert_eq!(query(10, 2, 100).total(), 10 * 48 + 2 * 1024 + 300 + (64 << 10));
+        assert_eq!(
+            query(10, 2, 100).total(),
+            BUILTIN_PRICE_TABLE + 10 * 48 + 2 * 1024 + 300 + (64 << 10)
+        );
     }
 }

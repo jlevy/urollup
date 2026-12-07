@@ -90,7 +90,8 @@ The pricing context of a turn is the provider and selected tier its thread had w
   ([`mod.rs:3533-3549`](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/core/src/session/mod.rs#L3533-L3549)),
   and leaves future thread settings unchanged on a turn-scoped update
   ([`step_activation.rs:338-343`](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/core/src/session/step_activation.rs#L338-L343)).
-  How a rate match treats that basis is decided under `uro-wuby`.
+  List-price valuation matches against that recorded tier while labeling
+  `TierBasis::ThreadSetting` requests as default-assumed (`service_tier`).
 
 Tier comes from recorded events, never the user’s configuration, and an unknown tier
 string is kept as recorded, never mapped to standard.

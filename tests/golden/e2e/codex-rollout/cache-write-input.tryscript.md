@@ -39,6 +39,7 @@ COST (list-price estimate)
 Estimate  $0.0078+
 Table     urollup-2026.12 (reviewed 2026-12-06)
 Coverage  0 priced  1 default-assumed  4 partial  0 unpriced  (3,780 priced / 1,000 unpriced tokens)
+Unpriced  missing-category-rate x4
 
 CACHE
 Requests  4 cache-read  4 cache-write  (5 known / 0 unknown cache)  Read share 56.5%
@@ -108,7 +109,10 @@ $ urollup report --all --format json --timezone UTC
     "unpriced_requests": 0,
     "unknown_usage_requests": 0,
     "priced_tokens": 3780,
-    "unpriced_tokens": 1000
+    "unpriced_tokens": 1000,
+    "unpriced_reasons": {
+      "missing-category-rate": 4
+    }
   },
   "cache": {
     "requests_with_cache_read": 4,
@@ -308,6 +312,7 @@ COST (list-price estimate)
 Estimate  $0.0078+
 Table     urollup-2026.12 (reviewed 2026-12-06)
 Coverage  0 priced  1 default-assumed  4 partial  0 unpriced  (3,780 priced / 1,000 unpriced tokens)
+Unpriced  missing-category-rate x4
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -354,7 +359,10 @@ $ urollup daily --all --format json --timezone UTC
     "unpriced_requests": 0,
     "unknown_usage_requests": 0,
     "priced_tokens": 3780,
-    "unpriced_tokens": 1000
+    "unpriced_tokens": 1000,
+    "unpriced_reasons": {
+      "missing-category-rate": 4
+    }
   },
   "rows": [
     {
@@ -403,6 +411,7 @@ COST (list-price estimate)
 Estimate  $0.0078+
 Table     urollup-2026.12 (reviewed 2026-12-06)
 Coverage  0 priced  1 default-assumed  4 partial  0 unpriced  (3,780 priced / 1,000 unpriced tokens)
+Unpriced  missing-category-rate x4
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -449,7 +458,10 @@ $ urollup sessions --all --format json --timezone UTC
     "unpriced_requests": 0,
     "unknown_usage_requests": 0,
     "priced_tokens": 3780,
-    "unpriced_tokens": 1000
+    "unpriced_tokens": 1000,
+    "unpriced_reasons": {
+      "missing-category-rate": 4
+    }
   },
   "rows": [
     {
@@ -535,6 +547,7 @@ COST (list-price estimate)
 Estimate  $0.0078+
 Table     urollup-2026.12 (reviewed 2026-12-06)
 Coverage  0 priced  1 default-assumed  4 partial  0 unpriced  (3,780 priced / 1,000 unpriced tokens)
+Unpriced  missing-category-rate x4
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -581,7 +594,10 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
     "unpriced_requests": 0,
     "unknown_usage_requests": 0,
     "priced_tokens": 3780,
-    "unpriced_tokens": 1000
+    "unpriced_tokens": 1000,
+    "unpriced_reasons": {
+      "missing-category-rate": 4
+    }
   },
   "rows": [
     {

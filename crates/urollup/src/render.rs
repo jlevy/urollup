@@ -185,7 +185,7 @@ fn write_cache(output: &mut String, cache: &CacheSummary, color: bool) {
     let _ = writeln!(output, "{}", paint("CACHE", STYLE_HEADING, color));
     let share = match (cache.cache_read_tokens, cache.inclusive_input_tokens) {
         (Some(read), Some(input)) if input > 0 => {
-            let tenths = (u128::from(read) * 1000) / u128::from(input);
+            let tenths = (u128::from(read) * 2000 + u128::from(input)) / (u128::from(input) * 2);
             format!("{}.{}%", tenths / 10, tenths % 10)
         }
         _ => "-".to_owned(),

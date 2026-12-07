@@ -43,7 +43,7 @@ Coverage  0 priced  0 default-assumed  0 partial  2 unpriced  (0 priced / 954,84
 Unpriced  no-matching-rate x2
 
 CACHE
-Requests  2 cache-read  2 cache-write  (2 known / 0 unknown cache)  Read share 98.5%
+Requests  2 cache-read  2 cache-write  (2 known / 0 unknown cache)  Read share 98.6%
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0

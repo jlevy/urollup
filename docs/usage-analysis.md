@@ -183,13 +183,12 @@ cross a pricing threshold.
 Multi-model requests also need their usage components priced separately; a model
 breakdown’s request counts are not necessarily additive across models.
 
-The planned workflow distinguishes historical rates at each request date from a chosen
-price-table date applied to the entire history.
-It records the table version, currency, aliases and overrides, and reports priced,
-default-assumed and unpriced coverage.
+The built-in offline price table (`urollup-2026.12`) matches historical effective dates
+for each request, records the table version, review date, currency and staleness, and
+reports priced, default-assumed, partial and unpriced coverage separately.
 Unknown usage has unknown cost; it is never silently valued at zero.
-See [the pricing design](urollup-design.md#45-price-table) and `uro-wuby`, `uro-neii`
-and `uro-381f`. No current dollar rates or cost totals are claimed by this guide.
+External override tables and custom price-table dates remain planned follow-up work; see
+[the pricing design](urollup-design.md#45-price-table).
 
 ## Planned Reusable Workflow
 

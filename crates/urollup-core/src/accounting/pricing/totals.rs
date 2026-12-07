@@ -51,7 +51,11 @@ impl CostTotals {
         let mut assumed = false;
         for model in &request.models {
             let priced = &model.price;
-            if let Some(currency) = &priced.currency {
+            let has_known_amount = priced.tokens.priced_tokens > 0
+                || (priced.unmatched.is_none()
+                    && priced.tokens.unpriced_tokens == 0
+                    && priced.tokens.unknown_usage.is_empty());
+            if has_known_amount && let Some(currency) = &priced.currency {
                 let amount = self.known_amounts.entry(currency.clone()).or_default();
                 *amount = amount.checked_add(priced.tokens.known_amount)?;
             }
@@ -96,6 +100,7 @@ mod tests {
             price: ComponentPrice {
                 currency: Some(currency.to_owned()),
                 unmatched: None,
+                assumed_cache_write_lifetime: false,
                 tokens: TokenPrice {
                     known_amount: "0.25".parse().expect("synthetic amount"),
                     priced_tokens: 100,
@@ -139,5 +144,33 @@ mod tests {
             total.add(&RequestPrice { missing_usage: false, models: vec![model("USD")] }).is_err()
         );
         assert_eq!(total, before);
+    }
+
+    #[test]
+    fn unpriced_request_on_matched_currency_row_does_not_emit_synthetic_zero() {
+        let mut total = CostTotals::default();
+        let unpriced = ModelPrice {
+            model: None,
+            assumed: Vec::new(),
+            price: ComponentPrice {
+                currency: Some("USD".to_owned()),
+                unmatched: None,
+                assumed_cache_write_lifetime: false,
+                tokens: TokenPrice {
+                    known_amount: "0".parse().unwrap(),
+                    priced_tokens: 0,
+                    unpriced_tokens: 500,
+                    unknown_usage: vec!["uncached_input", "cache_read", "output"],
+                },
+            },
+        };
+        total.add(&RequestPrice { missing_usage: false, models: vec![unpriced] }).unwrap();
+        assert_eq!(total.unpriced_requests, 1);
+        assert_eq!(total.priced_requests, 0);
+        assert!(
+            total.known_amounts.is_empty(),
+            "must not emit synthetic $0: {:?}",
+            total.known_amounts
+        );
     }
 }

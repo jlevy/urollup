@@ -41,7 +41,7 @@ Table     urollup-2026.12 (reviewed 2026-12-06)
 Coverage  0 priced  4 default-assumed  0 partial  0 unpriced  (73,200 priced / 0 unpriced tokens)
 
 CACHE
-Requests  4 cache-read  0 cache-write  (4 known / 0 unknown cache)  Read share 84.2%
+Requests  4 cache-read  0 cache-write  (4 known / 0 unknown cache)  Read share 84.3%
 
 COVERAGE
 Status complete  Copies excluded 5  Limit observations 0

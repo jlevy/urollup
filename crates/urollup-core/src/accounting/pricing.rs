@@ -19,6 +19,8 @@ pub struct ComponentPrice {
     pub tokens: TokenPrice,
     /// Why the rate lookup failed, separate from missing individual category rates.
     pub unmatched: Option<table::UnpricedReason>,
+    /// Whether nonzero `cache_write_unspecified` tokens were priced via a default-TTL rate.
+    pub assumed_cache_write_lifetime: bool,
 }
 
 /// Match a resolved pricing key, then price its disjoint token categories.
@@ -44,11 +46,14 @@ pub fn price_component(
             currency: Some(row.currency.clone()),
             tokens: price_tokens(usage, &row.rates)?,
             unmatched: None,
+            assumed_cache_write_lifetime: row.rates.cache_write_unspecified.is_some()
+                && usage.cache_write_unspecified.is_some_and(|count| count > 0),
         }),
         Err(reason) => Ok(ComponentPrice {
             currency: None,
             tokens: price_tokens(usage, &TokenRates::default())?,
             unmatched: Some(reason),
+            assumed_cache_write_lifetime: false,
         }),
     }
 }

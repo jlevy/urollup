@@ -88,7 +88,6 @@ fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
     }
     if stripped.starts_with('/')
         && let Ok(meta) = std::fs::metadata(stripped)
-        && meta.is_file()
         && meta.len() <= 1024 * 1024
         && let Ok(bytes) = std::fs::read(stripped)
         && let Ok(zone) = TimeZone::tzif(stripped, &bytes)

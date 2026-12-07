@@ -103,6 +103,7 @@ struct OpenAiSpec {
     input: &'static str,
     cache_read: &'static str,
     output: &'static str,
+    long_context: Option<(u64, &'static str, &'static str, &'static str)>,
     supports_tiers: bool,
 }
 
@@ -156,7 +157,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
     let us_factor = dec("1.1");
 
     for &model in spec.models {
-        for (geo, factor) in [("global", None), ("us", Some(us_factor))] {
+        for (geo, factor) in [("global", None), ("not_available", None), ("us", Some(us_factor))] {
             let scaled_base = factor.map_or(base_rates, |f| scale_rates(&base_rates, f));
             let key = PriceKey {
                 provider: Name::new("anthropic"),
@@ -223,29 +224,61 @@ fn push_openai(rows: &mut Vec<PriceRow>, spec: OpenAiSpec) {
         output: Some(dec(spec.output)),
         provider_only: None,
     };
+    let long_rates = spec.long_context.map(|(threshold, input, read, out)| {
+        (
+            threshold,
+            TokenRates {
+                uncached_input: Some(dec(input)),
+                cache_read: Some(dec(read)),
+                cache_write_5m: None,
+                cache_write_1h: None,
+                cache_write_unspecified: None,
+                output: Some(dec(out)),
+                provider_only: None,
+            },
+        )
+    });
     let tiers: &[(&str, Option<&str>)] = if spec.supports_tiers {
-        &[("standard", None), ("priority", Some("2")), ("flex", Some("0.5"))]
+        &[
+            ("standard", None),
+            ("default", None),
+            ("priority", Some("2")),
+            ("fast", Some("2")),
+            ("flex", Some("0.5")),
+        ]
     } else {
-        &[("standard", None)]
+        &[("standard", None), ("default", None)]
     };
     for &model in spec.models {
         for &(tier, mult) in tiers {
             let rates = mult.map_or(base_rates, |m| scale_rates(&base_rates, dec(m)));
+            let key = PriceKey {
+                provider: Name::new("openai"),
+                channel: Name::new("api"),
+                model: Name::new(model),
+                tier: Name::new(tier),
+                speed: Name::new("standard"),
+                geography: Name::new("global"),
+            };
             rows.push(PriceRow {
-                key: PriceKey {
-                    provider: Name::new("openai"),
-                    channel: Name::new("api"),
-                    model: Name::new(model),
-                    tier: Name::new(tier),
-                    speed: Name::new("standard"),
-                    geography: Name::new("global"),
-                },
+                key,
                 effective_from: from,
                 effective_until: None,
                 input_over: None,
                 currency: "USD".to_owned(),
                 rates,
             });
+            if let Some((threshold, long)) = long_rates {
+                let scaled_long = mult.map_or(long, |m| scale_rates(&long, dec(m)));
+                rows.push(PriceRow {
+                    key,
+                    effective_from: from,
+                    effective_until: None,
+                    input_over: Some(threshold),
+                    currency: "USD".to_owned(),
+                    rates: scaled_long,
+                });
+            }
         }
     }
 }
@@ -334,10 +367,21 @@ fn builtin_rows() -> Vec<PriceRow> {
             long_context: None,
             fast_multiplier: None,
         },
-        // Claude Sonnet 4.6, 4.5, 4 ($3 in / $15 out <=200K; $6 in / $22.50 out >200K)
+        // Claude Sonnet 4.6 ($3 in / $15 out flat across 1M context)
+        AnthropicSpec {
+            models: &["claude-sonnet-4-6"],
+            effective_from: "2026-02-01T00:00:00Z",
+            input: "3",
+            cache_read: "0.3",
+            cache_write_5m: "3.75",
+            cache_write_1h: "6",
+            output: "15",
+            long_context: None,
+            fast_multiplier: None,
+        },
+        // Claude Sonnet 4.5, 4 ($3 in / $15 out <=200K; $6 in / $22.50 out >200K)
         AnthropicSpec {
             models: &[
-                "claude-sonnet-4-6",
                 "claude-sonnet-4-5",
                 "claude-sonnet-4-5-20250929",
                 "claude-sonnet-4",
@@ -416,15 +460,27 @@ fn builtin_rows() -> Vec<PriceRow> {
             input: "1.25",
             cache_read: "0.125",
             output: "10",
+            long_context: None,
             supports_tiers: true,
         },
-        // GPT-5.2 / 5.3 / 5.4 / Codex ($1.75 in / $0.175 cached / $14 out)
+        // GPT-5.2 / 5.3 Codex ($1.75 in / $0.175 cached / $14 out)
         OpenAiSpec {
-            models: &["gpt-5.2", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4", "gpt-5.4-codex"],
+            models: &["gpt-5.2", "gpt-5.2-codex", "gpt-5.3-codex"],
             effective_from: "2025-12-01T00:00:00Z",
             input: "1.75",
             cache_read: "0.175",
             output: "14",
+            long_context: None,
+            supports_tiers: true,
+        },
+        // GPT-5.4 / Codex ($2.50 in / $0.25 cached / $15 out <=272K; 2x in/cached, 1.5x out >272K)
+        OpenAiSpec {
+            models: &["gpt-5.4", "gpt-5.4-codex"],
+            effective_from: "2026-03-01T00:00:00Z",
+            input: "2.5",
+            cache_read: "0.25",
+            output: "15",
+            long_context: Some((272_000, "5", "0.5", "22.5")),
             supports_tiers: true,
         },
         // GPT-5 mini & Codex mini ($0.25 in / $0.025 cached / $2 out)
@@ -434,6 +490,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             input: "0.25",
             cache_read: "0.025",
             output: "2",
+            long_context: None,
             supports_tiers: true,
         },
         // GPT-5 nano ($0.05 in / $0.005 cached / $0.40 out)
@@ -443,6 +500,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             input: "0.05",
             cache_read: "0.005",
             output: "0.4",
+            long_context: None,
             supports_tiers: true,
         },
         // o3 ($2 in / $0.50 cached / $8 out)
@@ -452,6 +510,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             input: "2",
             cache_read: "0.5",
             output: "8",
+            long_context: None,
             supports_tiers: true,
         },
         // o4-mini ($1.10 in / $0.275 cached / $4.40 out)
@@ -461,6 +520,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             input: "1.1",
             cache_read: "0.275",
             output: "4.4",
+            long_context: None,
             supports_tiers: true,
         },
         // GPT-4.1 ($2 in / $0.50 cached / $8 out)
@@ -470,6 +530,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             input: "2",
             cache_read: "0.5",
             output: "8",
+            long_context: None,
             supports_tiers: false,
         },
         // GPT-4.1 mini ($0.40 in / $0.10 cached / $1.60 out)
@@ -479,6 +540,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             input: "0.4",
             cache_read: "0.1",
             output: "1.6",
+            long_context: None,
             supports_tiers: false,
         },
         // GPT-4o ($2.50 in / $1.25 cached / $10 out)
@@ -488,6 +550,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             input: "2.5",
             cache_read: "1.25",
             output: "10",
+            long_context: None,
             supports_tiers: false,
         },
     ];
@@ -497,7 +560,7 @@ fn builtin_rows() -> Vec<PriceRow> {
 
     // --- Google Gemini / Antigravity (USD per 1M tokens) ---
     let gemini_specs = [
-        // Gemini 2.5 Pro ($1.25 in / $0.3125 cached / $10 out <=200K; $2.50 / $0.625 / $15 >200K)
+        // Gemini 2.5 Pro ($1.25 in / $0.125 cached / $10 out <=200K; $2.50 / $0.25 / $15 >200K)
         GeminiSpec {
             models: &[
                 "gemini-2.5-pro",
@@ -506,25 +569,25 @@ fn builtin_rows() -> Vec<PriceRow> {
             ],
             effective_from: "2025-05-01T00:00:00Z",
             input: "1.25",
-            cache_read: "0.3125",
+            cache_read: "0.125",
             output: "10",
-            long_context: Some(("2.5", "0.625", "15")),
+            long_context: Some(("2.5", "0.25", "15")),
         },
-        // Gemini 2.5 Flash ($0.30 in / $0.075 cached / $2.50 out)
+        // Gemini 2.5 Flash ($0.30 in / $0.03 cached / $2.50 out)
         GeminiSpec {
             models: &["gemini-2.5-flash", "gemini-2.5-flash-preview-05-20"],
             effective_from: "2025-05-01T00:00:00Z",
             input: "0.3",
-            cache_read: "0.075",
+            cache_read: "0.03",
             output: "2.5",
             long_context: None,
         },
-        // Gemini 2.5 Flash Lite ($0.10 in / $0.025 cached / $0.40 out)
+        // Gemini 2.5 Flash Lite ($0.10 in / $0.01 cached / $0.40 out)
         GeminiSpec {
             models: &["gemini-2.5-flash-lite"],
             effective_from: "2025-06-01T00:00:00Z",
             input: "0.1",
-            cache_read: "0.025",
+            cache_read: "0.01",
             output: "0.4",
             long_context: None,
         },
@@ -653,5 +716,146 @@ mod tests {
         assert!(!is_table_stale(Some("2026-12-06".parse().unwrap())));
         assert!(!is_table_stale(Some("2027-03-06".parse().unwrap())));
         assert!(is_table_stale(Some("2027-03-07".parse().unwrap())));
+    }
+
+    #[test]
+    fn builtin_table_handles_real_world_geo_tiers_long_context_and_default_write_ttl() {
+        use crate::accounting::pricing::request::price_request;
+        use crate::accounting::pricing::totals::CostTotals;
+        use crate::ledger::entities::{
+            ModelBasis, ModelName, Pricing, PricingContext, ServiceTier, TierBasis,
+        };
+        use crate::ledger::identity::{IdPrefix, IdentityKey, KeyComponent};
+        use crate::ledger::reconcile::{
+            LatestRevision, ObservationRole, OwnerEvidence, ReconcileInput, RequestObservation,
+            reconcile,
+        };
+        use crate::sources::evidence::{EvidenceRef, SourceTable};
+
+        let table = builtin_price_table();
+        let date: Timestamp = "2026-09-01T00:00:00Z".parse().unwrap();
+
+        // A3: Claude inference_geo = "not_available" matches standard global rates.
+        let na_key = PriceKey {
+            provider: Name::new("anthropic"),
+            channel: Name::new("api"),
+            model: Name::new("claude-sonnet-4-6"),
+            tier: Name::new("standard"),
+            speed: Name::new("standard"),
+            geography: Name::new("not_available"),
+        };
+        // A4: Claude Sonnet 4.6 stays flat $3/$15 across >200K input (no long-context surcharge).
+        let sonnet_46_usage = TokenMeasures {
+            uncached_input: Some(250_000),
+            cache_read: Some(0),
+            cache_write_5m: Some(0),
+            cache_write_1h: Some(0),
+            output: Some(1_000),
+            ..TokenMeasures::default()
+        };
+        let s46 = price_component(table, na_key, Some(date), &sonnet_46_usage).unwrap();
+        assert_eq!(s46.unmatched, None);
+        assert_eq!(s46.tokens.known_amount.to_string(), "0.765"); // $0.75 + $0.015
+
+        // A3 & A4: Codex service_tier = "default" and "fast", plus GPT-5.4 <=272K and >272K.
+        let gpt54_default = PriceKey {
+            provider: Name::new("openai"),
+            channel: Name::new("api"),
+            model: Name::new("gpt-5.4"),
+            tier: Name::new("default"),
+            speed: Name::new("standard"),
+            geography: Name::new("global"),
+        };
+        let short_usage = TokenMeasures {
+            uncached_input: Some(100_000),
+            cache_read: Some(100_000),
+            output: Some(10_000),
+            ..TokenMeasures::default()
+        };
+        let g54_short = price_component(table, gpt54_default, Some(date), &short_usage).unwrap();
+        assert_eq!(g54_short.unmatched, None);
+        assert_eq!(g54_short.tokens.known_amount.to_string(), "0.425"); // $0.25 + $0.025 + $0.15
+
+        let long_usage = TokenMeasures {
+            uncached_input: Some(300_000),
+            cache_read: Some(0),
+            output: Some(10_000),
+            ..TokenMeasures::default()
+        };
+        let g54_long = price_component(table, gpt54_default, Some(date), &long_usage).unwrap();
+        assert_eq!(g54_long.unmatched, None);
+        assert_eq!(g54_long.tokens.known_amount.to_string(), "1.725"); // $1.50 + $0.225
+
+        let gpt54_fast = PriceKey { tier: Name::new("fast"), ..gpt54_default };
+        let g54_fast = price_component(table, gpt54_fast, Some(date), &short_usage).unwrap();
+        assert_eq!(g54_fast.unmatched, None);
+        assert_eq!(g54_fast.tokens.known_amount.to_string(), "0.85"); // 2x priority/fast
+
+        // A4: Gemini 2.5 Pro 90% cache-read discount ($0.125 <=200K, $0.25 >200K).
+        let gem_key = PriceKey {
+            provider: Name::new("google"),
+            channel: Name::new("api"),
+            model: Name::new("gemini-2.5-pro"),
+            tier: Name::new("standard"),
+            speed: Name::new("standard"),
+            geography: Name::new("global"),
+        };
+        let gem_usage = TokenMeasures {
+            uncached_input: Some(0),
+            cache_read: Some(1_000_000),
+            output: Some(0),
+            ..TokenMeasures::default()
+        };
+        let gem = price_component(table, gem_key, Some(date), &gem_usage).unwrap();
+        assert_eq!(gem.tokens.known_amount.to_string(), "0.25"); // >200K: $0.25/M
+
+        // A10: Fully populated PricingContext with nonzero cache_write_unspecified records
+        // "cache_write_lifetime" in ModelPrice::assumed and counts as default-assumed.
+        let source_table = SourceTable::from_ordered(vec![
+            IdentityKey::new(IdPrefix::Source, "test-src", vec![KeyComponent::text("src")])
+                .derive_id()
+                .unwrap(),
+        ]);
+        let mut obs = RequestObservation::new(EvidenceRef { source: 0, offset: 0, length: 1 });
+        obs.timestamp = Some(date.into());
+        obs.owner = OwnerEvidence::None;
+        obs.model =
+            Some(ModelName { name: Name::new("claude-sonnet-4-6"), basis: ModelBasis::Served });
+        obs.pricing = Some(Pricing::new(PricingContext {
+            provider: Some(Name::new("anthropic")),
+            billing_channel: Some(Name::new("api")),
+            service_tier: Some(ServiceTier {
+                name: Name::new("standard"),
+                basis: TierBasis::Request,
+            }),
+            speed: Some(Name::new("standard")),
+            inference_geo: Some(Name::new("global")),
+            conflicted: false,
+        }));
+        obs.usage = Some(
+            TokenMeasures {
+                uncached_input: Some(1_000),
+                cache_read: Some(0),
+                cache_write_unspecified: Some(2_000),
+                output: Some(500),
+                ..TokenMeasures::default()
+            }
+            .into(),
+        );
+        obs.role = ObservationRole::Original;
+        let ledger = reconcile(
+            ReconcileInput { source_table, requests: vec![obs], ..ReconcileInput::default() },
+            &LatestRevision,
+        )
+        .expect("reconciles");
+        let req = ledger.requests.values().next().expect("one request");
+        let priced =
+            price_request(req, table, default_pricing_policy(Agent::Claude), None).unwrap();
+        assert_eq!(priced.models.len(), 1);
+        assert_eq!(priced.models[0].assumed, vec!["cache_write_lifetime"]);
+        let mut totals = CostTotals::default();
+        totals.add(&priced).unwrap();
+        assert_eq!(totals.priced_requests, 0);
+        assert_eq!(totals.default_assumed_requests, 1);
     }
 }

@@ -97,8 +97,9 @@ Missing categories remain unknown.
 
 Advisor iterations are separate per-model usage components of the request, each kept
 under its own model; the request’s combined total is never counted again beside them.
-Pricing each component under its own model is follow-up work (`uro-neii`); no cost path
-exists yet.
+Each component is priced under its own model in the built-in list-price estimator so
+multi-model requests conserve exact totals across report, model breakdown, daily and
+session views.
 
 ## Failure and Coverage Behavior
 
