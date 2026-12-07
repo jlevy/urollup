@@ -60,15 +60,17 @@ pub fn report(
     metadata: QueryMetadata,
     groups: &BTreeSet<GroupBy>,
 ) -> Result<ReportDocument, QueryError> {
-    let aggregate = aggregate_totals(sources, selected, all)?;
+    let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
+    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
     // The report reads the selected requests three times, so it collects them once.
     let requests: Vec<_> = selected_requests(sources, selected, all).collect();
-    let coverage = coverage_summary(sources, selected, all, &requests, &aggregate)?;
+    let coverage =
+        coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
     Ok(ReportDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
         coverage,
-        diagnostics: diagnostic_summaries(sources, selected, all)?,
+        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
         breakdowns: breakdowns(&requests, index, groups)?,
         sizes: size_summary(&requests)?,
         totals: aggregate.totals,
@@ -83,9 +85,9 @@ pub fn daily(
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<DailyDocument, QueryError> {
-    let aggregate = aggregate_totals(sources, selected, all)?;
+    let aggregate = aggregate_totals(sources, selected, all, None)?;
     let requests: Vec<_> = selected_requests(sources, selected, all).collect();
-    let coverage = coverage_summary(sources, selected, all, &requests, &aggregate)?;
+    let coverage = coverage_summary(sources, selected, all, None, &requests, &aggregate)?;
     let mut dated: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
     for selected_request in &requests {
         let date = request_date(selected_request.request, timezone).map(|date| date.to_string());
@@ -115,7 +117,7 @@ pub fn daily(
         query: metadata,
         coverage,
         rows,
-        diagnostics: diagnostic_summaries(sources, selected, all)?,
+        diagnostics: diagnostic_summaries(sources, selected, all, None)?,
     })
 }
 
@@ -153,9 +155,17 @@ pub fn sessions(
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<SessionsDocument, QueryError> {
-    let aggregate = aggregate_totals(sources, selected, all)?;
+    let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
+    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
     let selected_reqs: Vec<_> = selected_requests(sources, selected, all).collect();
-    let coverage = coverage_summary(sources, selected, all, &selected_reqs, &aggregate)?;
+    let coverage = coverage_summary(
+        sources,
+        selected,
+        all,
+        selected_agents.as_ref(),
+        &selected_reqs,
+        &aggregate,
+    )?;
     let mut groups: BTreeMap<SessionGroup, SessionAccumulator> = selected
         .iter()
         .cloned()
@@ -258,8 +268,32 @@ pub fn sessions(
         query: metadata,
         coverage,
         rows,
-        diagnostics: diagnostic_summaries(sources, selected, all)?,
+        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
     })
+}
+
+fn selected_agents_from_index(
+    index: &SessionIndex,
+    selected: &BTreeSet<AnalyticalId>,
+) -> BTreeSet<Agent> {
+    selected.iter().filter_map(|id| index.get(id).map(|session| session.agent)).collect()
+}
+
+fn source_is_active(
+    source: &QuerySource<'_>,
+    selected: &BTreeSet<AnalyticalId>,
+    selected_agents: Option<&BTreeSet<Agent>>,
+    source_count: usize,
+) -> bool {
+    if let Some(agents) = selected_agents
+        && !agents.is_empty()
+    {
+        return agents.contains(&source.agent);
+    }
+    if source_touches_selection(source.ingested, selected) {
+        return true;
+    }
+    source_count == 1 && !selected.is_empty()
 }
 
 struct AggregatedTotals {
@@ -272,6 +306,7 @@ fn aggregate_totals(
     sources: &[QuerySource<'_>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    selected_agents: Option<&BTreeSet<Agent>>,
 ) -> Result<AggregatedTotals, QueryError> {
     let mut partial_reasons = BTreeSet::new();
     let mut requests = RequestCounts::default();
@@ -304,6 +339,9 @@ fn aggregate_totals(
             )?;
             unresolved_tokens = unresolved_tokens.checked_add(&source_totals.unresolved.tokens)?;
         } else {
+            if !source_is_active(source, selected, selected_agents, sources.len()) {
+                continue;
+            }
             let source_totals = selection_totals(&source.ingested.ledger, selected)?;
             if let Completeness::Partial(reasons) = source_totals.completeness {
                 partial_reasons.extend(reasons);
@@ -361,6 +399,7 @@ fn coverage_summary(
     sources: &[QuerySource<'_>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    selected_agents: Option<&BTreeSet<Agent>>,
     requests: &[SelectedRequest<'_>],
     aggregate: &AggregatedTotals,
 ) -> Result<CoverageSummary, QueryError> {
@@ -375,14 +414,14 @@ fn coverage_summary(
         requests_without_usage,
         complete,
         partial_reasons,
-        gaps: gap_summaries(sources, selected, all)?,
+        gaps: gap_summaries(sources, selected, all, selected_agents)?,
         unresolved: aggregate.totals.unresolved.clone(),
         possible: aggregate.totals.possible.clone(),
         unowned_excluded: aggregate.unowned_excluded.clone(),
         ..CoverageSummary::default()
     };
     for source in sources {
-        if !all && !source_touches_selection(source.ingested, selected) {
+        if !all && !source_is_active(source, selected, selected_agents, sources.len()) {
             continue;
         }
         summary.copies_excluded = checked_count(
@@ -423,6 +462,7 @@ fn gap_summaries(
     sources: &[QuerySource<'_>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    selected_agents: Option<&BTreeSet<Agent>>,
 ) -> Result<Vec<GapSummary>, QueryError> {
     struct GapAcc<'a> {
         count: u64,
@@ -432,11 +472,12 @@ fn gap_summaries(
     }
     let mut by_reason: BTreeMap<String, GapAcc<'_>> = BTreeMap::new();
     for source in sources {
+        let active = all || source_is_active(source, selected, selected_agents, sources.len());
         for gap in &source.ingested.ledger.gaps {
             let relevant = all
                 || match &gap.thread {
                     Some(thread) => selected.contains(thread),
-                    None => source_touches_selection(source.ingested, selected),
+                    None => active,
                 };
             if !relevant {
                 continue;
@@ -451,9 +492,8 @@ fn gap_summaries(
             if let Some(thread) = &gap.thread {
                 acc.threads.insert(thread);
             }
-            acc.excluded_requests =
-                checked_count(acc.excluded_requests, gap.excluded_requests, "excluded requests")?;
-            acc.excluded_tokens = acc.excluded_tokens.checked_add(&gap.excluded_tokens)?;
+            acc.excluded_requests = acc.excluded_requests.saturating_add(gap.excluded_requests);
+            acc.excluded_tokens = acc.excluded_tokens.saturating_add(&gap.excluded_tokens);
         }
     }
     by_reason
@@ -464,7 +504,8 @@ fn gap_summaries(
                 count: acc.count,
                 threads: usize_count(acc.threads.len(), "affected threads")?,
                 excluded_requests: acc.excluded_requests,
-                excluded_tokens: TokenCounts::from_measures(acc.excluded_tokens)?,
+                excluded_tokens: TokenCounts::from_measures(acc.excluded_tokens)
+                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -483,6 +524,7 @@ fn diagnostic_summaries(
     sources: &[QuerySource<'_>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    selected_agents: Option<&BTreeSet<Agent>>,
 ) -> Result<Vec<DiagnosticSummary>, QueryError> {
     let mut by_code: BTreeMap<DiagnosticCode, (u64, &Diagnostic)> = BTreeMap::new();
     for source in sources {
@@ -498,7 +540,8 @@ fn diagnostic_summaries(
                 .map(|request| &request.id)
                 .collect()
         };
-        let source_active = all || source_touches_selection(source.ingested, selected);
+        let source_active =
+            all || source_is_active(source, selected, selected_agents, sources.len());
         let relevant = source.ingested.ledger.diagnostics.iter().filter(|diagnostic| {
             if all {
                 return true;

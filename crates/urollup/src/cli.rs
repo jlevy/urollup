@@ -1114,7 +1114,12 @@ fn classify_explicit_source(
     if source.join("projects").is_dir() {
         standard_roots.push(ExplicitDialect::Claude(source.join("projects")));
     }
-    if source.join("sessions").is_dir() || source.join("archived_sessions").is_dir() {
+    let has_codex_subdir = |name: &str| {
+        let candidate = source.join(name);
+        candidate.is_dir()
+            || std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    if has_codex_subdir("sessions") || has_codex_subdir("archived_sessions") {
         standard_roots.push(ExplicitDialect::Codex(source.to_owned()));
     }
     let is_brain_dir = source.is_dir()
@@ -1135,7 +1140,11 @@ fn classify_explicit_source(
     if let Some(missing) = discovery.missing_roots.first() {
         return Err(Failure::runtime(format!("source root does not exist: {}", missing.display())));
     }
-    if let Some(unreadable) = discovery.unreadable.first() {
+    // Only fail on an unreadable explicit root itself when no readable sources exist under
+    // it; unreadable subdirectories inside a readable root degrade to coverage gaps (`uro-57db`).
+    if discovery.sources.is_empty()
+        && let Some(unreadable) = discovery.unreadable.first()
+    {
         return Err(Failure::runtime(format!(
             "cannot inspect source path {}: {:?}",
             unreadable.path.display(),

@@ -426,20 +426,26 @@ pub fn ingest_discovery_with_admission(
             let malformed_count = u64::try_from(item.malformed.len()).unwrap_or(u64::MAX);
             let evidence: Vec<EvidenceRef> =
                 item.malformed.into_iter().map(remap_evidence).collect();
-            extra_diagnostics.push(Diagnostic::new(
+            let diag = Diagnostic::new(
                 DiagnosticCode::MalformedLine,
                 Some(thread_id.clone()),
                 evidence.iter().copied(),
                 "malformed Antigravity JSONL record was skipped",
-            ));
-            extra_gaps.push(
-                CoverageGap::new(
-                    UnobservedReason::MalformedLine,
-                    Some(thread_id.clone()),
-                    evidence,
-                )
-                .with_excluded(malformed_count, TokenMeasures::default()),
-            );
+            )
+            .with_occurrences(malformed_count);
+            decoding.admission.try_charge(Component::Payloads, model::diagnostic_of(&diag))?;
+            extra_diagnostics.push(diag);
+            let gap = CoverageGap::new(
+                UnobservedReason::MalformedLine,
+                Some(thread_id.clone()),
+                evidence,
+            )
+            .with_excluded(malformed_count, TokenMeasures::default());
+            decoding.admission.try_charge(
+                Component::Payloads,
+                3 * (size_of::<CoverageGap>() as u64) + gap.heap(),
+            )?;
+            extra_gaps.push(gap);
         }
         if item.entry.cutoff.pending_tail.is_some() {
             let evidence = source_slot
@@ -483,20 +489,25 @@ pub fn ingest_discovery_with_admission(
                 provider_only: None,
             };
             if !tokens.is_plausible() {
-                extra_diagnostics.push(Diagnostic::new(
+                let diag = Diagnostic::new(
                     DiagnosticCode::UsageInconsistency,
                     Some(thread_id.clone()),
                     [evidence],
                     "Antigravity token count exceeds plausibility bound and was excluded as a coverage gap",
-                ));
-                extra_gaps.push(
-                    CoverageGap::new(
-                        UnobservedReason::InconsistentUsage,
-                        Some(thread_id.clone()),
-                        vec![evidence],
-                    )
-                    .with_excluded(1, TokenMeasures::default()),
                 );
+                decoding.admission.try_charge(Component::Payloads, model::diagnostic_of(&diag))?;
+                extra_diagnostics.push(diag);
+                let gap = CoverageGap::new(
+                    UnobservedReason::InconsistentUsage,
+                    Some(thread_id.clone()),
+                    vec![evidence],
+                )
+                .with_excluded(1, TokenMeasures::default());
+                decoding.admission.try_charge(
+                    Component::Payloads,
+                    3 * (size_of::<CoverageGap>() as u64) + gap.heap(),
+                )?;
+                extra_gaps.push(gap);
                 continue;
             }
             let (model, usage) = decoding.admission.scope(|| {
@@ -585,8 +596,16 @@ pub fn ingest_discovery_with_admission(
     }
     extra_gaps.extend(loss_gaps);
     let (link_diag, link_gaps) = super::skipped_link_losses(&manifest.skipped_links, "Antigravity");
-    extra_diagnostics.extend(link_diag);
-    extra_gaps.extend(link_gaps);
+    if let Some(diag) = link_diag {
+        decoding.admission.try_charge(Component::Payloads, model::diagnostic_of(&diag))?;
+        extra_diagnostics.push(diag);
+    }
+    for gap in link_gaps {
+        decoding
+            .admission
+            .try_charge(Component::Payloads, 3 * (size_of::<CoverageGap>() as u64) + gap.heap())?;
+        extra_gaps.push(gap);
+    }
 
     observations.shrink_to_fit();
     let held = manifest.heap().saturating_add(sources.heap());

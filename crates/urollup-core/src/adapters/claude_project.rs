@@ -991,10 +991,33 @@ fn read_subagent_meta_with_limit(
         Some(Representation::Plain) | None => transcript.to_owned(),
     };
     let path = transcript.with_extension("meta.json");
-    // Vet regular file before reading so symlinks or FIFOs never block or escape (`uro-zd3m`).
+    // Distinguish absent sidecar (`NotFound` -> `Ok(None)`) from non-regular/symlink
+    // sidecars (`Err` -> `source-incomplete` diagnostic without blocking on FIFOs, `uro-zd3m`, `uro-7zb0`).
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(AdapterError::MetadataRead {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "subagent metadata sidecar is not a regular file",
+                ),
+            });
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(AdapterError::MetadataRead { path, source }),
+    }
     let file = match crate::sources::reader::open_regular_file(&path) {
         Ok(Some(file)) => file,
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+            return Err(AdapterError::MetadataRead {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "subagent metadata sidecar changed or is not a regular file",
+                ),
+            });
+        }
         Err(crate::sources::reader::SourceReadError::Open { source, .. }) => {
             return Err(AdapterError::MetadataRead { path, source });
         }
@@ -1758,17 +1781,28 @@ fn normalize(
     // Building the input consumes the corpus and drops every map it needed, so only the
     // input is alive while reconciliation reaches its peak.
     let mut input = reconcile_input(corpus, decoding.admission)?;
+    let charge_diag = |diag: &Diagnostic| -> Result<(), AdapterError> {
+        decoding.admission.try_charge(Component::Payloads, model::diagnostic_of(diag))?;
+        Ok(())
+    };
+    let charge_gap = |gap: &CoverageGap| -> Result<(), AdapterError> {
+        let bytes = 3 * count(size_of::<CoverageGap>()) + gap.heap();
+        decoding.admission.try_charge(Component::Payloads, bytes)?;
+        Ok(())
+    };
     let mut newer_versions: u64 = 0;
-    let mut highest_version: Option<String> = None;
+    let mut highest_version: Option<((u64, u64, u64), String)> = None;
     for version in source_versions.values() {
-        if super::version_newer_than(version, NEWEST_TESTED_CLAUDE_VERSION) {
+        if let Some(parsed) = super::parse_semver_prefix(version)
+            && parsed > NEWEST_TESTED_CLAUDE_VERSION
+        {
             newer_versions = newer_versions.saturating_add(1);
-            if highest_version.as_deref().is_none_or(|prev| version.as_str() > prev) {
-                highest_version = Some(version.clone());
+            if highest_version.as_ref().is_none_or(|(prev, _)| parsed > *prev) {
+                highest_version = Some((parsed, version.clone()));
             }
         }
     }
-    if let Some(highest) = highest_version.as_deref()
+    if let Some((_, highest)) = highest_version.as_ref()
         && let Some(diag) = super::format_drift_diagnostic(
             "Claude Code",
             NEWEST_TESTED_CLAUDE_LABEL,
@@ -1776,20 +1810,21 @@ fn normalize(
             highest,
         )
     {
+        charge_diag(&diag)?;
         input.diagnostics.push(diag);
     }
     if sidecar_failures > 0 {
-        input.diagnostics.push(
-            Diagnostic::new(
-                DiagnosticCode::SourceIncomplete,
-                None,
-                Vec::new(),
-                format!(
-                    "{sidecar_failures} Claude subagent metadata sidecar(s) could not be read; subagent linkage was omitted while transcripts were still counted"
-                ),
-            )
-            .with_occurrences(sidecar_failures),
-        );
+        let diag = Diagnostic::new(
+            DiagnosticCode::SourceIncomplete,
+            None,
+            Vec::new(),
+            format!(
+                "{sidecar_failures} Claude subagent metadata sidecar(s) could not be read; subagent linkage was omitted while transcripts were still counted"
+            ),
+        )
+        .with_occurrences(sidecar_failures);
+        charge_diag(&diag)?;
+        input.diagnostics.push(diag);
     }
     for entry in &mut manifest.entries {
         if let (Some(source), Some(evidence)) = (&entry.source, &mut entry.first_malformed) {
@@ -1797,22 +1832,22 @@ fn normalize(
         }
         if entry.counters.malformed > 0 {
             let evidence: Vec<EvidenceRef> = entry.first_malformed.into_iter().collect();
-            input.diagnostics.push(
-                Diagnostic::new(
-                    DiagnosticCode::MalformedLine,
-                    None,
-                    evidence.iter().copied(),
-                    "malformed Claude Code transcript line was skipped",
-                )
-                .with_occurrences(entry.counters.malformed),
-            );
-            input.gaps.push(
-                CoverageGap::new(UnobservedReason::MalformedLine, None, evidence)
-                    .with_excluded(entry.counters.malformed, TokenMeasures::default()),
-            );
+            let diag = Diagnostic::new(
+                DiagnosticCode::MalformedLine,
+                None,
+                evidence.iter().copied(),
+                "malformed Claude Code transcript line was skipped",
+            )
+            .with_occurrences(entry.counters.malformed);
+            charge_diag(&diag)?;
+            input.diagnostics.push(diag);
+            let gap = CoverageGap::new(UnobservedReason::MalformedLine, None, evidence)
+                .with_excluded(entry.counters.malformed, TokenMeasures::default());
+            charge_gap(&gap)?;
+            input.gaps.push(gap);
         }
         if let (Some(source), Some(tail)) = (&entry.source, entry.cutoff.pending_tail) {
-            input.diagnostics.push(Diagnostic::new(
+            let diag = Diagnostic::new(
                 DiagnosticCode::PendingTail,
                 None,
                 [EvidenceRef::new(
@@ -1821,7 +1856,9 @@ fn normalize(
                     tail.length,
                 )],
                 "unterminated trailing record in Claude Code transcript was deferred",
-            ));
+            );
+            charge_diag(&diag)?;
+            input.diagnostics.push(diag);
         }
     }
     let (losses, gaps) = super::snapshot_losses(&manifest, "Claude Code transcript", |entry| {
@@ -1830,11 +1867,23 @@ fn normalize(
     });
     input.diagnostics.extend(losses);
     input.gaps.extend(gaps);
-    input.diagnostics.extend(unreadable_diag);
-    input.gaps.extend(unreadable_gaps);
+    if let Some(diag) = unreadable_diag {
+        charge_diag(&diag)?;
+        input.diagnostics.push(diag);
+    }
+    for gap in unreadable_gaps {
+        charge_gap(&gap)?;
+        input.gaps.push(gap);
+    }
     let (link_diag, link_gaps) = super::skipped_link_losses(&manifest.skipped_links, "Claude Code");
-    input.diagnostics.extend(link_diag);
-    input.gaps.extend(link_gaps);
+    if let Some(diag) = link_diag {
+        charge_diag(&diag)?;
+        input.diagnostics.push(diag);
+    }
+    for gap in link_gaps {
+        charge_gap(&gap)?;
+        input.gaps.push(gap);
+    }
     // Reconciliation's checkpoints hold the manifest and the versions beside the input,
     // and the finalize checkpoint also the source rows built from them before the commit.
     let held = manifest.entries.heap() + source_versions.heap();
@@ -1981,6 +2030,29 @@ fn reconcile_input(
                 admission.try_charge(Component::Payloads, model::diagnostic_of(&diagnostic))?;
                 diagnostics.push(diagnostic);
             }
+            // Check raw record and advisor token counts against MAX_PLAUSIBLE_TOKENS before
+            // `observe` calls `claude_usage` (`checked_add`), so implausible advisor counts
+            // degrade cleanly to a coverage gap instead of aborting (`uro-3vde`).
+            if !record_counts_plausible(&record) {
+                let thread = ids.get(&record.native_owner()).cloned();
+                let diagnostic = Diagnostic::new(
+                    DiagnosticCode::UsageInconsistency,
+                    thread.clone(),
+                    [evidence],
+                    "Claude token count exceeds plausibility bound and was excluded as a coverage gap",
+                );
+                admission.try_charge(Component::Payloads, model::diagnostic_of(&diagnostic))?;
+                diagnostics.push(diagnostic);
+                let gap =
+                    CoverageGap::new(UnobservedReason::InconsistentUsage, thread, vec![evidence])
+                        .with_excluded(1, TokenMeasures::default());
+                admission.try_charge(
+                    Component::Payloads,
+                    3 * count(size_of::<CoverageGap>()) + gap.heap(),
+                )?;
+                gaps.push(gap);
+                continue;
+            }
             let observation = observe(&record, evidence, &strings, &owners, &ambiguous, &ids)?;
             if observation.usage.is_some_and(|usage| !TokenMeasures::from(usage).is_plausible()) {
                 let thread = match &observation.owner {
@@ -1995,10 +2067,14 @@ fn reconcile_input(
                 );
                 admission.try_charge(Component::Payloads, model::diagnostic_of(&diagnostic))?;
                 diagnostics.push(diagnostic);
-                gaps.push(
+                let gap =
                     CoverageGap::new(UnobservedReason::InconsistentUsage, thread, vec![evidence])
-                        .with_excluded(1, TokenMeasures::default()),
-                );
+                        .with_excluded(1, TokenMeasures::default());
+                admission.try_charge(
+                    Component::Payloads,
+                    3 * count(size_of::<CoverageGap>()) + gap.heap(),
+                )?;
+                gaps.push(gap);
                 continue;
             }
             observations.push(observation);
@@ -2529,6 +2605,35 @@ fn claude_usage(
         });
     }
     Ok((usage, model_usage))
+}
+
+fn record_counts_plausible(record: &ParsedRecord) -> bool {
+    use crate::ledger::tokens::MAX_PLAUSIBLE_TOKENS;
+    let raw_counts = [
+        record.count(Count::Input),
+        record.count(Count::CacheRead),
+        record.count(Count::CacheWrite),
+        record.count(Count::CacheWrite5m),
+        record.count(Count::CacheWrite1h),
+        record.count(Count::Output),
+        record.count(Count::Reasoning),
+    ];
+    if raw_counts.into_iter().flatten().any(|v| v > MAX_PLAUSIBLE_TOKENS) {
+        return false;
+    }
+    for iteration in record.advisors() {
+        let advisor_counts = [
+            iteration.input,
+            iteration.cache_read,
+            iteration.cache_write,
+            iteration.output,
+            iteration.reasoning,
+        ];
+        if advisor_counts.into_iter().flatten().any(|v| v > MAX_PLAUSIBLE_TOKENS) {
+            return false;
+        }
+    }
+    true
 }
 
 struct ClaudeBlockSelector;

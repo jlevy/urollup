@@ -96,6 +96,22 @@ impl TokenMeasures {
         }
         true
     }
+
+    /// Category-wise saturating sum for non-additive diagnostic/gap display magnitudes.
+    #[must_use]
+    pub fn saturating_add(&self, other: &Self) -> Self {
+        let mut out = [None; 8];
+        for (slot, (left, right)) in
+            out.iter_mut().zip(self.fields().into_iter().zip(other.fields()))
+        {
+            *slot = match (left, right) {
+                (None, None) => None,
+                (Some(value), None) | (None, Some(value)) => Some(value),
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+            };
+        }
+        Self::from_fields(out)
+    }
 }
 
 /// [`TokenMeasures`] as ledger rows store them: eight counters and a presence mask.

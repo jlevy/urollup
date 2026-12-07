@@ -1122,3 +1122,69 @@ fn request_scoped_diagnostics_and_gap_magnitudes_survive_session_selection() {
     );
     let _ = SelectionQuery::default();
 }
+
+#[test]
+fn multi_agent_session_selection_isolates_untouched_agent_gaps_after_release_discovery() {
+    use std::collections::BTreeSet;
+    use urollup_core::ledger::coverage::{CoverageGap, UnobservedReason};
+    use urollup_core::query::{QueryMetadata, QuerySource, ResolvedTimeZone, report};
+    use urollup_core::selection::Scope;
+
+    let mut claude = ingest_root(&fixture("brief-double-counting")).unwrap();
+    let mut codex = ingest_codex(&codex_fixture("token-usage-records")).unwrap();
+    // Inject a threadless unreadable-source gap into Codex (as a dangling archived_sessions link does).
+    codex.ledger.gaps.push(CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new()));
+
+    let mut index = SessionIndex::default();
+    index.add(Agent::Claude, &claude).unwrap();
+    index.add(Agent::Codex, &codex).unwrap();
+    let claude_threads: BTreeSet<_> = claude.threads.keys().cloned().collect();
+    // Mirror CLI's `release_discovery()` before querying.
+    claude.release_discovery();
+    codex.release_discovery();
+
+    let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+    let sources = [
+        QuerySource { agent: Agent::Claude, ingested: &claude },
+        QuerySource { agent: Agent::Codex, ingested: &codex },
+    ];
+    let rep = report(
+        &sources,
+        &index,
+        &claude_threads,
+        false,
+        QueryMetadata::new("report", "session", Scope::Descendants, &tz),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(
+        rep.coverage.complete,
+        "untouched Codex threadless gap must not taint Claude --session: {:?}",
+        rep.coverage
+    );
+    assert!(rep.coverage.gaps.is_empty());
+}
+
+#[test]
+fn claude_advisor_implausible_token_count_degrades_instead_of_overflowing() {
+    let root = tempfile::tempdir().unwrap();
+    let projects = root.path().join("projects/example");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("00000000-0000-4000-8000-000000000044.jsonl"),
+        concat!(
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000044","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1","requestId":"req_ok","timestamp":"2026-09-01T10:00:00.000Z","message":{"id":"msg_ok","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000044","cwd":"/tmp/demo","version":"2.1.270","uuid":"u2","requestId":"req_adv","timestamp":"2026-09-01T10:00:01.000Z","message":{"id":"msg_adv","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":5,"iterations":[{"type":"advisor_message","model":"claude-opus-4-6","input_tokens":18446744073709551615,"output_tokens":10}]}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let ingested = ingest_root(root.path()).expect("huge advisor count degrades cleanly");
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 1);
+    assert!(ingested.ledger.gaps.iter().any(|g| {
+        g.reason == urollup_core::ledger::coverage::UnobservedReason::InconsistentUsage
+    }));
+}

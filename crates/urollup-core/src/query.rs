@@ -40,38 +40,19 @@ pub struct ResolvedTimeZone {
 impl ResolvedTimeZone {
     /// Resolves an IANA timezone, or the system timezone when no name was supplied.
     ///
-    /// When `name` is `None` and the `TZ` environment variable is set to a non-empty value
-    /// that does not resolve to a valid timezone (instead of silently falling back to
-    /// `Etc/Unknown`), returns [`QueryError::InvalidTimeZone`].
+    /// When `name` is `None` and the `TZ` environment variable is set, validates `TZ`
+    /// (supporting `UTC`/`Etc/UTC`/`Etc/GMT`, IANA names, optional leading `:`, and POSIX
+    /// TZ strings) and returns [`QueryError::InvalidTimeZone`] for invalid, whitespace-only,
+    /// or non-UTF-8 values instead of silently falling back to `Etc/Unknown` (`uro-o3l4`).
     pub fn resolve(name: Option<&str>) -> Result<Self, QueryError> {
         let zone = match name {
             Some("UTC" | "Etc/UTC" | "Etc/GMT") => TimeZone::UTC,
             Some(name) => TimeZone::get(name)
                 .map_err(|source| QueryError::InvalidTimeZone { name: name.to_owned(), source })?,
-            None => {
-                if let Ok(tz_env) = std::env::var("TZ") {
-                    let trimmed = tz_env.trim();
-                    if !trimmed.is_empty() {
-                        let system = TimeZone::system();
-                        // If `TZ` was explicitly set yet `TimeZone::system()` fell back to
-                        // `Etc/Unknown` (and it is not a valid POSIX TZ string), report it.
-                        if system == TimeZone::unknown()
-                            && TimeZone::posix(trimmed).is_err()
-                            && let Err(source) = TimeZone::get(trimmed)
-                        {
-                            return Err(QueryError::InvalidTimeZone {
-                                name: trimmed.to_owned(),
-                                source,
-                            });
-                        }
-                        return Ok(Self {
-                            name: system.iana_name().unwrap_or("Etc/Unknown").to_owned(),
-                            zone: system,
-                        });
-                    }
-                }
-                TimeZone::system()
-            }
+            None => match std::env::var_os("TZ") {
+                None => TimeZone::system(),
+                Some(raw) => resolve_tz_env(&raw)?,
+            },
         };
         let name = zone.iana_name().unwrap_or("Etc/Unknown").to_owned();
         Ok(Self { zone, name })
@@ -81,6 +62,30 @@ impl ResolvedTimeZone {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
+
+fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
+    let Some(text) = raw.to_str() else {
+        return Err(QueryError::InvalidTimeZoneEnv { name: raw.to_string_lossy().into_owned() });
+    };
+    if text.is_empty() {
+        // POSIX treats empty `TZ=""` as UTC.
+        return Ok(TimeZone::UTC);
+    }
+    let stripped = text.strip_prefix(':').unwrap_or(text);
+    if matches!(stripped, "UTC" | "Etc/UTC" | "Etc/GMT") {
+        return Ok(TimeZone::UTC);
+    }
+    if let Ok(zone) = TimeZone::get(stripped) {
+        return Ok(zone);
+    }
+    if !text.starts_with(':')
+        && let Ok(zone) = TimeZone::posix(text)
+    {
+        return Ok(zone);
+    }
+    let source = TimeZone::get(stripped).expect_err("already failed above");
+    Err(QueryError::InvalidTimeZone { name: text.to_owned(), source })
 }
 
 /// A report grouping supported in milestone 0.1.
@@ -434,6 +439,12 @@ pub enum QueryError {
         /// Timezone database error.
         #[source]
         source: jiff::Error,
+    },
+    /// The `TZ` environment variable was not valid UTF-8.
+    #[error("invalid TZ environment value {name:?}: not valid UTF-8")]
+    InvalidTimeZoneEnv {
+        /// Lossy representation of the environment value.
+        name: String,
     },
     /// A request or coverage counter overflowed.
     #[error("counter overflow in {0}")]

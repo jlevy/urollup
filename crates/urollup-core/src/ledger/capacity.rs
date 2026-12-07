@@ -139,6 +139,13 @@ impl RamBudget {
                         source: format!("{percent}% of {ram} bytes"),
                     });
                 }
+                if rows_for_budget(bytes) == 0 {
+                    return Err(RamBudgetError::TooSmall {
+                        source: format!("{percent}% of RAM ({})", format_byte_budget(bytes)),
+                        minimum_bytes: u64::try_from(size_of::<RequestObservation>())
+                            .unwrap_or(u64::MAX),
+                    });
+                }
                 Ok(ObservationCapacity::from_byte_budget(
                     bytes,
                     format!("{percent}% of RAM ({})", format_byte_budget(bytes)),
@@ -516,8 +523,8 @@ fn parse_decimal_bytes(number: &str, multiplier: u64, source: &str) -> Result<u6
         whole_str.parse().map_err(|_| RamBudgetError::Overflow { source: source.to_owned() })?;
     let mut frac: u128 = 0;
     let mut denom: u128 = 1;
-    // Use up to 9 fractional digits (exact to sub-byte precision up to GiB/TiB).
-    for byte in frac_str.bytes().take(9) {
+    // Use up to 12 fractional digits (exact to sub-byte precision through TiB).
+    for byte in frac_str.bytes().take(12) {
         frac = frac * 10 + u128::from(byte - b'0');
         denom *= 10;
     }

@@ -179,18 +179,16 @@ pub(crate) fn unreadable_path_losses(
     (Some(diagnostic), gaps)
 }
 
-/// Compares dot-separated numeric semver prefixes (`major.minor.patch`) to detect agent
-/// versions newer than the newest tested contract (`uro-4z5o`).
-pub(crate) fn version_newer_than(observed: &str, newest_tested: (u64, u64, u64)) -> bool {
+/// Parses a dot-separated numeric semver prefix (`major.minor.patch`) for format-drift
+/// checks (`uro-4z5o`).
+pub(crate) fn parse_semver_prefix(observed: &str) -> Option<(u64, u64, u64)> {
     let trimmed = observed.trim().trim_start_matches('v');
     let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
     let mut parts = core.split('.');
-    let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
-        return false;
-    };
+    let major = parts.next().and_then(|p| p.parse::<u64>().ok())?;
     let minor = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
-    (major, minor, patch) > newest_tested
+    Some((major, minor, patch))
 }
 
 /// Builds a `format-drift` diagnostic when one or more sources report an agent version

@@ -913,7 +913,7 @@ pub fn ingest_discovery_with_admission(
         // A dangling symlink (e.g., `archived_sessions` pointing at an unmounted volume)
         // degrades to a coverage gap and diagnostic (`uro-a1tn`) instead of aborting,
         // while a truly nonexistent explicit root still errors.
-        if std::fs::symlink_metadata(root).is_ok() {
+        if std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()) {
             dangling_roots = dangling_roots.saturating_add(1);
         } else if missing_is_error {
             return Err(AdapterError::MissingRoot(root.clone()));
@@ -1402,8 +1402,12 @@ pub fn rollout_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         let mut found_layout = false;
         for candidate in candidates {
             // Keep dangling symlinks (e.g., an unmounted archive volume) so discovery
-            // reports them as a gap instead of silently dropping them (`uro-a1tn`).
-            if candidate.is_dir() || std::fs::symlink_metadata(&candidate).is_ok() {
+            // reports them as a gap instead of silently dropping them (`uro-a1tn`), without
+            // misclassifying stray regular files named `sessions`/`archived_sessions`.
+            if candidate.is_dir()
+                || std::fs::symlink_metadata(&candidate)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
                 expanded.push(candidate);
                 found_layout = true;
             }
@@ -1934,10 +1938,8 @@ impl UnverifiedUsage {
             self.evidence.push(evidence);
         }
         self.occurrences = self.occurrences.saturating_add(1);
-        if let Some(tokens) = excluded
-            && let Ok(sum) = self.excluded_tokens.checked_add(&tokens)
-        {
-            self.excluded_tokens = sum;
+        if let Some(tokens) = excluded {
+            self.excluded_tokens = self.excluded_tokens.saturating_add(&tokens);
         }
     }
 }
@@ -3291,46 +3293,74 @@ fn normalize(
     // Reserve per rollout after earlier observation vectors have been moved. A single
     // reserve for every row would allocate the 232-byte observation table while every
     // worker result still holds its own copy.
+    let charge_diag = |diag: &Diagnostic| -> Result<(), AdapterError> {
+        decoding.admission.try_charge(Component::Payloads, model::diagnostic_of(diag))?;
+        Ok(())
+    };
+    let charge_gap = |gap: &CoverageGap| -> Result<(), AdapterError> {
+        let bytes = 3 * count(size_of::<CoverageGap>()) + gap.heap();
+        decoding.admission.try_charge(Component::Payloads, bytes)?;
+        Ok(())
+    };
     let mut observations = Vec::new();
-    let (mut diagnostics, mut malformed_gaps) = source_diagnostics(&manifest, &source_table);
+    let (mut diagnostics, malformed_gaps) = source_diagnostics(&manifest, &source_table);
     let (losses, mut gaps) = super::snapshot_losses(&manifest, "Codex rollout", |entry| {
         let id = &entry.source.as_ref()?.id;
         Some(EvidenceRef::new(source_index(&source_table, Some(id)), 0, 0))
     });
     diagnostics.extend(losses);
-    gaps.append(&mut malformed_gaps);
+    for gap in malformed_gaps {
+        charge_gap(&gap)?;
+        gaps.push(gap);
+    }
     if dangling_roots > 0 {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagnosticCode::SourceIncomplete,
-                None,
-                Vec::new(),
-                format!(
-                    "{dangling_roots} Codex session root(s) are dangling or unmounted symlinks and could not be read"
-                ),
-            )
-            .with_occurrences(dangling_roots),
-        );
+        let diag = Diagnostic::new(
+            DiagnosticCode::SourceIncomplete,
+            None,
+            Vec::new(),
+            format!(
+                "{dangling_roots} Codex session root(s) are dangling or unmounted symlinks and could not be read"
+            ),
+        )
+        .with_occurrences(dangling_roots);
+        charge_diag(&diag)?;
+        diagnostics.push(diag);
         for _ in 0..dangling_roots {
-            gaps.push(CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new()));
+            let gap = CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new());
+            charge_gap(&gap)?;
+            gaps.push(gap);
         }
     }
-    diagnostics.extend(unreadable_diag);
-    gaps.extend(unreadable_gaps);
+    if let Some(diag) = unreadable_diag {
+        charge_diag(&diag)?;
+        diagnostics.push(diag);
+    }
+    for gap in unreadable_gaps {
+        charge_gap(&gap)?;
+        gaps.push(gap);
+    }
     let (link_diag, link_gaps) = super::skipped_link_losses(&manifest.skipped_links, "Codex");
-    diagnostics.extend(link_diag);
-    gaps.extend(link_gaps);
+    if let Some(diag) = link_diag {
+        charge_diag(&diag)?;
+        diagnostics.push(diag);
+    }
+    for gap in link_gaps {
+        charge_gap(&gap)?;
+        gaps.push(gap);
+    }
     let mut newer_versions: u64 = 0;
-    let mut highest_version: Option<String> = None;
+    let mut highest_version: Option<((u64, u64, u64), String)> = None;
     for version in source_versions.values() {
-        if super::version_newer_than(version, NEWEST_TESTED_CODEX_VERSION) {
+        if let Some(parsed) = super::parse_semver_prefix(version)
+            && parsed > NEWEST_TESTED_CODEX_VERSION
+        {
             newer_versions = newer_versions.saturating_add(1);
-            if highest_version.as_deref().is_none_or(|prev| version.as_str() > prev) {
-                highest_version = Some(version.clone());
+            if highest_version.as_ref().is_none_or(|(prev, _)| parsed > *prev) {
+                highest_version = Some((parsed, version.clone()));
             }
         }
     }
-    if let Some(highest) = highest_version.as_deref()
+    if let Some((_, highest)) = highest_version.as_ref()
         && let Some(diag) = super::format_drift_diagnostic(
             "Codex",
             NEWEST_TESTED_CODEX_LABEL,
@@ -3338,6 +3368,7 @@ fn normalize(
             highest,
         )
     {
+        charge_diag(&diag)?;
         diagnostics.push(diag);
     }
     for (thread, (meta, evidence)) in &meta_by_thread {
