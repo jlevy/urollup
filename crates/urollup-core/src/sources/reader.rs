@@ -306,28 +306,26 @@ where
     let reading = Reading { spec, options, admission };
     let mut read = reading.scan_file(path, representation, opened, &mut visit, hooks)?;
     let mut skipped = None;
-    if read.scan.fingerprint.is_none() {
-        if let Some(mut substitute) =
+    if read.scan.fingerprint.is_none()
+        && let Some(mut substitute) =
             reading.read_twin_with_record(files, &read.file.path, &mut visit, hooks)?
-        {
-            changes.retain(|change| {
-                !matches!(change, SourceChange::ReadFromOtherRepresentation { .. })
-            });
-            changes.push(SourceChange::ReadFromOtherRepresentation {
-                primary: primary.to_owned(),
-                representation: substitute.representation,
-            });
-            // A file that ended before its first record is unfinished, but one whose data
-            // is damaged or oversized lost what it held, whatever its twin holds.
-            let mut failures = std::mem::take(&mut read.scan.failures);
-            failures.retain(|failure| {
-                !matches!(failure, CoverageFailure::IncompleteCompressedFrame { .. })
-            });
-            failures.append(&mut substitute.scan.failures);
-            substitute.scan.failures = failures;
-            skipped = Some(read.file.path);
-            read = substitute;
-        }
+    {
+        changes
+            .retain(|change| !matches!(change, SourceChange::ReadFromOtherRepresentation { .. }));
+        changes.push(SourceChange::ReadFromOtherRepresentation {
+            primary: primary.to_owned(),
+            representation: substitute.representation,
+        });
+        // A file that ended before its first record is unfinished, but one whose data
+        // is damaged or oversized lost what it held, whatever its twin holds.
+        let mut failures = std::mem::take(&mut read.scan.failures);
+        failures.retain(|failure| {
+            !matches!(failure, CoverageFailure::IncompleteCompressedFrame { .. })
+        });
+        failures.append(&mut substitute.scan.failures);
+        substitute.scan.failures = failures;
+        skipped = Some(read.file.path);
+        read = substitute;
     }
     let Scanned { file, representation, opened, snapshot_len, modified, captured_at, mut scan } =
         read;
@@ -609,7 +607,7 @@ impl PeekLines<'_> {
 ///
 /// A regular file replaced by a FIFO between the check and the open would still block;
 /// that needs a writer to the root acting in that window.
-fn open_regular_file(path: &Path) -> Result<Option<File>, SourceReadError> {
+pub(crate) fn open_regular_file(path: &Path) -> Result<Option<File>, SourceReadError> {
     let checked = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => metadata,
         Ok(_) => return Ok(None),
@@ -986,12 +984,14 @@ impl<'a> LineBuffer<'a> {
         Ok(())
     }
 
-    /// Drops the line, shrinks a grown buffer back to the retained capacity so one huge
-    /// record does not pin the worker, and releases the large-record permit.
+    /// Drops the line, replaces a grown buffer with a fresh retained allocation so one huge
+    /// record does not pin or regrow process RSS on macOS (`uro-kpup`), and releases the
+    /// large-record permit.
     fn reset(&mut self) {
-        self.bytes.clear();
         if self.bytes.capacity() > ReadOptions::RETAINED_LINE_CAPACITY {
-            self.bytes.shrink_to(ReadOptions::RETAINED_LINE_CAPACITY);
+            self.bytes = Vec::with_capacity(ReadOptions::RETAINED_LINE_CAPACITY);
+        } else {
+            self.bytes.clear();
         }
         self.permit = None;
     }

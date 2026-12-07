@@ -6,7 +6,7 @@ members = ["crates/urollup-core", "crates/urollup"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/jlevy/urollup"
 authors = ["urollup contributors"]
@@ -17,6 +17,7 @@ urollup-core = { version = "0.1.0", path = "crates/urollup-core" }
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 # Pedantic lints allowed back because they fire on correct code (rust-lint-format-rules).
+assert_is_empty = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 module_name_repetitions = "allow"

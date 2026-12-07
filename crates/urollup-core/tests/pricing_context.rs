@@ -473,3 +473,211 @@ fn a_codex_pricing_conflict_marks_the_request_without_changing_totals() {
     expected.sort_unstable();
     assert_eq!(codes, expected);
 }
+
+#[test]
+fn claude_advisor_costs_use_each_model_once_and_label_default_assumptions() {
+    use urollup_core::accounting::pricing::TokenRates;
+    use urollup_core::accounting::pricing::request::{PricingDefaults, price_request};
+    use urollup_core::accounting::pricing::table::{PriceKey, PriceRow, PriceTable};
+    let root = tempfile::tempdir().unwrap();
+    let session = "11111111-1111-4111-8111-111111111111";
+    let lines = [
+        serde_json::json!({"type":"assistant","sessionId":session,"uuid":"record","requestId":"request","timestamp":"2026-01-01T00:00:00Z","message":{
+            "id":"message","model":"primary-model","usage":{
+                "input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":10,
+                "iterations":[{"type":"advisor_message","model":"advisor-model","input_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":5}]
+            }
+        }}),
+    ];
+    fs::write(root.path().join(format!("{session}.jsonl")), jsonl(&lines)).unwrap();
+    let ingested = urollup_core::adapters::claude_project::ingest_root(root.path()).unwrap();
+    let request = ingested.ledger.requests.values().next().unwrap();
+    let defaults = PricingDefaults {
+        provider: Name::new("synthetic"),
+        channel: Name::new("api"),
+        tier: Name::new("standard"),
+        speed: Name::new("standard"),
+        geography: Name::new("global"),
+    };
+    let key = PriceKey {
+        provider: defaults.provider,
+        channel: defaults.channel,
+        tier: defaults.tier,
+        speed: defaults.speed,
+        geography: defaults.geography,
+        model: Name::new("primary-model"),
+    };
+    let rows = [("primary-model", "2", "10"), ("advisor-model", "4", "20")].map(
+        |(model, input, output)| PriceRow {
+            key: PriceKey { model: Name::new(model), ..key },
+            effective_from: "2026-01-01T00:00:00Z".parse().unwrap(),
+            effective_until: None,
+            input_over: None,
+            currency: "USD".to_owned(),
+            rates: TokenRates {
+                uncached_input: Some(input.parse().unwrap()),
+                output: Some(output.parse().unwrap()),
+                ..TokenRates::default()
+            },
+        },
+    );
+    let table = PriceTable::new(rows.into()).unwrap();
+    let priced = price_request(request, &table, defaults, None).unwrap();
+    assert!(!priced.missing_usage);
+    assert_eq!(priced.models.len(), 2);
+    for model in &priced.models {
+        assert_eq!(model.price.tokens.known_amount.to_string(), "0.0003");
+        assert_eq!(model.price.tokens.unpriced_tokens, 0);
+        assert!(model.price.tokens.unknown_usage.is_empty());
+        assert_eq!(
+            model.assumed,
+            ["provider", "billing_channel", "service_tier", "speed", "inference_geo"]
+        );
+    }
+    assert_eq!(
+        priced.models.iter().map(|model| model.price.tokens.priced_tokens).sum::<u64>(),
+        165
+    );
+    let mut missing = request.clone();
+    missing.usage = None;
+    assert!(price_request(&missing, &table, defaults, None).unwrap().missing_usage);
+    let mut conflicted = request.clone();
+    conflicted.pricing = Some(urollup_core::ledger::entities::Pricing::new(
+        urollup_core::ledger::entities::PricingContext { conflicted: true, ..Default::default() },
+    ));
+    let unavailable = price_request(&conflicted, &table, defaults, None).unwrap();
+    assert!(unavailable.models.iter().all(|model| model.price.tokens.priced_tokens == 0
+        && model.price.unmatched
+            == Some(urollup_core::accounting::pricing::table::UnpricedReason::ConflictingContext)));
+    let mut undated = request.clone();
+    undated.first_seen = None;
+    undated.last_seen = None;
+    let unavailable = price_request(&undated, &table, defaults, None).unwrap();
+    assert!(unavailable.models.iter().all(|model| model.price.unmatched
+        == Some(urollup_core::accounting::pricing::table::UnpricedReason::MissingDate)));
+    let counterfactual =
+        price_request(&undated, &table, defaults, Some("2026-01-01T00:00:00Z".parse().unwrap()))
+            .unwrap();
+    assert!(counterfactual.models.iter().all(|model| model.price.unmatched.is_none()));
+    let mut other_provider = request.clone();
+    other_provider.pricing = Some(urollup_core::ledger::entities::Pricing::new(
+        urollup_core::ledger::entities::PricingContext {
+            provider: Some(Name::new("unlisted-provider")),
+            ..Default::default()
+        },
+    ));
+    let unavailable = price_request(&other_provider, &table, defaults, None).unwrap();
+    assert!(unavailable.models.iter().all(|model| model.price.unmatched
+        == Some(urollup_core::accounting::pricing::table::UnpricedReason::NoMatchingRate)
+        && !model.assumed.contains(&"provider")));
+}
+
+#[test]
+fn golden_repricing_conserves_exact_decimal_cost_across_report_daily_and_sessions() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use urollup_core::accounting::money::Decimal;
+    use urollup_core::query::{
+        QueryMetadata, QuerySource, ResolvedTimeZone, daily, report, sessions,
+    };
+    use urollup_core::selection::{Agent, Scope, SessionIndex};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/claude-project/block-record-selection");
+    let ingested = urollup_core::adapters::claude_project::ingest_root(&root).unwrap();
+    let mut index = SessionIndex::default();
+    index.add(Agent::Claude, &ingested).unwrap();
+    let all_threads: BTreeSet<_> = index.sessions().map(|(id, _)| id.clone()).collect();
+    let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+    let sources = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+
+    let rep = report(
+        &sources,
+        &index,
+        &all_threads,
+        true,
+        QueryMetadata::new("report", "all", Scope::SelfOnly, &tz),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let day = daily(
+        &sources,
+        &index,
+        &all_threads,
+        true,
+        QueryMetadata::new("daily", "all", Scope::SelfOnly, &tz),
+        &tz,
+    )
+    .unwrap();
+    let sess = sessions(
+        &sources,
+        &index,
+        &all_threads,
+        true,
+        QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz),
+        &tz,
+    )
+    .unwrap();
+
+    // Every request in block-record-selection uses claude-sonnet-4-5 and is fully priced
+    // via documented Anthropic defaults (`uro-wuby`, `uro-neii`, `uro-i23f`).
+    assert!(!rep.pricing.has_unpriced(), "unexpected unpriced: {:?}", rep.pricing);
+    assert_eq!(rep.pricing.default_assumed_requests, 3);
+    assert_eq!(rep.pricing.unpriced_requests, 0);
+    assert_eq!(rep.pricing.unpriced_tokens, 0);
+    assert!(!rep.pricing.stale);
+    let rep_usd = rep.pricing.known_amounts["USD"];
+    assert_eq!(rep_usd, day.pricing.known_amounts["USD"]);
+    assert_eq!(rep_usd, sess.pricing.known_amounts["USD"]);
+
+    // Exact decimal sum across daily rows and session rows equals report total.
+    let daily_sum = day
+        .rows
+        .iter()
+        .filter_map(|row| row.cost.known_amounts.get("USD").copied())
+        .try_fold(Decimal::default(), Decimal::checked_add)
+        .unwrap();
+    let sessions_sum = sess
+        .rows
+        .iter()
+        .filter_map(|row| row.cost.known_amounts.get("USD").copied())
+        .try_fold(Decimal::default(), Decimal::checked_add)
+        .unwrap();
+    assert_eq!(daily_sum, rep_usd);
+    assert_eq!(sessions_sum, rep_usd);
+
+    // Cache-request coverage (`uro-381f`) is exact over all 3 requests.
+    assert_eq!(rep.cache.requests_with_known_cache, 3);
+    assert_eq!(rep.cache.requests_with_unknown_cache, 0);
+    assert_eq!(rep.cache.requests_with_cache_read, 3);
+    assert_eq!(rep.cache.requests_with_cache_write, 2);
+    assert_eq!(rep.cache.cache_read_tokens, Some(93_300));
+}
+
+#[test]
+fn unlisted_models_remain_unpriced_with_no_matching_rate_reason() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use urollup_core::query::{QueryMetadata, QuerySource, ResolvedTimeZone, report};
+    use urollup_core::selection::{Agent, Scope, SessionIndex};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/antigravity/planner-and-checkpoint");
+    let ingested = urollup_core::adapters::antigravity::ingest_root(&root).unwrap();
+    let mut index = SessionIndex::default();
+    index.add(Agent::Antigravity, &ingested).unwrap();
+    let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+    let sources = [QuerySource { agent: Agent::Antigravity, ingested: &ingested }];
+    let rep = report(
+        &sources,
+        &index,
+        &BTreeSet::new(),
+        true,
+        QueryMetadata::new("report", "all", Scope::SelfOnly, &tz),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(rep.pricing.has_unpriced(), "synthetic gemini-4-neon-high must stay unpriced");
+    assert!(rep.pricing.unpriced_reasons.contains_key("no-matching-rate"));
+    assert!(rep.pricing.known_amounts.is_empty(), "unpriced models must not appear as $0");
+}

@@ -242,8 +242,8 @@ export function parseNpmLock(text) {
 }
 
 export function parseUvLock(text) {
-  if (!/^version = 1$/m.test(text) || !/^revision = 3$/m.test(text)) {
-    fail("uv.lock must use the reviewed version 1 revision 3 format");
+  if (!/^version = 1$/m.test(text) || !/^revision = 5$/m.test(text)) {
+    fail("uv.lock must use the reviewed version 1 revision 5 format");
   }
   const packages = [];
   for (const block of packageBlocks(text)) {
@@ -924,9 +924,13 @@ async function verifyBootstrap(policy, root, context) {
       item.files.map(async (file) => [file, await readFile(path.join(root, file), "utf8")]),
     );
     for (const [file, text] of fileTexts) {
+      const literalUrl = `github.com/${item.repository}/releases/download/`;
+      const varUrl = item.repositoryVar
+        ? text.includes(`${item.repositoryVar}="${item.repository}"`) &&
+          text.includes(`github.com/\${${item.repositoryVar}}/releases/download/`)
+        : false;
       const missingDirectDownload =
-        item.requireAssetDigestsInFiles &&
-        !text.includes(`github.com/${item.repository}/releases/download/`);
+        item.requireAssetDigestsInFiles && !text.includes(literalUrl) && !varUrl;
       if (!text.includes(item.version) || missingDirectDownload) {
         fail(`${file} does not pin bootstrap release ${item.repository}@${item.version}`);
       }

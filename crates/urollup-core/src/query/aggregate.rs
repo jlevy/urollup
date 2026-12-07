@@ -3,9 +3,19 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use jiff::Timestamp;
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 
-use crate::accounting::totals::{Completeness, ledger_totals, selection_totals};
+use crate::accounting::pricing::builtin::{
+    BUILTIN_REVIEWED_DATE, BUILTIN_TABLE_VERSION, builtin_price_table, default_pricing_policy,
+    is_table_stale,
+};
+use crate::accounting::pricing::request::{RequestPrice, price_request};
+use crate::accounting::pricing::totals::CostTotals;
+use crate::accounting::totals::{
+    Completeness, PartialReason, ledger_totals_filtered, selection_totals_filtered,
+};
 use crate::adapters::Ingested;
 use crate::ledger::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::ledger::entities::{Counting, Ownership, Request};
@@ -15,10 +25,10 @@ use crate::ledger::tokens::TokenMeasures;
 use crate::selection::{Agent, IndexedSession, SessionIndex};
 
 use super::{
-    AggregateTotals, CoverageSummary, DailyDocument, DailyRow, DiagnosticSummary, GroupBy,
-    GroupRow, QueryError, QueryMetadata, QuerySource, REPORT_SCHEMA_VERSION, ReportDocument,
-    RequestCounts, ResolvedTimeZone, SessionRow, SessionsDocument, SideTotals, SizeSummary,
-    TokenCounts,
+    AggregateTotals, CacheSummary, CostSummary, CoverageSummary, DailyDocument, DailyRow,
+    DiagnosticSummary, GapSummary, GroupBy, GroupRow, PricingSummary, QueryError, QueryMetadata,
+    QuerySource, REPORT_SCHEMA_VERSION, ReportDocument, RequestCounts, ResolvedTimeZone,
+    SessionRow, SessionsDocument, SideTotals, SizeSummary, TimeWindow, TokenCounts,
 };
 
 #[derive(Clone, Copy)]
@@ -28,16 +38,23 @@ enum OwnershipClass {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Accumulator {
     requests: RequestCounts,
     tokens: TokenMeasures,
+    cost: CostTotals,
 }
 
 impl Accumulator {
-    fn add(&mut self, ownership: OwnershipClass, tokens: TokenMeasures) -> Result<(), QueryError> {
+    fn add(
+        &mut self,
+        ownership: OwnershipClass,
+        tokens: TokenMeasures,
+        priced: &RequestPrice,
+    ) -> Result<(), QueryError> {
         add_request_count(&mut self.requests, ownership)?;
         self.tokens = self.tokens.checked_add(&tokens)?;
+        self.cost.add(priced)?;
         Ok(())
     }
 
@@ -47,8 +64,127 @@ impl Accumulator {
             value,
             requests: self.requests,
             tokens: TokenCounts::from_measures(self.tokens)?,
+            cost: cost_summary(&self.cost),
         })
     }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PricingAccumulator {
+    totals: CostTotals,
+    unpriced_reasons: BTreeMap<&'static str, u64>,
+    latest_date: Option<Date>,
+}
+
+impl PricingAccumulator {
+    fn add(&mut self, priced: &RequestPrice, date: Option<Date>) -> Result<(), QueryError> {
+        self.totals.add(priced)?;
+        if let Some(date) = date {
+            self.latest_date = self.latest_date.max(Some(date));
+        }
+        if priced.missing_usage {
+            let entry = self.unpriced_reasons.entry("missing-usage").or_insert(0);
+            *entry = checked_count(*entry, 1, "unpriced reasons")?;
+        }
+        for model in &priced.models {
+            if let Some(reason) = model.price.unmatched {
+                let entry = self.unpriced_reasons.entry(reason.token()).or_insert(0);
+                *entry = checked_count(*entry, 1, "unpriced reasons")?;
+            } else {
+                if model.price.tokens.unpriced_tokens > 0 {
+                    let entry = self.unpriced_reasons.entry("missing-category-rate").or_insert(0);
+                    *entry = checked_count(*entry, 1, "unpriced reasons")?;
+                }
+                if !model.price.tokens.unknown_usage.is_empty() {
+                    let entry = self.unpriced_reasons.entry("missing-usage").or_insert(0);
+                    *entry = checked_count(*entry, 1, "unpriced reasons")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn into_summary(self) -> PricingSummary {
+        PricingSummary {
+            table: BUILTIN_TABLE_VERSION.to_owned(),
+            reviewed: BUILTIN_REVIEWED_DATE.to_owned(),
+            stale: is_table_stale(self.latest_date),
+            known_amounts: self.totals.known_amounts,
+            priced_requests: self.totals.priced_requests,
+            default_assumed_requests: self.totals.default_assumed_requests,
+            partially_priced_requests: self.totals.partially_priced_requests,
+            unpriced_requests: self.totals.unpriced_requests,
+            unknown_usage_requests: self.totals.unknown_usage_requests,
+            priced_tokens: self.totals.priced_tokens,
+            unpriced_tokens: self.totals.unpriced_tokens,
+            unpriced_reasons: self
+                .unpriced_reasons
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        }
+    }
+}
+
+fn cost_summary(totals: &CostTotals) -> CostSummary {
+    CostSummary {
+        known_amounts: totals.known_amounts.clone(),
+        priced_tokens: totals.priced_tokens,
+        unpriced_tokens: totals.unpriced_tokens,
+        complete: totals.unpriced_requests == 0
+            && totals.partially_priced_requests == 0
+            && totals.unpriced_tokens == 0
+            && totals.unknown_usage_requests == 0,
+    }
+}
+
+fn price_selected(agent: Agent, request: &Request) -> Result<RequestPrice, QueryError> {
+    let table = builtin_price_table();
+    let defaults = default_pricing_policy(agent);
+    Ok(price_request(request, table, defaults, None)?)
+}
+
+fn cache_summary(requests: &[SelectedRequest<'_>]) -> Result<CacheSummary, QueryError> {
+    let mut summary = CacheSummary::default();
+    let mut cache_read_sum: Option<u64> = None;
+    let mut inclusive_input_sum: Option<u64> = None;
+    for selected in requests {
+        let Some(usage) = &selected.0.usage else {
+            summary.requests_with_unknown_cache =
+                checked_count(summary.requests_with_unknown_cache, 1, "cache requests")?;
+            continue;
+        };
+        let measures = TokenMeasures::from(usage.revision.usage);
+        if measures.cache_write()?.is_some_and(|w| w > 0) {
+            summary.requests_with_cache_write =
+                checked_count(summary.requests_with_cache_write, 1, "cache requests")?;
+        }
+        let Some(read) = measures.cache_read else {
+            summary.requests_with_unknown_cache =
+                checked_count(summary.requests_with_unknown_cache, 1, "cache requests")?;
+            continue;
+        };
+        summary.requests_with_known_cache =
+            checked_count(summary.requests_with_known_cache, 1, "cache requests")?;
+        if read > 0 {
+            summary.requests_with_cache_read =
+                checked_count(summary.requests_with_cache_read, 1, "cache requests")?;
+        }
+        let writes_complete = measures.cache_write_unspecified.is_some()
+            || measures.cache_write_5m.is_some() == measures.cache_write_1h.is_some();
+        if measures.uncached_input.is_some()
+            && writes_complete
+            && let Some(input) = measures.inclusive_input()?
+        {
+            cache_read_sum =
+                Some(checked_count(cache_read_sum.unwrap_or(0), read, "cache read tokens")?);
+            inclusive_input_sum =
+                Some(checked_count(inclusive_input_sum.unwrap_or(0), input, "inclusive input")?);
+        }
+    }
+    summary.cache_read_tokens = cache_read_sum;
+    summary.inclusive_input_tokens = inclusive_input_sum;
+    Ok(summary)
 }
 
 /// Builds the full session report over selected threads.
@@ -60,15 +196,24 @@ pub fn report(
     metadata: QueryMetadata,
     groups: &BTreeSet<GroupBy>,
 ) -> Result<ReportDocument, QueryError> {
-    let aggregate = aggregate_totals(sources, selected, all)?;
-    // The report reads the selected requests three times, so it collects them once.
-    let requests: Vec<_> = selected_requests(sources, selected, all).collect();
+    let window = metadata.window;
+    let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
+    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref(), window)?;
+    // The report reads the selected requests multiple times, so collect pointer-wide
+    // references once along with per-source slices so `SelectedRequest` stays 8 bytes.
+    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all, window);
+    let coverage =
+        coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
+    let (pricing, breakdowns) = pricing_and_breakdowns(&requests, &source_ranges, index, groups)?;
+    let cache = cache_summary(&requests)?;
     Ok(ReportDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
-        coverage: coverage_summary(sources, &requests, aggregate.complete)?,
-        diagnostics: diagnostic_summaries(sources, selected, all)?,
-        breakdowns: breakdowns(&requests, index, groups)?,
+        coverage,
+        pricing,
+        cache,
+        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
+        breakdowns,
         sizes: size_summary(&requests)?,
         totals: aggregate.totals,
     })
@@ -77,18 +222,31 @@ pub fn report(
 /// Builds daily calendar rows over selected threads.
 pub fn daily(
     sources: &[QuerySource<'_>],
+    index: &SessionIndex,
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<DailyDocument, QueryError> {
+    let window = metadata.window;
+    let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
+    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref(), window)?;
+    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all, window);
+    let coverage =
+        coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
     let mut dated: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
-    for selected_request in selected_requests(sources, selected, all) {
-        let date = request_date(selected_request.request, timezone).map(|date| date.to_string());
-        dated.entry(date).or_default().add(
-            ownership_class(&selected_request.request.ownership),
-            selected_request.measures(),
-        )?;
+    let mut pricing_acc = PricingAccumulator::default();
+    for (agent, range) in source_ranges {
+        for selected_request in &requests[range] {
+            let priced = price_selected(agent, selected_request.0)?;
+            pricing_acc.add(&priced, request_utc_date(selected_request.0))?;
+            let date = request_date(selected_request.0, timezone).map(|date| date.to_string());
+            dated.entry(date).or_default().add(
+                ownership_class(&selected_request.0.ownership),
+                selected_request.measures(),
+                &priced,
+            )?;
+        }
     }
     let mut rows: Vec<_> = dated
         .into_iter()
@@ -97,6 +255,7 @@ pub fn daily(
                 date,
                 requests: row.requests,
                 tokens: TokenCounts::from_measures(row.tokens)?,
+                cost: cost_summary(&row.cost),
             })
         })
         .collect::<Result<_, QueryError>>()?;
@@ -109,8 +268,10 @@ pub fn daily(
     Ok(DailyDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
+        coverage,
+        pricing: pricing_acc.into_summary(),
         rows,
-        diagnostics: diagnostic_summaries(sources, selected, all)?,
+        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
     })
 }
 
@@ -129,12 +290,15 @@ enum SessionGroup {
 
 /// One session row's totals, the calendar extent `daily` would show for them, and the
 /// agent whose source reported its requests.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct SessionAccumulator {
     source: Option<Agent>,
     totals: Accumulator,
+    first_date: Option<Date>,
     last_date: Option<Date>,
+    last_seen: Option<Timestamp>,
     undated_requests: u64,
+    partial: bool,
 }
 
 /// Builds one row per selected session, plus one unowned row per agent whose requests
@@ -147,27 +311,97 @@ pub fn sessions(
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<SessionsDocument, QueryError> {
-    let mut groups: BTreeMap<SessionGroup, SessionAccumulator> = selected
-        .iter()
-        .cloned()
-        .map(|thread| (SessionGroup::Thread(thread), SessionAccumulator::default()))
-        .collect();
+    let window = metadata.window;
+    let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
+    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref(), window)?;
+    let selected_reqs: Vec<_> = selected_requests(sources, selected, all, window).collect();
+    let coverage = coverage_summary(
+        sources,
+        selected,
+        all,
+        selected_agents.as_ref(),
+        &selected_reqs,
+        &aggregate,
+    )?;
+    // When a time window is active with `--all`, include only sessions that have counted
+    // usage inside the window; otherwise retain every selected thread (including 0-request
+    // sessions).
+    let mut groups: BTreeMap<SessionGroup, SessionAccumulator> = if window.is_active() && all {
+        BTreeMap::new()
+    } else {
+        selected
+            .iter()
+            .cloned()
+            .map(|thread| (SessionGroup::Thread(thread), SessionAccumulator::default()))
+            .collect()
+    };
+    let mut partial_threads: BTreeSet<AnalyticalId> = BTreeSet::new();
+    let mut partial_unowned: BTreeSet<Agent> = BTreeSet::new();
+    let mut pricing_acc = PricingAccumulator::default();
     // Walk one source at a time, where its agent is in scope, so the requests every
     // command selects need not each carry an agent.
     for source in sources {
-        for selected_request in source_requests(source.ingested, selected, all) {
-            let ownership = &selected_request.request.ownership;
+        for gap in &source.ingested.ledger.gaps {
+            if let Some(thread) = &gap.thread {
+                partial_threads.insert(thread.clone());
+            }
+        }
+        for request in source.ingested.ledger.requests.values() {
+            if !window.contains(request_timestamp(request)) {
+                continue;
+            }
+            match request.counting {
+                Counting::Unresolved { .. } => match &request.ownership {
+                    Ownership::Owned { thread } => {
+                        partial_threads.insert(thread.clone());
+                    }
+                    Ownership::Ambiguous { candidates } => {
+                        partial_threads.extend(candidates.iter().cloned());
+                    }
+                    Ownership::Unknown => {
+                        partial_unowned.insert(source.agent);
+                    }
+                },
+                Counting::Counted => {
+                    if !all
+                        && let Ownership::Ambiguous { candidates } = &request.ownership
+                        && candidates.iter().any(|c| selected.contains(c))
+                        && !candidates.iter().all(|c| selected.contains(c))
+                    {
+                        partial_threads
+                            .extend(candidates.iter().filter(|c| selected.contains(*c)).cloned());
+                    }
+                }
+                Counting::CopyOnly => {}
+            }
+        }
+        for selected_request in source_requests(source.ingested, selected, all, window) {
+            let ownership = &selected_request.0.ownership;
             let group = match ownership {
                 Ownership::Owned { thread } => SessionGroup::Thread(thread.clone()),
                 Ownership::Ambiguous { .. } | Ownership::Unknown => {
                     SessionGroup::Unowned(source.agent)
                 }
             };
+            let priced = price_selected(source.agent, selected_request.0)?;
+            pricing_acc.add(&priced, request_utc_date(selected_request.0))?;
+            let req_ts = request_timestamp(selected_request.0);
+            let req_date = request_date(selected_request.0, timezone);
             let row = groups.entry(group).or_default();
             row.source.get_or_insert(source.agent);
-            row.totals.add(ownership_class(ownership), selected_request.measures())?;
-            match request_date(selected_request.request, timezone) {
-                Some(date) => row.last_date = row.last_date.max(Some(date)),
+            if selected_request.0.usage.is_none() {
+                row.partial = true;
+            }
+            row.totals.add(ownership_class(ownership), selected_request.measures(), &priced)?;
+            if let Some(ts) = req_ts {
+                row.last_seen = row.last_seen.max(Some(ts));
+            }
+            match req_date {
+                Some(date) => {
+                    row.first_date =
+                        Some(row.first_date.map_or(date, |existing| existing.min(date)));
+                    row.last_date = row.last_date.max(Some(date));
+                }
                 None => {
                     row.undated_requests =
                         checked_count(row.undated_requests, 1, "undated requests")?;
@@ -175,59 +409,124 @@ pub fn sessions(
             }
         }
     }
-    let rows = groups
+    let mut rows: Vec<(Option<Timestamp>, SessionRow)> = groups
         .into_iter()
         .map(|(group, row)| {
-            let (thread, indexed, agent) = match group {
-                SessionGroup::Unowned(agent) => (None, None, Some(agent)),
+            let (thread, indexed, agent, partial) = match group {
+                SessionGroup::Unowned(agent) => {
+                    (None, None, Some(agent), row.partial || partial_unowned.contains(&agent))
+                }
                 SessionGroup::Thread(id) => {
                     // The index names a thread's agent; a thread it lacks keeps the agent
                     // of the source that reported its requests.
                     let indexed = index.get(&id);
-                    (Some(id), indexed, indexed.map(|session| session.agent).or(row.source))
+                    let partial = row.partial || partial_threads.contains(&id);
+                    (
+                        Some(id),
+                        indexed,
+                        indexed.map(|session| session.agent).or(row.source),
+                        partial,
+                    )
                 }
             };
-            Ok(SessionRow {
-                thread: thread.map(|id| id.to_string()),
-                session: indexed.and_then(IndexedSession::native_id),
-                agent: agent.map_or("unknown", Agent::token).to_owned(),
-                project: indexed.and_then(|session| session.thread.project.value()).cloned(),
-                requests: row.totals.requests,
-                tokens: TokenCounts::from_measures(row.totals.tokens)?,
-                last_date: row.last_date.map(|date| date.to_string()),
-                undated_requests: row.undated_requests,
-            })
+            Ok((
+                row.last_seen,
+                SessionRow {
+                    thread: thread.map(|id| id.to_string()),
+                    session: indexed.and_then(IndexedSession::native_id),
+                    agent: agent.map_or("unknown", Agent::token).to_owned(),
+                    project: indexed.and_then(|session| session.thread.project.value()).cloned(),
+                    requests: row.totals.requests,
+                    tokens: TokenCounts::from_measures(row.totals.tokens)?,
+                    cost: cost_summary(&row.totals.cost),
+                    first_date: row.first_date.map(|date| date.to_string()),
+                    last_date: row.last_date.map(|date| date.to_string()),
+                    undated_requests: row.undated_requests,
+                    partial,
+                },
+            ))
         })
         .collect::<Result<_, QueryError>>()?;
+    // Keep unowned rows first (by agent), then order thread rows by last activity ascending
+    // (newest last, right above the terminal prompt), breaking same-day ties by exact
+    // last-request timestamp and finally by analytical thread ID (`uro-eqia`).
+    rows.sort_by(|(left_ts, left), (right_ts, right)| {
+        match (left.thread.is_some(), right.thread.is_some()) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, false) => left.agent.cmp(&right.agent),
+            (true, true) => left
+                .last_date
+                .as_deref()
+                .cmp(&right.last_date.as_deref())
+                .then_with(|| left_ts.cmp(right_ts))
+                .then_with(|| left.thread.as_deref().cmp(&right.thread.as_deref())),
+        }
+    });
+    let rows: Vec<SessionRow> = rows.into_iter().map(|(_, row)| row).collect();
     Ok(SessionsDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
+        coverage,
+        pricing: pricing_acc.into_summary(),
         rows,
-        diagnostics: diagnostic_summaries(sources, selected, all)?,
+        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
     })
+}
+
+fn selected_agents_from_index(
+    index: &SessionIndex,
+    selected: &BTreeSet<AnalyticalId>,
+) -> BTreeSet<Agent> {
+    selected.iter().filter_map(|id| index.get(id).map(|session| session.agent)).collect()
+}
+
+fn source_is_active(
+    source: &QuerySource<'_>,
+    selected: &BTreeSet<AnalyticalId>,
+    selected_agents: Option<&BTreeSet<Agent>>,
+    source_count: usize,
+) -> bool {
+    if let Some(agents) = selected_agents
+        && !agents.is_empty()
+    {
+        return agents.contains(&source.agent);
+    }
+    if source_touches_selection(source.ingested, selected) {
+        return true;
+    }
+    source_count == 1 && !selected.is_empty()
 }
 
 struct AggregatedTotals {
     totals: AggregateTotals,
-    complete: bool,
+    unowned_excluded: SideTotals,
+    partial_reasons: BTreeSet<PartialReason>,
 }
 
 fn aggregate_totals(
     sources: &[QuerySource<'_>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    selected_agents: Option<&BTreeSet<Agent>>,
+    window: TimeWindow,
 ) -> Result<AggregatedTotals, QueryError> {
-    let mut complete = true;
+    let mut partial_reasons = BTreeSet::new();
     let mut requests = RequestCounts::default();
     let mut tokens = TokenMeasures::default();
     let mut unresolved_requests = 0_u64;
     let mut unresolved_tokens = TokenMeasures::default();
     let mut possible_requests = 0_u64;
     let mut possible_tokens = TokenMeasures::default();
+    let mut unowned_excluded_requests = 0_u64;
+    let mut unowned_excluded_tokens = TokenMeasures::default();
+    let in_window = |request: &Request| window.contains(request_timestamp(request));
     for source in sources {
         if all {
-            let source_totals = ledger_totals(&source.ingested.ledger)?;
-            complete &= source_totals.completeness == Completeness::Complete;
+            let source_totals = ledger_totals_filtered(&source.ingested.ledger, in_window)?;
+            if let Completeness::Partial(reasons) = source_totals.completeness {
+                partial_reasons.extend(reasons);
+            }
             requests = add_request_counts(
                 requests,
                 RequestCounts {
@@ -244,8 +543,14 @@ fn aggregate_totals(
             )?;
             unresolved_tokens = unresolved_tokens.checked_add(&source_totals.unresolved.tokens)?;
         } else {
-            let source_totals = selection_totals(&source.ingested.ledger, selected)?;
-            complete &= source_totals.completeness == Completeness::Complete;
+            if !source_is_active(source, selected, selected_agents, sources.len()) {
+                continue;
+            }
+            let source_totals =
+                selection_totals_filtered(&source.ingested.ledger, selected, in_window)?;
+            if let Completeness::Partial(reasons) = source_totals.completeness {
+                partial_reasons.extend(reasons);
+            }
             requests = add_request_counts(
                 requests,
                 RequestCounts {
@@ -255,12 +560,25 @@ fn aggregate_totals(
                 },
             )?;
             tokens = tokens.checked_add(&source_totals.counted.tokens)?;
+            unresolved_requests = checked_count(
+                unresolved_requests,
+                source_totals.unresolved.requests,
+                "unresolved requests",
+            )?;
+            unresolved_tokens = unresolved_tokens.checked_add(&source_totals.unresolved.tokens)?;
             possible_requests = checked_count(
                 possible_requests,
                 source_totals.possible.requests,
                 "possible requests",
             )?;
             possible_tokens = possible_tokens.checked_add(&source_totals.possible.tokens)?;
+            unowned_excluded_requests = checked_count(
+                unowned_excluded_requests,
+                source_totals.unknown_owner_excluded.requests,
+                "unowned excluded requests",
+            )?;
+            unowned_excluded_tokens = unowned_excluded_tokens
+                .checked_add(&source_totals.unknown_owner_excluded.tokens)?;
         }
     }
     let totals = AggregateTotals {
@@ -275,21 +593,42 @@ fn aggregate_totals(
             tokens: TokenCounts::from_measures(possible_tokens)?,
         },
     };
-    Ok(AggregatedTotals { totals, complete })
+    let unowned_excluded = SideTotals {
+        requests: unowned_excluded_requests,
+        tokens: TokenCounts::from_measures(unowned_excluded_tokens)?,
+    };
+    Ok(AggregatedTotals { totals, unowned_excluded, partial_reasons })
 }
 
 fn coverage_summary(
     sources: &[QuerySource<'_>],
+    selected: &BTreeSet<AnalyticalId>,
+    all: bool,
+    selected_agents: Option<&BTreeSet<Agent>>,
     requests: &[SelectedRequest<'_>],
-    complete: bool,
+    aggregate: &AggregatedTotals,
 ) -> Result<CoverageSummary, QueryError> {
     let requests_without_usage = usize_count(
-        requests.iter().filter(|selected| selected.request.usage.is_none()).count(),
+        requests.iter().filter(|selected| selected.0.usage.is_none()).count(),
         "requests without usage",
     )?;
-    let mut summary =
-        CoverageSummary { requests_without_usage, complete, ..CoverageSummary::default() };
+    let partial_reasons: Vec<String> =
+        aggregate.partial_reasons.iter().map(|reason| reason.token().to_owned()).collect();
+    let complete = partial_reasons.is_empty();
+    let mut summary = CoverageSummary {
+        requests_without_usage,
+        complete,
+        partial_reasons,
+        gaps: gap_summaries(sources, selected, all, selected_agents)?,
+        unresolved: aggregate.totals.unresolved.clone(),
+        possible: aggregate.totals.possible.clone(),
+        unowned_excluded: aggregate.unowned_excluded.clone(),
+        ..CoverageSummary::default()
+    };
     for source in sources {
+        if !all && !source_is_active(source, selected, selected_agents, sources.len()) {
+            continue;
+        }
         summary.copies_excluded = checked_count(
             summary.copies_excluded,
             source.ingested.ledger.coverage.copies,
@@ -304,32 +643,130 @@ fn coverage_summary(
     Ok(summary)
 }
 
+fn source_touches_selection(ingested: &Ingested, selected: &BTreeSet<AnalyticalId>) -> bool {
+    ingested.ledger.requests.values().any(|request| request_touches_selection(request, selected))
+        || ingested
+            .ledger
+            .gaps
+            .iter()
+            .any(|gap| gap.thread.as_ref().is_some_and(|thread| selected.contains(thread)))
+        || ingested.threads.keys().any(|thread| selected.contains(thread))
+}
+
+fn request_touches_selection(request: &Request, selected: &BTreeSet<AnalyticalId>) -> bool {
+    match &request.ownership {
+        Ownership::Owned { thread } => selected.contains(thread),
+        Ownership::Ambiguous { candidates } => {
+            candidates.iter().any(|thread| selected.contains(thread))
+        }
+        Ownership::Unknown => false,
+    }
+}
+
+fn gap_summaries(
+    sources: &[QuerySource<'_>],
+    selected: &BTreeSet<AnalyticalId>,
+    all: bool,
+    selected_agents: Option<&BTreeSet<Agent>>,
+) -> Result<Vec<GapSummary>, QueryError> {
+    struct GapAcc<'a> {
+        count: u64,
+        threads: BTreeSet<&'a AnalyticalId>,
+        excluded_requests: u64,
+        excluded_tokens: TokenMeasures,
+    }
+    let mut by_reason: BTreeMap<String, GapAcc<'_>> = BTreeMap::new();
+    for source in sources {
+        let active = all || source_is_active(source, selected, selected_agents, sources.len());
+        for gap in &source.ingested.ledger.gaps {
+            let relevant = all
+                || match &gap.thread {
+                    Some(thread) => selected.contains(thread),
+                    None => active,
+                };
+            if !relevant {
+                continue;
+            }
+            let acc = by_reason.entry(gap.reason.token().to_owned()).or_insert_with(|| GapAcc {
+                count: 0,
+                threads: BTreeSet::new(),
+                excluded_requests: 0,
+                excluded_tokens: TokenMeasures::default(),
+            });
+            acc.count = checked_count(acc.count, 1, "coverage gaps")?;
+            if let Some(thread) = &gap.thread {
+                acc.threads.insert(thread);
+            }
+            acc.excluded_requests = acc.excluded_requests.saturating_add(gap.excluded_requests);
+            acc.excluded_tokens = acc.excluded_tokens.saturating_add(&gap.excluded_tokens);
+        }
+    }
+    by_reason
+        .into_iter()
+        .map(|(reason, acc)| {
+            Ok(GapSummary {
+                reason,
+                count: acc.count,
+                threads: usize_count(acc.threads.len(), "affected threads")?,
+                excluded_requests: acc.excluded_requests,
+                excluded_tokens: TokenCounts::from_measures_saturating(acc.excluded_tokens),
+            })
+        })
+        .collect()
+}
+
 /// One row per diagnostic code over the selected subjects, in code order.
 ///
 /// Diagnostics are filtered by subject first and then aggregated: `count` sums their
 /// occurrences and `detail` is the detail of the code's first diagnostic in canonical
 /// order, so neither depends on how many sources or ledger rows reported the code.
+///
+/// Under an explicit thread selection (`!all`), diagnostics whose subject is a selected
+/// thread OR a request owned/claimed by any selected thread (`uro-1vg5`) are kept, along
+/// with subject-less diagnostics from sources touching the selection.
 fn diagnostic_summaries(
     sources: &[QuerySource<'_>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    selected_agents: Option<&BTreeSet<Agent>>,
 ) -> Result<Vec<DiagnosticSummary>, QueryError> {
     let mut by_code: BTreeMap<DiagnosticCode, (u64, &Diagnostic)> = BTreeMap::new();
-    let relevant = sources.iter().flat_map(|source| &source.ingested.ledger.diagnostics).filter(
-        |diagnostic| {
-            all || diagnostic.subject.as_ref().is_none_or(|subject| selected.contains(subject))
-        },
-    );
-    for diagnostic in relevant {
-        match by_code.entry(diagnostic.code) {
-            Entry::Vacant(entry) => {
-                entry.insert((diagnostic.occurrences, diagnostic));
+    for source in sources {
+        let relevant_requests: BTreeSet<&AnalyticalId> = if all {
+            BTreeSet::new()
+        } else {
+            source
+                .ingested
+                .ledger
+                .requests
+                .values()
+                .filter(|request| request_touches_selection(request, selected))
+                .map(|request| &request.id)
+                .collect()
+        };
+        let source_active =
+            all || source_is_active(source, selected, selected_agents, sources.len());
+        let relevant = source.ingested.ledger.diagnostics.iter().filter(|diagnostic| {
+            if all {
+                return true;
             }
-            Entry::Occupied(mut entry) => {
-                let (count, first) = entry.get_mut();
-                *count = checked_count(*count, diagnostic.occurrences, "diagnostic occurrences")?;
-                if diagnostic < *first {
-                    *first = diagnostic;
+            match &diagnostic.subject {
+                None => source_active,
+                Some(subject) => selected.contains(subject) || relevant_requests.contains(subject),
+            }
+        });
+        for diagnostic in relevant {
+            match by_code.entry(diagnostic.code) {
+                Entry::Vacant(entry) => {
+                    entry.insert((diagnostic.occurrences, diagnostic));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (count, first) = entry.get_mut();
+                    *count =
+                        checked_count(*count, diagnostic.occurrences, "diagnostic occurrences")?;
+                    if diagnostic < *first {
+                        *first = diagnostic;
+                    }
                 }
             }
         }
@@ -344,33 +781,57 @@ fn diagnostic_summaries(
         .collect())
 }
 
-struct SelectedRequest<'a> {
-    request: &'a Request,
-}
+struct SelectedRequest<'a>(&'a Request);
 
 impl SelectedRequest<'_> {
     fn measures(&self) -> TokenMeasures {
-        self.request
+        self.0
             .usage
             .as_ref()
             .map_or_else(TokenMeasures::default, |usage| usage.revision.usage.into())
     }
 }
 
-/// Every source's counted requests inside the selection, in source then ledger order.
+/// The timestamp used to place a request in a time window or calendar day.
+fn request_timestamp(request: &Request) -> Option<Timestamp> {
+    request.last_seen.or(request.first_seen).map(crate::ledger::entities::CompactTimestamp::get)
+}
+
+/// Every source's counted requests inside the selection and time window, in source then
+/// ledger order.
 fn selected_requests<'a>(
     sources: &[QuerySource<'a>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    window: TimeWindow,
 ) -> impl Iterator<Item = SelectedRequest<'a>> {
-    sources.iter().flat_map(move |source| source_requests(source.ingested, selected, all))
+    sources.iter().flat_map(move |source| source_requests(source.ingested, selected, all, window))
 }
 
-/// One source's counted requests inside the selection, in ledger order.
+/// Collects pointer-wide selected request references once and records each source's slice
+/// range paired with its agent.
+fn collect_selected_by_source<'a>(
+    sources: &[QuerySource<'a>],
+    selected: &BTreeSet<AnalyticalId>,
+    all: bool,
+    window: TimeWindow,
+) -> (Vec<SelectedRequest<'a>>, Vec<(Agent, std::ops::Range<usize>)>) {
+    let mut requests = Vec::new();
+    let mut ranges = Vec::with_capacity(sources.len());
+    for source in sources {
+        let start = requests.len();
+        requests.extend(source_requests(source.ingested, selected, all, window));
+        ranges.push((source.agent, start..requests.len()));
+    }
+    (requests, ranges)
+}
+
+/// One source's counted requests inside the selection and time window, in ledger order.
 fn source_requests<'a>(
     ingested: &'a Ingested,
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    window: TimeWindow,
 ) -> impl Iterator<Item = SelectedRequest<'a>> {
     ingested
         .ledger
@@ -378,7 +839,8 @@ fn source_requests<'a>(
         .values()
         .filter(|request| request.counting == Counting::Counted)
         .filter(move |request| all || request_is_inside(request, selected))
-        .map(|request| SelectedRequest { request })
+        .filter(move |request| window.contains(request_timestamp(request)))
+        .map(SelectedRequest)
 }
 
 /// The calendar date `daily` buckets a request under: its last, else its first, timestamp
@@ -388,6 +850,14 @@ fn request_date(request: &Request, timezone: &ResolvedTimeZone) -> Option<Date> 
         .last_seen
         .or(request.first_seen)
         .map(|timestamp| timezone.zone.to_datetime(timestamp.get()).date())
+}
+
+/// The UTC calendar date used consistently across commands for price-table staleness checks.
+fn request_utc_date(request: &Request) -> Option<Date> {
+    request
+        .last_seen
+        .or(request.first_seen)
+        .map(|timestamp| TimeZone::UTC.to_datetime(timestamp.get()).date())
 }
 
 fn request_is_inside(request: &Request, selected: &BTreeSet<AnalyticalId>) -> bool {
@@ -408,48 +878,68 @@ fn ownership_class(ownership: &Ownership) -> OwnershipClass {
     }
 }
 
-fn breakdowns(
+fn pricing_and_breakdowns(
     requests: &[SelectedRequest<'_>],
+    source_ranges: &[(Agent, std::ops::Range<usize>)],
     index: &SessionIndex,
     groups: &BTreeSet<GroupBy>,
-) -> Result<BTreeMap<String, Vec<GroupRow>>, QueryError> {
+) -> Result<(PricingSummary, BTreeMap<String, Vec<GroupRow>>), QueryError> {
     let requested = if groups.is_empty() {
         BTreeSet::from([GroupBy::Project, GroupBy::Account, GroupBy::Model, GroupBy::Effort])
     } else {
         groups.clone()
     };
-    let mut result = BTreeMap::new();
-    for group in requested {
-        let mut rows: BTreeMap<String, Accumulator> = BTreeMap::new();
-        for selected in requests {
-            let ownership = ownership_class(&selected.request.ownership);
-            if group == GroupBy::Model {
-                if let Some(usage) = &selected.request.usage {
-                    if !usage.revision.model_usage.is_empty() {
-                        for component in &usage.revision.model_usage {
-                            let value = component
-                                .model
-                                .as_ref()
-                                .map_or("unknown", |model| model.name.as_str())
-                                .to_owned();
-                            rows.entry(value)
-                                .or_default()
-                                .add(ownership, component.usage.into())?;
-                        }
-                        continue;
+    let mut pricing_acc = PricingAccumulator::default();
+    let mut group_maps: BTreeMap<GroupBy, BTreeMap<String, Accumulator>> =
+        requested.iter().map(|&group| (group, BTreeMap::new())).collect();
+
+    for (agent, range) in source_ranges {
+        for selected in &requests[range.clone()] {
+            let ownership = ownership_class(&selected.0.ownership);
+            let priced = price_selected(*agent, selected.0)?;
+            pricing_acc.add(&priced, request_utc_date(selected.0))?;
+            let measures = selected.measures();
+
+            for (&group, rows) in &mut group_maps {
+                if group == GroupBy::Model
+                    && let Some(usage) = &selected.0.usage
+                    && !usage.revision.model_usage.is_empty()
+                {
+                    for (component, model_price) in
+                        usage.revision.model_usage.iter().zip(priced.models.iter())
+                    {
+                        let value = component
+                            .model
+                            .as_ref()
+                            .map_or("unknown", |model| model.name.as_str())
+                            .to_owned();
+                        let component_price = RequestPrice {
+                            missing_usage: false,
+                            models: vec![model_price.clone()],
+                        };
+                        rows.entry(value).or_default().add(
+                            ownership,
+                            component.usage.into(),
+                            &component_price,
+                        )?;
                     }
+                    continue;
                 }
+                let value = group_value(group, selected.0, index);
+                rows.entry(value).or_default().add(ownership, measures, &priced)?;
             }
-            let value = group_value(group, selected.request, index);
-            rows.entry(value).or_default().add(ownership, selected.measures())?;
         }
+    }
+
+    let mut result = BTreeMap::new();
+    for (group, rows) in group_maps {
         let rows = rows
             .into_iter()
             .map(|(value, row)| row.group_row(group, value))
             .collect::<Result<_, QueryError>>()?;
         result.insert(group.token().to_owned(), rows);
     }
-    Ok(result)
+    Ok((pricing_acc.into_summary(), result))
 }
 
 fn group_value(group: GroupBy, request: &Request, index: &SessionIndex) -> String {
@@ -490,7 +980,7 @@ fn size_summary(requests: &[SelectedRequest<'_>]) -> Result<SizeSummary, QueryEr
     let mut values: Vec<_> = requests
         .iter()
         .filter_map(|request| {
-            request.request.usage.as_ref().and_then(|usage| {
+            request.0.usage.as_ref().and_then(|usage| {
                 TokenMeasures::from(usage.revision.usage).inclusive_input().ok().flatten()
             })
         })
@@ -553,7 +1043,10 @@ mod tests {
     use super::{daily, report, sessions};
     use crate::adapters::{claude_project, codex_rollout};
     use crate::ledger::diagnostics::DiagnosticCode;
-    use crate::query::{GroupBy, QueryMetadata, QuerySource, RequestCounts, ResolvedTimeZone};
+    use crate::query::{
+        GroupBy, QueryError, QueryMetadata, QuerySource, RequestCounts, ResolvedTimeZone,
+        TimeWindow,
+    };
     use crate::selection::{Agent, Scope, SelectionQuery, SessionIndex};
 
     fn fixture(case: &str) -> PathBuf {
@@ -678,11 +1171,11 @@ mod tests {
         let OwnerEvidence::Proven(second_owner) = second.owner.clone() else { unreachable!() };
         let input = ReconcileInput {
             requests: vec![first.clone(), second],
-            gaps: vec![CoverageGap {
-                reason: UnobservedReason::EphemeralThread,
-                thread: Some(second_owner.clone()),
-                evidence: vec![],
-            }],
+            gaps: vec![CoverageGap::new(
+                UnobservedReason::EphemeralThread,
+                Some(second_owner.clone()),
+                vec![],
+            )],
             ..ReconcileInput::default()
         };
         assert!(
@@ -709,6 +1202,9 @@ mod tests {
         );
         assert_eq!(unresolved.coverage.requests_without_usage, 0);
         assert!(!unresolved.coverage.complete);
+        assert_eq!(unresolved.coverage.partial_reasons, vec!["unresolved-usage"]);
+        assert_eq!(unresolved.totals.unresolved.requests, 1);
+        assert_eq!(unresolved.coverage.unresolved.requests, 1);
     }
 
     /// One agent's synthetic ledger: an owned request, a request two threads both prove
@@ -940,6 +1436,7 @@ mod tests {
         .expect("report builds");
         let daily = daily(
             &source,
+            &index,
             &selected,
             true,
             QueryMetadata::new("daily", "all", Scope::SelfOnly, &timezone),
@@ -1159,6 +1656,7 @@ mod tests {
         for thread in &selected {
             let days = daily(
                 &source,
+                &index,
                 &BTreeSet::from([thread.clone()]),
                 false,
                 QueryMetadata::new("daily", "session", Scope::SelfOnly, &timezone),
@@ -1177,8 +1675,229 @@ mod tests {
                 .map(|day| day.requests.total().expect("counts fit"))
                 .sum();
             assert_eq!((row.last_date.clone(), row.undated_requests), (last, undated));
+            let first = days.iter().filter_map(|day| day.date.clone()).min();
+            assert_eq!(row.first_date, first);
             dated += usize::from(row.last_date.is_some());
         }
         assert!(dated >= 2, "the fixture has several dated sessions");
+        // Thread rows are ordered newest-last by (last_date, thread), with unowned rows first.
+        let thread_dates: Vec<&Option<String>> =
+            rows.iter().filter(|row| row.thread.is_some()).map(|row| &row.last_date).collect();
+        let mut sorted = thread_dates.clone();
+        sorted.sort();
+        assert_eq!(thread_dates, sorted, "session rows should be sorted newest-last");
+    }
+
+    #[test]
+    fn time_window_filters_conserve_totals_and_handle_dst_dates_and_undated_requests() {
+        let tz = pacific();
+        // 2026-03-08 is US spring-forward DST day in America/Los_Angeles (PST -08:00 -> PDT -07:00).
+        let window =
+            TimeWindow::parse(Some("2026-03-08"), Some("2026-03-08"), &tz).expect("DST day parses");
+        assert!(window.contains(Some("2026-03-08T08:00:00Z".parse().unwrap()))); // 00:00 PST
+        assert!(window.contains(Some("2026-03-09T06:59:59Z".parse().unwrap()))); // 23:59:59 PDT
+        assert!(!window.contains(Some("2026-03-08T07:59:59Z".parse().unwrap()))); // previous day
+        assert!(!window.contains(Some("2026-03-09T07:00:00Z".parse().unwrap()))); // next day 00:00 PDT
+        assert!(!window.contains(None), "active time window excludes undated requests");
+
+        // Reversed bounds are rejected.
+        assert!(matches!(
+            TimeWindow::parse(Some("2026-09-10"), Some("2026-09-09"), &tz),
+            Err(QueryError::InvalidTimeRange { .. })
+        ));
+        assert!(matches!(
+            TimeWindow::parse(Some("2026-09-10T12:00:00Z"), Some("2026-09-10T12:00:00Z"), &tz),
+            Err(QueryError::InvalidTimeRange { .. })
+        ));
+
+        // Window filtering conserves totals across report, daily, and sessions.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex-rollout/archived-rename");
+        let ingested = codex_rollout::ingest_root(&root).expect("fixture ingests");
+        let mut index = SessionIndex::default();
+        index.add(Agent::Codex, &ingested).expect("fixture indexes");
+        let selected = index
+            .select(&SelectionQuery { all: true, ..SelectionQuery::default() })
+            .expect("all sessions select");
+        let source = [QuerySource { agent: Agent::Codex, ingested: &ingested }];
+        let all_days = daily(
+            &source,
+            &index,
+            &selected,
+            true,
+            QueryMetadata::new("daily", "all", Scope::SelfOnly, &tz),
+            &tz,
+        )
+        .expect("daily builds");
+        let target_day = all_days
+            .rows
+            .iter()
+            .find_map(|row| row.date.clone())
+            .expect("fixture has at least one dated day");
+        let day_window =
+            TimeWindow::parse(Some(&target_day), Some(&target_day), &tz).expect("day window");
+        let make_meta = |cmd: &str| {
+            let mut m = QueryMetadata::new(cmd, "all", Scope::SelfOnly, &tz);
+            m.since = Some(target_day.clone());
+            m.until = Some(target_day.clone());
+            m.window = day_window;
+            m
+        };
+        let r = report(
+            &source,
+            &index,
+            &selected,
+            true,
+            make_meta("report"),
+            &BTreeSet::from([GroupBy::Model]),
+        )
+        .expect("windowed report");
+        let d = daily(&source, &index, &selected, true, make_meta("daily"), &tz)
+            .expect("windowed daily");
+        let s = sessions(&source, &index, &selected, true, make_meta("sessions"), &tz)
+            .expect("windowed sessions");
+        assert_eq!(d.rows.len(), 1);
+        assert_eq!(d.rows[0].date.as_deref(), Some(target_day.as_str()));
+        assert_eq!(d.rows[0].tokens, r.totals.tokens);
+        assert_rows_reconcile(&s.rows, &r.totals);
+        assert_eq!(r.pricing, d.pricing);
+        assert_eq!(r.pricing, s.pricing);
+    }
+
+    #[test]
+    fn cache_summary_excludes_requests_with_unknown_uncached_input_from_token_share() {
+        use crate::ledger::reconcile::ReconcileInput;
+        use crate::ledger::tokens::TokenMeasures;
+
+        let mut obs = observation(0, "session-a", true);
+        obs.usage = Some(
+            TokenMeasures {
+                uncached_input: None,
+                cache_read: Some(1_000),
+                output: Some(100),
+                ..TokenMeasures::default()
+            }
+            .into(),
+        );
+        let ingested =
+            reconciled(ReconcileInput { requests: vec![obs], ..ReconcileInput::default() });
+        let source = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+        let timezone = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let doc = report(
+            &source,
+            &SessionIndex::default(),
+            &BTreeSet::new(),
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &timezone),
+            &BTreeSet::new(),
+        )
+        .expect("report builds");
+        assert_eq!(doc.cache.requests_with_known_cache, 1);
+        assert_eq!(doc.cache.requests_with_cache_read, 1);
+        assert_eq!(doc.cache.cache_read_tokens, None);
+        assert_eq!(doc.cache.inclusive_input_tokens, None);
+    }
+
+    #[test]
+    fn time_window_filters_completeness_unresolved_and_session_partial_flags_and_tiebreaks() {
+        use crate::ledger::reconcile::ReconcileInput;
+
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        // Space-separated RFC 3339 timestamps are accepted and metadata trims labels (A6).
+        let spaced = TimeWindow::parse(
+            Some("  2026-09-02 00:00:00Z  "),
+            Some(" 2026-09-03 00:00:00Z "),
+            &tz,
+        )
+        .expect("space-separated RFC 3339 parses");
+        let meta = QueryMetadata::new("report", "all", Scope::SelfOnly, &tz).with_time_window(
+            Some("  2026-09-02 00:00:00Z  ".to_owned()),
+            Some(" 2026-09-03 00:00:00Z ".to_owned()),
+            spaced,
+        );
+        assert_eq!(meta.since.as_deref(), Some("2026-09-02 00:00:00Z"));
+        assert_eq!(meta.until.as_deref(), Some("2026-09-03 00:00:00Z"));
+
+        // Out-of-window request with missing usage on day 1; two complete requests on day 2
+        // at different timestamps so same-day sessions sort by last_seen (A1, A8).
+        let mut day1_missing = observation(0, "session-old", false);
+        day1_missing.timestamp =
+            Some("2026-09-01T10:00:00Z".parse::<jiff::Timestamp>().unwrap().into());
+        let mut day2_later = observation(1, "session-later", true);
+        day2_later.timestamp =
+            Some("2026-09-02T18:00:00Z".parse::<jiff::Timestamp>().unwrap().into());
+        let mut day2_earlier = observation(2, "session-earlier", true);
+        day2_earlier.timestamp =
+            Some("2026-09-02T09:00:00Z".parse::<jiff::Timestamp>().unwrap().into());
+
+        let ingested = reconciled(ReconcileInput {
+            requests: vec![day1_missing, day2_later, day2_earlier],
+            ..ReconcileInput::default()
+        });
+        let source = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+        let selected = BTreeSet::new();
+
+        // Day 2 window sees complete coverage despite day 1's missing-usage request.
+        let r = report(&source, &SessionIndex::default(), &selected, true, meta, &BTreeSet::new())
+            .expect("windowed report");
+        assert!(r.coverage.complete, "out-of-window missing usage must not mark day 2 partial");
+        assert!(r.coverage.partial_reasons.is_empty());
+        assert_eq!(r.coverage.requests_without_usage, 0);
+        assert_eq!(r.totals.requests.owned, 2);
+
+        let s = sessions(
+            &source,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz).with_time_window(
+                Some("2026-09-02".to_owned()),
+                Some("2026-09-02".to_owned()),
+                spaced,
+            ),
+            &tz,
+        )
+        .expect("windowed sessions");
+        assert!(s.coverage.complete);
+        assert_eq!(s.rows.len(), 2);
+        assert!(s.rows.iter().all(|row| !row.partial));
+        // Same-day tie-breaker puts the earlier timestamp first and the later timestamp last.
+        let earlier_id = crate::ledger::identity::IdentityKey::new(
+            crate::ledger::identity::IdPrefix::Thread,
+            "coverage-test",
+            vec![crate::ledger::identity::KeyComponent::text("session-earlier")],
+        )
+        .derive_id()
+        .unwrap()
+        .to_string();
+        let later_id = crate::ledger::identity::IdentityKey::new(
+            crate::ledger::identity::IdPrefix::Thread,
+            "coverage-test",
+            vec![crate::ledger::identity::KeyComponent::text("session-later")],
+        )
+        .derive_id()
+        .unwrap()
+        .to_string();
+        assert_eq!(s.rows[0].thread.as_deref(), Some(earlier_id.as_str()));
+        assert_eq!(s.rows[1].thread.as_deref(), Some(later_id.as_str()));
+
+        // Disjoint future window is also complete with zero requests.
+        let future = TimeWindow::parse(Some("2099-01-01"), None, &tz).unwrap();
+        let empty = report(
+            &source,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &tz).with_time_window(
+                Some("2099-01-01".to_owned()),
+                None,
+                future,
+            ),
+            &BTreeSet::new(),
+        )
+        .expect("future report");
+        assert!(empty.coverage.complete);
+        assert!(empty.coverage.partial_reasons.is_empty());
+        assert_eq!(empty.totals.requests.owned, 0);
     }
 }

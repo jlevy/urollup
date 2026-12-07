@@ -3,7 +3,7 @@ title: "urollup 0.1.0 Publishing and Distribution"
 description: End-to-end plan for building, validating, publishing, and verifying the first urollup release through GitHub Releases, crates.io, and PyPI binary wheels for uvx.
 author: Joshua Levy with LLM assistance
 date: 2026-09-16
-status: Active; Phase 1 release machinery implemented in PR #36, awaiting review; publication not started
+status: Active; alpha stabilization Phases 1 and 2 implemented in Stack #39 (PRs #40–#49); publication not started (updated 2026-12-07)
 ---
 # Feature: urollup 0.1.0 Publishing and Distribution
 
@@ -45,37 +45,31 @@ This section is the project’s single record of release readiness.
 The README, `AGENTS.md`, the product plan and the governing review link here rather than
 restating blockers, so a status change is one edit.
 
-As of 2026-10-11 UTC, readiness is divided into four gates so a locally testable alpha
+As of 2026-12-07 UTC, readiness is divided into four gates so a locally testable alpha
 is not confused with a publishable release:
 
 | Gate | Exit condition | Current state |
 | --- | --- | --- |
-| Automated 0.1 product | The uncached Claude Code and Codex adapters, exact session selection, `report`, `daily`, `sessions`, JSON and table output, terminal-aware color, stderr-only interactive progress, plain machine streams, sanitized fixture parity, goldens and repository gates pass | Implementation stack merged at main `4c55617`; all 15 jobs passed in [CI run 35492922611](https://github.com/jlevy/urollup/actions/runs/35492922611). The CLI and local-QA corrections `uro-oz6w` and `uro-qg1a` merged in PRs #25 and #24 on 2026-10-10. Every [correctness fix](#open-correctness-fixes) the 2026-10-10 real-history rerun found has merged: PR #32 on 2026-10-10 and PRs #33, #34 and #19 on 2026-10-11. The residual shapes listed there stay on `main`, each with a bead. Process-wide admission has its design, ledger and cost model (PRs #27–#29, `uro-6pi8` slices 1–3) but is not yet wired into ingestion |
-| Local alpha acceptance | The privacy-tested local aggregate mode and pinned-ccusage diff run against consented logs; G1 passes; unobserved Claude record shapes and remaining maintainer decisions are resolved or explicitly deferred | G1 (`uro-d36a`) and full-history QA (`uro-ky6c`) remain open. G1 waits on a real-history rerun now that the [correctness fixes](#open-correctness-fixes) have merged (`uro-mxv0`), and on process-wide safety and scale evidence (`uro-zrr0`). A successful exploratory live run does not close these gates |
-| Packaging rehearsal | Every archive, wheel and Cargo package is built and validated through the credential-free release path, with the complete manifest and no external writes | Machinery implemented in [PR #36](https://github.com/jlevy/urollup/pull/36) on 2026-10-13 ([Phase 1 notes](#phase-1-implementation-notes)); its dispatch rehearsals on the pull-request branch, linked from the PR, built, natively validated and assembled all ten artifacts and both Cargo packages with no external writes. Still open: the maintainer’s environment and publisher setup ([runbook](../../../publishing.md#maintainer-setup-before-the-first-tag)) and a rehearsal of the accepted 0.1.0 commit on `main` |
-| Publication | The accepted 0.1 commit is merged, release documentation is final, protected publishers are configured, `v0.1.0` is approved, and every registry-backed installation probe passes | Blocked by local acceptance and the packaging rehearsal |
+| Automated 0.1 product | Uncached Claude Code, Codex and Gemini Antigravity adapters, exact session selection, `--agent`, `--since`/`--until`, `report`, `daily`, `sessions`, aligned terminal tables with totals, JSON output, offline list-price estimates and cache metrics, `--require-priced`, sanitized fixture parity, goldens and repository gates pass | Base implementation merged on `main` (`0f98df2`). All Phase 1 and Phase 2 alpha stabilization gates (`uro-dl9d`) plus dependency/tbd upgrades, the Gemini Antigravity adapter and readiness docs are prepared across formal GitHub Stack #39 (PRs #40, #41, #43, #44, #45, #46, #47, #48, #49), awaiting final top-layer checks and maintainer merge confirmation (`github-merge: confirm-every`). Admission slices 5–6 land in PRs #40–#41; slices 7–8, `uro-z1h1` and `uro-erqo` are deferred post-0.1.0 per `uro-jzje`. Bead-tracked `deny.toml` ignores (`uro-azp4`) cover non-applicable `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` (`raw_value` unused in workspace) until `serde_json 1.0.157` clears its 14-day cool-off on 2026-12-21 |
+| Local alpha acceptance | The privacy-tested local aggregate mode and pinned-ccusage diff run against consented logs; G1, G2, G3 and full-history QA pass; remaining residual decisions are resolved or documented | Local real-history smoke checks on the stabilized stack verify end-to-end Claude, Codex and Antigravity reporting and determinism. Formal G1 (`uro-d36a`), G2 (`uro-rm8z`), G3 (`uro-o69v`), full-history QA (`uro-ky6c`), ccusage cost parity (`uro-ne7g`) and release-notes finalization (`uro-2025`) remain to close after Stack #39 merges |
+| Packaging rehearsal | Every archive, wheel and Cargo package is built and validated through the credential-free release path, with the complete manifest and no external writes | Release machinery merged; dispatch rehearsals validated all ten artifacts and both Cargo packages with no external writes. Still open: the maintainer’s environment and publisher setup ([runbook](../../../publishing.md#maintainer-setup-before-the-first-tag)) and a rehearsal of the accepted 0.1.0 commit on `main` |
+| Publication | The accepted 0.1 commit is merged, release documentation is final, protected publishers are configured, `v0.1.0` is approved, and every registry-backed installation probe passes | Blocked by Stack #39 merge, local acceptance and the packaging rehearsal; release authority remains the maintainer’s alone |
 
 On 2026-10-23 the [alpha stabilization plan](plan-2026-10-23-alpha-stabilization.md)
-(epic `uro-dl9d`) mapped every remaining bead for these gates.
-That covers the honesty, robustness and accounting defects the
-[alpha readiness review](../../reviews/review-2026-10-23-alpha-readiness.md) found on
-`beaede2`, the CLI cost display, and the acceptance and release beads.
-Its Phase 1 (`uro-q2jo`) and Phase 2 (`uro-eu9x`) epics block milestone 0.1
-(`uro-n8h5`), and G1 also waits on Phase 1.
+(epic `uro-dl9d`) mapped every remaining bead for these gates, and on 2026-12-06/07
+Phases 1 (`uro-q2jo`) and 2 (`uro-eu9x`) were implemented across Stack #39 (PRs
+#40–#49).
 
 The local alpha can be installed and exercised before packaging machinery exists.
 Publication begins only after both the product-acceptance and packaging-rehearsal gates
 pass; neither gate is evidence for the other.
-The
-[memory and scale policy](plan-2026-09-16-scalable-ingestion.md#accepted-scale-and-memory-policy-2026-09-27)
-the maintainer approved on 2026-09-27 retired the representative 512 MiB/10-second
-blockers. `uro-zrr0` still gates G1 on process-wide admission safety (`uro-6pi8`),
-density-based scale evidence (`uro-z1h1`) and representative evidence (`uro-erqo`).
-Retiring those thresholds does not close the release gate.
+Under `uro-jzje` (resolved 2026-12-06), admission slices 5–6 land for 0.1.0 while slices
+7–8, `uro-z1h1` and `uro-erqo` move to the next pre-1.0 release.
 Hybrid spill is a follow-up.
 The [whole-history analysis workflow](plan-2026-09-20-usage-analysis-workflow.md) is G5
-across milestones 0.2–0.5. Cache-hit request metrics, tool/time reports and list-price
-valuation must not be advertised as completed 0.1 features.
+across milestones 0.2–0.5: offline list-price valuation and `report` cache-request
+metrics are now implemented in 0.1.0 (PR #47), while joint grouping, reusable snapshots,
+tool/time reports and custom `--prices` overrides remain follow-up work.
 
 ### Open Correctness Fixes
 

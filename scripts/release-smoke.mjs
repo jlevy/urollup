@@ -145,6 +145,7 @@ export function smokeInstalled({ expected, installDirs, version, label, baseEnv 
     env[key] = smokePath(installDirs, golden.env[key] ?? baseEnv[pathKey(baseEnv)], process.platform);
     env.CLAUDE_CONFIG_DIR = golden.dirs.emptyRoot;
     env.CODEX_HOME = golden.dirs.emptyRoot;
+    env.ANTIGRAVITY_APP_DATA_DIR = golden.dirs.emptyRoot;
     env.PI_CODING_AGENT_SESSION_DIR = path.join(golden.dirs.emptyRoot, "sessions");
 
     const resolved = resolveOnPath("urollup", env[key], process.platform, env.PATHEXT);

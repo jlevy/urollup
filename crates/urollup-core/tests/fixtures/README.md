@@ -83,6 +83,7 @@ README explains the reasoning and names the pinned source its shapes come from.
 
 | Case | What it tests | Design rule | Shape source | Models |
 | --- | --- | --- | --- | --- |
+| `antigravity/planner-and-checkpoint` | Compact `transcript.jsonl` preferred over `transcript_full.jsonl` and `chunks/`; `PLANNER_RESPONSE` and `CHECKPOINT` usage counted with uncached `input_tokens` | `docs/formats/antigravity.md` | Observed 2026-12 Antigravity local transcripts (synthetic values) | Gemini Antigravity |
 | `claude-project/brief-double-counting` | One response as three block records plus a resumed replay: the brief’s 4x overcount | §3.3, §3.4, §3.2 | Research brief; session-report analyzer | Claude Code 2.1.x |
 | `claude-project/block-record-selection` | Block records disagreeing on `output_tokens` and on cache fields; selection order and the conflict diagnostic | §3.4 | receipts miner; ccusage duplicate test | Claude Code 2.1.x |
 | `claude-project/progress-nested-subagent` | `progress` records nesting subagent messages, one with its subagent file and one without | §3.4, §3.3, §3.2 | ccusage progress fixture; agentfdr `.meta.json` | Claude Code 2.1.x |

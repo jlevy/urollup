@@ -79,6 +79,7 @@ macro_rules! owns_no_heap {
 // Plain values, which own nothing on the heap.
 owns_no_heap!(
     u8,
+    [u8; 16],
     u16,
     u32,
     u64,
@@ -403,14 +404,16 @@ impl DeepSize for UnobservedReason {
             | Self::LegacyRemoteCompaction
             | Self::UnreadableSource
             | Self::UnverifiedHistoryBoundary
-            | Self::InconsistentUsage => 0,
+            | Self::InconsistentUsage
+            | Self::SkippedLink
+            | Self::MalformedLine => 0,
         }
     }
 }
 
 impl DeepSize for CoverageGap {
     fn heap(&self) -> u64 {
-        let Self { reason, thread, evidence } = self;
+        let Self { reason, thread, evidence, excluded_requests: _, excluded_tokens: _ } = self;
         fields([reason.heap(), thread.heap(), evidence.heap()])
     }
 }

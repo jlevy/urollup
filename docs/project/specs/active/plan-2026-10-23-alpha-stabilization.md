@@ -3,7 +3,7 @@ title: Alpha Feature-Complete Stabilization
 description: Every remaining bead between main and a trustworthy, feature-complete 0.1.0 alpha, grouped into stabilization, completion and acceptance phases.
 author: Joshua Levy with LLM assistance
 date: 2026-10-23
-status: Active; beads filed, two scope decisions open; in-flight work rechecked 2026-11-14
+status: Active; Phases 1 and 2 implemented across formal Stack #39 (PRs #40–#49); Phase 3 acceptance and release remaining (updated 2026-12-07)
 ---
 # Feature: Alpha Feature-Complete Stabilization
 
@@ -101,7 +101,52 @@ The frozen scope already requires cost rollups, memory safety and acceptance.
 It does not yet include the review’s findings or the cost display in the CLI. This plan
 adds both and maps them, with every existing gating bead, to one sequence.
 
-### In-Flight Work
+### Stack #39 Delivery Status (2026-12-07)
+
+All Phase 1 and Phase 2 alpha gate beads are implemented and reviewed across formal
+GitHub Stack #39 (awaiting maintainer merge confirmation under `github-merge:
+confirm-every`):
+
+- **PR #40 (`feat/admission-codex`) & PR #41 (`feat/admission-claude`):** Process-wide
+  admission slices 5–6 (`uro-6pi8`). Under resolved scope decision `uro-jzje`, admission
+  slices 7–8, `uro-z1h1` and `uro-erqo` are deferred post-0.1.0 while keeping the row
+  ceiling and validated memory model.
+- **PR #43 (`chore/deps-and-tbd-upgrade`):** Third-party dependency upgrades honoring
+  the 14-day cool-off, first-party (`jlevy`) upgrades (`get-tbd`, `tryscript`,
+  `softschema`; `flowmark-rs` was already current), Rust toolchain upgrade to 1.100.0
+  (keeping MSRV 1.85.0), `tbd 0.13.0` repo setup, and the supply-chain doc fix
+  (`uro-6add`).
+- **PR #44 (`feat/antigravity-adapter`):** Full Gemini Antigravity log adapter
+  (`uro-sf4r`: `transcript.jsonl` + read-only `conversation_summaries.db` enrichment
+  with JSONL-only fallback), MSRV bump to 1.89.0, and MSRV gate probe update
+  (`uro-fonj`).
+- **PR #45 (`feat/alpha-phase1a-coverage-robustness`):** Phase 1a coverage honesty,
+  robustness, macOS line-buffer growth, and `--max-ram`/`--max-rows` validation gates
+  (`uro-84j2`, `uro-x0rm`, `uro-1vg5`, `uro-akgu`, `uro-a1tn`, `uro-0aoi`, `uro-yov2`,
+  `uro-4z5o`, `uro-57db`, `uro-7zb0`, `uro-lx51`, `uro-3vde`, `uro-zd3m`, `uro-o3l4`,
+  `uro-kpup`, `uro-r55i`).
+- **PR #46 (`feat/alpha-phase1b-accounting-fixes`):** All Phase 1b accounting gates
+  (`uro-lk0l`, `uro-v65i`, `uro-ebnx`, `uro-pw9i`) plus format contract updates.
+- **PR #47 (`feat/alpha-phase2a-pricing`):** All Phase 2a pricing and cache-metric gates
+  (`uro-381f`, `uro-wuby`, `uro-neii`, `uro-7nhm`, `uro-i23f`, `uro-unf7`): exact
+  decimal money, reviewed offline price table (`urollup-2026.12`) covering Anthropic
+  Claude, OpenAI/Codex and Google Gemini/Antigravity, cache-request metrics, and
+  `--require-priced` (exit 3).
+- **PR #48 (`feat/alpha-phase2b-cli-polish`):** All Phase 2b CLI polish and selection
+  gates (`uro-tsxr`, `uro-eqia`, `uro-f5ss`, `uro-1uye`, `uro-4u5a`, `uro-n4f0`,
+  resolving `uro-04vk` to include `--since`/`--until` and `--agent` in 0.1.0), plus
+  bead-tracked `deny.toml` ignores for non-applicable `RUSTSEC-2026-0649` and
+  `RUSTSEC-2026-0650` (`uro-azp4`, pending `serde_json 1.0.157` cool-off until
+  2026-12-21).
+- **PR #49 (`docs/alpha-readiness-and-status`):** Readiness, status and Claude
+  construction κ (`uro-uwa0`) documentation sync.
+
+Phase 3 (`uro-0h0g`) remains after Stack #39 merges: local real-history acceptance
+against pinned ccusage (`uro-d36a`, `uro-rm8z`, `uro-o69v`, `uro-ky6c`, `uro-ne7g`),
+release notes/changelog finalization (`uro-2025`), and maintainer-controlled packaging
+rehearsal and `v0.1.0` publication (`uro-vboa`).
+
+### In-Flight Work (Historical Snapshot, 2026-11-14)
 
 A 2026-11-14 check found `main` still at `beaede2` and nothing pushed since 2026-10-14.
 No branch, worktree or closed bead fixes any finding in this plan.
@@ -359,10 +404,11 @@ Merges and publication remain maintainer actions under the recorded policy grant
 
 ## Open Questions
 
-- `uro-jzje`: does the alpha keep admission slices 7–8, `uro-z1h1` and `uro-erqo` as
-  gates, or tag with the row ceiling and move them to the next pre-1.0 release?
-- `uro-04vk`: do `--since`/`--until` and `--agent` join the alpha?
-  Do weekly and monthly views stay in 0.5?
+- `uro-jzje` (**resolved 2026-12-06**): land admission slices 5–6 (PRs #40 and #41) for
+  0.1.0 and defer admission slices 7–8, `uro-z1h1` and `uro-erqo` to the next pre-1.0
+  release while retaining the row ceiling and validated memory model.
+- `uro-04vk` (**resolved 2026-12-06**): include `--since`/`--until` (`uro-4u5a`) and
+  `--agent` (`uro-n4f0`) in 0.1.0 (PR #48); weekly and monthly views remain in 0.5.
 - Does the alpha need `--prices` overrides (`uro-640p`), or only the bundled table?
 - For colliding project basenames after worktree mapping, should output show a
   disambiguating parent?

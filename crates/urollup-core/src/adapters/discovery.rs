@@ -51,6 +51,8 @@ impl DiscoveryEnvironment {
             "XDG_CONFIG_HOME",
             "UROLLUP_CODEX_HOMES",
             "CODEX_HOME",
+            "UROLLUP_ANTIGRAVITY_DIRS",
+            "ANTIGRAVITY_APP_DATA_DIR",
         ]
         .into_iter()
         .filter_map(|name| std::env::var_os(name).map(|value| (name.to_owned(), value)))
@@ -122,6 +124,31 @@ impl DiscoveryEnvironment {
         }
         RootSelection {
             roots: self.home.iter().map(|home| home.join(".codex")).collect(),
+            origin: RootOrigin::Default,
+        }
+    }
+
+    /// Selects Gemini Antigravity app-data directories (`brain/` and optional
+    /// `conversation_summaries.db`).
+    pub fn antigravity_dirs(&self) -> RootSelection {
+        if let Some(value) =
+            self.variables.get("UROLLUP_ANTIGRAVITY_DIRS").filter(|v| !v.is_empty())
+        {
+            return RootSelection {
+                roots: config_paths(value).collect(),
+                origin: RootOrigin::Override,
+            };
+        }
+        if let Some(value) =
+            self.variables.get("ANTIGRAVITY_APP_DATA_DIR").filter(|v| !v.is_empty())
+        {
+            return RootSelection {
+                roots: [PathBuf::from(value)].into_iter().collect(),
+                origin: RootOrigin::NativeVariable,
+            };
+        }
+        RootSelection {
+            roots: self.home.iter().map(|home| home.join(".gemini/antigravity")).collect(),
             origin: RootOrigin::Default,
         }
     }

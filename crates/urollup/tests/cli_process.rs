@@ -153,7 +153,7 @@ fn tiny_max_rows_exits_one_with_a_capacity_diagnostic() {
         "/../urollup-core/tests/fixtures/claude-project/workflow-subagents"
     );
     for (ram, observations, maximum, label) in
-        [(None, 2, 1, "1 rows"), (Some("1G"), 2, 1, "1 rows"), (Some("1B"), 1, 0, "1 bytes")]
+        [(None, 2, 1, "1 rows"), (Some("1G"), 2, 1, "1 rows"), (Some("256B"), 2, 1, "256 bytes")]
     {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urollup"));
         command.args([
@@ -164,7 +164,7 @@ fn tiny_max_rows_exits_one_with_a_capacity_diagnostic() {
             "--format",
             "json",
             "--max-rows",
-            "1",
+            if ram == Some("256B") { "10" } else { "1" },
         ]);
         if let Some(ram) = ram {
             command.args(["--max-ram", ram]);
@@ -181,9 +181,20 @@ fn tiny_max_rows_exits_one_with_a_capacity_diagnostic() {
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             format!(
-                "error: {observations} request observations exceed the reconciliation capacity of {maximum} compact rows ({label}); pass narrower --source roots with --no-default-sources\n"
+                "error: {observations} request observations exceed the reconciliation capacity of {maximum} compact rows ({label}); raise --max-ram / --max-rows or pass narrower --source roots with --no-default-sources\n"
             ),
         );
+    }
+    // Zero-row budgets (`--max-rows 0` and `--max-ram 1B`) are usage errors (`uro-r55i`).
+    for bad in [&["--max-rows", "0"][..], &["--max-ram", "1B"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(["report", "--source", source, "--no-default-sources", "--format", "json"])
+            .args(bad)
+            .env("NO_COLOR", "1")
+            .env_remove("UROLLUP_MAX_RAM")
+            .output()
+            .expect("the urollup binary runs");
+        assert_eq!(output.status.code(), Some(2), "expected usage error for {bad:?}");
     }
 }
 
@@ -553,5 +564,229 @@ fn an_inconsistent_codex_record_is_a_gap_beside_a_claude_session() {
                  excluded"
             ),
         }])
+    );
+}
+
+#[test]
+fn require_priced_exits_zero_when_fully_priced_and_three_when_unpriced() {
+    let priced_fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/claude-project/block-record-selection"
+    );
+    let unpriced_fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/antigravity/planner-and-checkpoint"
+    );
+    let run = |source: &str| {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args([
+                "report",
+                "--all",
+                "--source",
+                source,
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+                "--require-priced",
+            ])
+            .env("NO_COLOR", "1")
+            .env_remove("UROLLUP_JOBS")
+            .env_remove("UROLLUP_STATS")
+            .env_remove("UROLLUP_MAX_RAM")
+            .output()
+            .expect("urollup runs")
+    };
+
+    let ok = run(priced_fixture);
+    assert_eq!(ok.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok.stdout).expect("valid JSON");
+    assert!(ok_json["pricing"]["known_amounts"]["USD"].as_str().is_some());
+
+    let unmet = run(unpriced_fixture);
+    assert_eq!(
+        unmet.status.code(),
+        Some(3),
+        "unpriced fixture must exit 3 under --require-priced; stderr: {}",
+        String::from_utf8_lossy(&unmet.stderr)
+    );
+    let unmet_json: serde_json::Value =
+        serde_json::from_slice(&unmet.stdout).expect("stdout still carries JSON on exit 3");
+    assert!(unmet_json["pricing"]["unpriced_requests"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        String::from_utf8_lossy(&unmet.stderr).contains("pricing coverage unmet"),
+        "stderr: {}",
+        String::from_utf8_lossy(&unmet.stderr)
+    );
+}
+
+#[test]
+fn agent_and_time_window_flags_filter_and_validate() {
+    let claude = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/claude-project/workflow-subagents"
+    );
+    let codex = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/codex-rollout/token-usage-records"
+    );
+    let antigravity = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/antigravity/planner-and-checkpoint"
+    );
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args([
+                "sessions",
+                "--source",
+                claude,
+                "--source",
+                codex,
+                "--source",
+                antigravity,
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ])
+            .args(extra)
+            .env("NO_COLOR", "1")
+            .env_remove("UROLLUP_JOBS")
+            .env_remove("UROLLUP_STATS")
+            .env_remove("UROLLUP_MAX_RAM")
+            .output()
+            .expect("urollup runs")
+    };
+
+    // Single agent filter keeps only that agent.
+    let only_codex = run(&["--agent", "codex"]);
+    assert_eq!(
+        only_codex.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&only_codex.stderr)
+    );
+    let codex_json: serde_json::Value = serde_json::from_slice(&only_codex.stdout).unwrap();
+    assert_eq!(codex_json["query"]["agents"], serde_json::json!(["codex"]));
+    let rows = codex_json["rows"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r["agent"] == "codex"));
+
+    // Comma-delimited and repeated --agent filters compose.
+    let two = run(&["--agent", "claude,antigravity"]);
+    assert_eq!(two.status.code(), Some(0), "{}", String::from_utf8_lossy(&two.stderr));
+    let two_json: serde_json::Value = serde_json::from_slice(&two.stdout).unwrap();
+    let agents: std::collections::BTreeSet<&str> =
+        two_json["rows"].as_array().unwrap().iter().filter_map(|r| r["agent"].as_str()).collect();
+    assert_eq!(agents, std::collections::BTreeSet::from(["antigravity", "claude"]));
+
+    // Invalid time range exits 2.
+    let bad_range = run(&["--since", "2026-09-10", "--until", "2026-09-01"]);
+    assert_eq!(bad_range.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_range.stderr).contains("must be earlier than"));
+
+    // Out-of-range time window produces empty table with helpful hint, and clean JSON.
+    let empty_table = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            claude,
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+            "--since",
+            "2099-01-01",
+        ])
+        .env("NO_COLOR", "1")
+        .env_remove("UROLLUP_JOBS")
+        .env_remove("UROLLUP_STATS")
+        .env_remove("UROLLUP_MAX_RAM")
+        .output()
+        .expect("urollup runs");
+    assert_eq!(empty_table.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&empty_table.stdout);
+    assert!(
+        stdout.contains("No matching sessions or requests found"),
+        "expected empty-run hint, got:\n{stdout}"
+    );
+
+    // A2: Nested CLAUDE_CODE_SESSION_ID + CODEX_THREAD_ID disambiguates via --current --agent codex,
+    // while excluding the only active current agent exits 2 with an explicit message.
+    let clear_agent_env = |cmd: &mut Command| {
+        for var in [
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "PI_SESSION_ID",
+            "PI_SESSION_FILE",
+            "UROLLUP_JOBS",
+            "UROLLUP_STATS",
+            "UROLLUP_MAX_RAM",
+        ] {
+            cmd.env_remove(var);
+        }
+    };
+
+    let mut dis_cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    clear_agent_env(&mut dis_cmd);
+    let disambiguated = dis_cmd
+        .args([
+            "report",
+            "--current",
+            "--agent",
+            "codex",
+            "--source",
+            claude,
+            "--source",
+            codex,
+            "--no-default-sources",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+        ])
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-001100000001")
+        .env("CODEX_THREAD_ID", "019f0000-0000-7000-8000-000500000001")
+        .output()
+        .expect("urollup runs");
+    assert_eq!(
+        disambiguated.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&disambiguated.stderr)
+    );
+    let dis_json: serde_json::Value = serde_json::from_slice(&disambiguated.stdout).unwrap();
+    assert_eq!(dis_json["query"]["agents"], serde_json::json!(["codex"]));
+    assert!(dis_json["totals"]["requests"]["owned"].as_u64().unwrap_or(0) > 0);
+
+    let mut excl_cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    clear_agent_env(&mut excl_cmd);
+    let excluded = excl_cmd
+        .args([
+            "report",
+            "--current",
+            "--agent",
+            "codex",
+            "--source",
+            claude,
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+        ])
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-001100000001")
+        .output()
+        .expect("urollup runs");
+    assert_eq!(excluded.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&excluded.stderr)
+            .contains("current session is from claude, which is excluded by --agent"),
+        "stderr: {}",
+        String::from_utf8_lossy(&excluded.stderr)
     );
 }

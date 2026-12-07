@@ -5,6 +5,7 @@ path:
 env:
   CLAUDE_CONFIG_DIR: $GOLDEN_EMPTY_ROOT
   CODEX_HOME: .
+  ANTIGRAVITY_APP_DATA_DIR: $GOLDEN_EMPTY_ROOT
   PI_CODING_AGENT_SESSION_DIR: $GOLDEN_EMPTY_ROOT/sessions
 ---
 # E2E: codex-rollout/paginated-subagent
@@ -34,6 +35,14 @@ Output         800
 Reasoning      250
 Total tokens   14,800
 
+COST (list-price estimate)
+Estimate  $0.0263
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (14,800 priced / 0 unpriced tokens)
+
+CACHE
+Requests  2 cache-read  0 cache-write  (2 known / 0 unknown cache)  Read share 42.9%
+
 COVERAGE
 Status complete  Copies excluded 1  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
@@ -42,20 +51,32 @@ REQUEST SIZES (inclusive input tokens)
 Count 2  p50 5,000  p90 9,000  p99 9,000  max 9,000
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-unknown | 2 | 14,000 | 800 | 14,800
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------  --------  ------  ------  ------  -------
+unknown         2  14,000     800  14,800  $0.0263
+-------  --------  ------  ------  ------  -------
+TOTAL           2  14,000     800  14,800  $0.0263
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-medium | 2 | 14,000 | 800 | 14,800
+VALUE   REQUESTS   INPUT  OUTPUT   TOTAL     COST
+------  --------  ------  ------  ------  -------
+medium         2  14,000     800  14,800  $0.0263
+------  --------  ------  ------  ------  -------
+TOTAL          2  14,000     800  14,800  $0.0263
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-gpt-5.2-codex | 2 | 14,000 | 800 | 14,800
+VALUE          REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------------  --------  ------  ------  ------  -------
+gpt-5.2-codex         2  14,000     800  14,800  $0.0263
+-------------  --------  ------  ------  ------  -------
+TOTAL                 2  14,000     800  14,800  $0.0263
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-project | 2 | 14,000 | 800 | 14,800
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------  --------  ------  ------  ------  -------
+project         2  14,000     800  14,800  $0.0263
+-------  --------  ------  ------  ------  -------
+TOTAL           2  14,000     800  14,800  $0.0263
 ? 0
 ```
 
@@ -64,7 +85,7 @@ project | 2 | 14,000 | 800 | 14,800
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -75,7 +96,38 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 1,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
+  },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.02625"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 2,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 0,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 14800,
+    "unpriced_tokens": 0
+  },
+  "cache": {
+    "requests_with_cache_read": 2,
+    "requests_with_cache_write": 0,
+    "requests_with_known_cache": 2,
+    "requests_with_unknown_cache": 0,
+    "cache_read_tokens": 6000,
+    "inclusive_input_tokens": 14000
   },
   "diagnostics": [],
   "totals": {
@@ -120,6 +172,14 @@ $ urollup report --all --format json --timezone UTC
           "output": 800,
           "reasoning": 250,
           "total": 14800
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.02625"
+          },
+          "priced_tokens": 14800,
+          "unpriced_tokens": 0,
+          "complete": true
         }
       }
     ],
@@ -140,6 +200,14 @@ $ urollup report --all --format json --timezone UTC
           "output": 800,
           "reasoning": 250,
           "total": 14800
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.02625"
+          },
+          "priced_tokens": 14800,
+          "unpriced_tokens": 0,
+          "complete": true
         }
       }
     ],
@@ -160,6 +228,14 @@ $ urollup report --all --format json --timezone UTC
           "output": 800,
           "reasoning": 250,
           "total": 14800
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.02625"
+          },
+          "priced_tokens": 14800,
+          "unpriced_tokens": 0,
+          "complete": true
         }
       }
     ],
@@ -180,6 +256,14 @@ $ urollup report --all --format json --timezone UTC
           "output": 800,
           "reasoning": 250,
           "total": 14800
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.02625"
+          },
+          "priced_tokens": 14800,
+          "unpriced_tokens": 0,
+          "complete": true
         }
       }
     ]
@@ -202,8 +286,20 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
-2026-09-06 | 2 | 8,000 | 6,000 | 0 | 800 | 14,800
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL     COST
+----------  --------  --------  ----------  -----------  ------  ------  -------
+2026-09-06         2     8,000       6,000            0     800  14,800  $0.0263
+----------  --------  --------  ----------  -----------  ------  ------  -------
+TOTAL              2     8,000       6,000            0     800  14,800  $0.0263
+
+COST (list-price estimate)
+Estimate  $0.0263
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (14,800 priced / 0 unpriced tokens)
+
+COVERAGE
+Status complete  Copies excluded 1  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -212,12 +308,41 @@ DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 1,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
+  },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.02625"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 2,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 0,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 14800,
+    "unpriced_tokens": 0
   },
   "rows": [
     {
@@ -235,6 +360,14 @@ $ urollup daily --all --format json --timezone UTC
         "output": 800,
         "reasoning": 250,
         "total": 14800
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.02625"
+        },
+        "priced_tokens": 14800,
+        "unpriced_tokens": 0,
+        "complete": true
       }
     }
   ],
@@ -250,9 +383,21 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-28yzdyhyesskjb8263x08vdn2d | codex | project | 1 | 5,000 | 300 | 5,300
-thr-v1-3ng9hcwm4psrtr9esgat010hyv | codex | project | 1 | 9,000 | 500 | 9,500
+SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+019f0000…0001  codex  project  2026-09-06  2026-09-06         1   9,500  $0.0165
+019f0000…0002  codex  project  2026-09-06  2026-09-06         1   5,300  $0.0098
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (2)                                                     2  14,800  $0.0263
+
+COST (list-price estimate)
+Estimate  $0.0263
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (14,800 priced / 0 unpriced tokens)
+
+COVERAGE
+Status complete  Copies excluded 1  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -261,36 +406,43 @@ thr-v1-3ng9hcwm4psrtr9esgat010hyv | codex | project | 1 | 9,000 | 500 | 9,500
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
   },
-  "rows": [
-    {
-      "thread": "thr-v1-28yzdyhyesskjb8263x08vdn2d",
-      "session": "019f0000-0000-7000-8000-000700000002",
-      "agent": "codex",
-      "project": "project",
-      "requests": {
-        "owned": 1,
-        "ambiguous": 0,
-        "unknown": 0
-      },
-      "tokens": {
-        "uncached_input": 3000,
-        "cache_read": 2000,
-        "cache_write": 0,
-        "cache_write_unspecified": 0,
-        "output": 300,
-        "reasoning": 100,
-        "total": 5300
-      },
-      "last_date": "2026-09-06",
-      "undated_requests": 0
+  "coverage": {
+    "copies_excluded": 1,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
     },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
+  },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.02625"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 2,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 0,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 14800,
+    "unpriced_tokens": 0
+  },
+  "rows": [
     {
       "thread": "thr-v1-3ng9hcwm4psrtr9esgat010hyv",
       "session": "019f0000-0000-7000-8000-000700000001",
@@ -310,8 +462,50 @@ $ urollup sessions --all --format json --timezone UTC
         "reasoning": 150,
         "total": 9500
       },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.01645"
+        },
+        "priced_tokens": 9500,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
+    },
+    {
+      "thread": "thr-v1-28yzdyhyesskjb8263x08vdn2d",
+      "session": "019f0000-0000-7000-8000-000700000002",
+      "agent": "codex",
+      "project": "project",
+      "requests": {
+        "owned": 1,
+        "ambiguous": 0,
+        "unknown": 0
+      },
+      "tokens": {
+        "uncached_input": 3000,
+        "cache_read": 2000,
+        "cache_write": 0,
+        "cache_write_unspecified": 0,
+        "output": 300,
+        "reasoning": 100,
+        "total": 5300
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.0098"
+        },
+        "priced_tokens": 5300,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-06",
+      "last_date": "2026-09-06",
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": []
@@ -326,9 +520,21 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-28yzdyhyesskjb8263x08vdn2d | codex | project | 1 | 5,000 | 300 | 5,300
-thr-v1-3ng9hcwm4psrtr9esgat010hyv | codex | project | 1 | 9,000 | 500 | 9,500
+SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+019f0000…0001  codex  project  2026-09-06  2026-09-06         1   9,500  $0.0165
+019f0000…0002  codex  project  2026-09-06  2026-09-06         1   5,300  $0.0098
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (2)                                                     2  14,800  $0.0263
+
+COST (list-price estimate)
+Estimate  $0.0263
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (14,800 priced / 0 unpriced tokens)
+
+COVERAGE
+Status complete  Copies excluded 1  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -337,36 +543,43 @@ thr-v1-3ng9hcwm4psrtr9esgat010hyv | codex | project | 1 | 9,000 | 500 | 9,500
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
   },
-  "rows": [
-    {
-      "thread": "thr-v1-28yzdyhyesskjb8263x08vdn2d",
-      "session": "019f0000-0000-7000-8000-000700000002",
-      "agent": "codex",
-      "project": "project",
-      "requests": {
-        "owned": 1,
-        "ambiguous": 0,
-        "unknown": 0
-      },
-      "tokens": {
-        "uncached_input": 3000,
-        "cache_read": 2000,
-        "cache_write": 0,
-        "cache_write_unspecified": 0,
-        "output": 300,
-        "reasoning": 100,
-        "total": 5300
-      },
-      "last_date": "2026-09-06",
-      "undated_requests": 0
+  "coverage": {
+    "copies_excluded": 1,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
     },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
+  },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.02625"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 2,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 0,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 14800,
+    "unpriced_tokens": 0
+  },
+  "rows": [
     {
       "thread": "thr-v1-3ng9hcwm4psrtr9esgat010hyv",
       "session": "019f0000-0000-7000-8000-000700000001",
@@ -386,8 +599,50 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "reasoning": 150,
         "total": 9500
       },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.01645"
+        },
+        "priced_tokens": 9500,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
+    },
+    {
+      "thread": "thr-v1-28yzdyhyesskjb8263x08vdn2d",
+      "session": "019f0000-0000-7000-8000-000700000002",
+      "agent": "codex",
+      "project": "project",
+      "requests": {
+        "owned": 1,
+        "ambiguous": 0,
+        "unknown": 0
+      },
+      "tokens": {
+        "uncached_input": 3000,
+        "cache_read": 2000,
+        "cache_write": 0,
+        "cache_write_unspecified": 0,
+        "output": 300,
+        "reasoning": 100,
+        "total": 5300
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.0098"
+        },
+        "priced_tokens": 5300,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-06",
+      "last_date": "2026-09-06",
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": []

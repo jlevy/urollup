@@ -67,6 +67,18 @@ pub enum PartialReason {
     UnobservedGap,
 }
 
+impl PartialReason {
+    /// Stable token naming this partial-coverage reason.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::RequestWithoutUsage => "request-without-usage",
+            Self::UnresolvedUsage => "unresolved-usage",
+            Self::PossibleUsage => "possible-usage",
+            Self::UnobservedGap => "unobserved-gap",
+        }
+    }
+}
+
 /// Whether totals cover everything they describe.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Completeness {
@@ -106,6 +118,14 @@ pub struct LedgerTotals {
 
 /// Computes grand totals.
 pub fn ledger_totals(ledger: &Ledger) -> Result<LedgerTotals, TokenOverflow> {
+    ledger_totals_filtered(ledger, |_| true)
+}
+
+/// Computes grand totals restricted to requests matching `include`.
+pub fn ledger_totals_filtered(
+    ledger: &Ledger,
+    include: impl Fn(&Request) -> bool,
+) -> Result<LedgerTotals, TokenOverflow> {
     let mut totals = LedgerTotals {
         total: UsageTotals::default(),
         owned: UsageTotals::default(),
@@ -115,7 +135,7 @@ pub fn ledger_totals(ledger: &Ledger) -> Result<LedgerTotals, TokenOverflow> {
         copy_only: UsageTotals::default(),
         completeness: Completeness::Complete,
     };
-    for request in ledger.requests.values() {
+    for request in ledger.requests.values().filter(|request| include(request)) {
         match request.counting {
             Counting::Counted => {
                 totals.total.add(request)?;
@@ -154,6 +174,10 @@ pub struct SelectionTotals {
     pub ambiguous: UsageTotals,
     /// Ambiguous requests with only some candidates selected; never added.
     pub possible: UsageTotals,
+    /// Unresolved candidate-set members touching the selected threads; never added.
+    pub unresolved: UsageTotals,
+    /// Counted requests with no known owner omitted from the selection; never added.
+    pub unknown_owner_excluded: UsageTotals,
     /// Whether the selection's totals are complete.
     pub completeness: Completeness,
 }
@@ -163,15 +187,32 @@ pub fn selection_totals(
     ledger: &Ledger,
     threads: &BTreeSet<AnalyticalId>,
 ) -> Result<SelectionTotals, TokenOverflow> {
+    selection_totals_filtered(ledger, threads, |_| true)
+}
+
+/// Computes totals for the requests a thread selection counts, restricted to requests
+/// matching `include`.
+pub fn selection_totals_filtered(
+    ledger: &Ledger,
+    threads: &BTreeSet<AnalyticalId>,
+    include: impl Fn(&Request) -> bool,
+) -> Result<SelectionTotals, TokenOverflow> {
     let mut totals = SelectionTotals {
         counted: UsageTotals::default(),
         owned: UsageTotals::default(),
         ambiguous: UsageTotals::default(),
         possible: UsageTotals::default(),
+        unresolved: UsageTotals::default(),
+        unknown_owner_excluded: UsageTotals::default(),
         completeness: Completeness::Complete,
     };
     let mut reasons = BTreeSet::new();
-    for request in ledger.requests.values() {
+    for request in ledger.requests.values().filter(|request| include(request)) {
+        if matches!(request.ownership, Ownership::Unknown) && request.counting == Counting::Counted
+        {
+            totals.unknown_owner_excluded.add(request)?;
+            continue;
+        }
         let inside = match &request.ownership {
             Ownership::Owned { thread } => threads.contains(thread).then_some(Placement::Owned),
             Ownership::Ambiguous { candidates } => {
@@ -200,6 +241,7 @@ pub fn selection_totals(
                 Placement::Possible => totals.possible.add(request)?,
             },
             Counting::Unresolved { .. } => {
+                totals.unresolved.add(request)?;
                 reasons.insert(PartialReason::UnresolvedUsage);
             }
             Counting::CopyOnly => {}

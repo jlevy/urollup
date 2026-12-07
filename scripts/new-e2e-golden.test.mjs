@@ -24,9 +24,15 @@ test("the scaffold sandboxes a copy of exactly its case and names only the case'
   assert.equal(entries.get("env").map.get("CLAUDE_CONFIG_DIR").value, ".");
   assert.equal(entries.get("env").map.get("CODEX_HOME").value, "$GOLDEN_EMPTY_ROOT");
 
-  const codex = parseFrontMatter(renderGolden(CONFIG, "codex-rollout/x", { claude: false, codex: true }).split("\n")).entries.get("env").map;
+  const codex = parseFrontMatter(renderGolden(CONFIG, "codex-rollout/x", { claude: false, codex: true, antigravity: false }).split("\n")).entries.get("env").map;
   assert.equal(codex.get("CODEX_HOME").value, ".");
   assert.equal(codex.get("CLAUDE_CONFIG_DIR").value, "$GOLDEN_EMPTY_ROOT");
+  assert.equal(codex.get("ANTIGRAVITY_APP_DATA_DIR").value, "$GOLDEN_EMPTY_ROOT");
+
+  const ag = parseFrontMatter(renderGolden(CONFIG, "antigravity/x", { claude: false, codex: false, antigravity: true }).split("\n")).entries.get("env").map;
+  assert.equal(ag.get("ANTIGRAVITY_APP_DATA_DIR").value, ".");
+  assert.equal(ag.get("CLAUDE_CONFIG_DIR").value, "$GOLDEN_EMPTY_ROOT");
+  assert.equal(ag.get("CODEX_HOME").value, "$GOLDEN_EMPTY_ROOT");
 });
 
 test("the scaffold records every view and passes the golden lint once its wildcards are expanded", () => {

@@ -5,6 +5,7 @@ path:
 env:
   CLAUDE_CONFIG_DIR: $GOLDEN_EMPTY_ROOT
   CODEX_HOME: .
+  ANTIGRAVITY_APP_DATA_DIR: $GOLDEN_EMPTY_ROOT
   PI_CODING_AGENT_SESSION_DIR: $GOLDEN_EMPTY_ROOT/sessions
 ---
 # E2E: codex-rollout/guardian-migrated-boundary
@@ -34,35 +35,57 @@ Output         990
 Reasoning      340
 Total tokens   21,190
 
+COST (list-price estimate)
+Estimate  $0.0147+
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  1 default-assumed  0 partial  4 unpriced  (9,600 priced / 11,590 unpriced tokens)
+Unpriced  missing-model x1, no-matching-rate x3
+
+CACHE
+Requests  4 cache-read  0 cache-write  (5 known / 0 unknown cache)  Read share 49.5%
+
 COVERAGE
-Status partial  Copies excluded 0  Limit observations 0
+Status partial (unobserved-gap)  Copies excluded 0  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
+Gap unverified-history-boundary: 1 gap(s), 1 thread(s), 1 excluded request(s)
 
 REQUEST SIZES (inclusive input tokens)
 Count 5  p50 3,000  p90 9,000  p99 9,000  max 9,000
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-unknown | 5 | 20,200 | 990 | 21,190
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL      COST
+-------  --------  ------  ------  ------  --------
+unknown         5  20,200     990  21,190  $0.0147+
+-------  --------  ------  ------  ------  --------
+TOTAL           5  20,200     990  21,190  $0.0147+
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-low | 3 | 7,200 | 240 | 7,440
-medium | 1 | 9,000 | 600 | 9,600
-unknown | 1 | 4,000 | 150 | 4,150
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL      COST
+-------  --------  ------  ------  ------  --------
+low             3   7,200     240   7,440         -
+medium          1   9,000     600   9,600   $0.0147
+unknown         1   4,000     150   4,150         -
+-------  --------  ------  ------  ------  --------
+TOTAL           5  20,200     990  21,190  $0.0147+
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-codex-auto-review | 3 | 7,200 | 240 | 7,440
-gpt-5.2-codex | 1 | 9,000 | 600 | 9,600
-unknown | 1 | 4,000 | 150 | 4,150
+VALUE              REQUESTS   INPUT  OUTPUT   TOTAL      COST
+-----------------  --------  ------  ------  ------  --------
+codex-auto-review         3   7,200     240   7,440         -
+gpt-5.2-codex             1   9,000     600   9,600   $0.0147
+unknown                   1   4,000     150   4,150         -
+-----------------  --------  ------  ------  ------  --------
+TOTAL                     5  20,200     990  21,190  $0.0147+
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-project | 5 | 20,200 | 990 | 21,190
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL      COST
+-------  --------  ------  ------  ------  --------
+project         5  20,200     990  21,190  $0.0147+
+-------  --------  ------  ------  ------  --------
+TOTAL           5  20,200     990  21,190  $0.0147+
 
 DIAGNOSTICS
-codex-history-boundary-unverified x1: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals
+codex-history-boundary-unverified x1: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
 ? 0
 ```
 
@@ -71,7 +94,7 @@ codex-history-boundary-unverified x1: Codex fork-boundary evidence could not pro
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -82,13 +105,60 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 0,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": false
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "unverified-history-boundary",
+        "count": 1,
+        "threads": 1,
+        "excluded_requests": 1,
+        "excluded_tokens": {}
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
+  },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.0147"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 1,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 4,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 9600,
+    "unpriced_tokens": 11590,
+    "unpriced_reasons": {
+      "missing-model": 1,
+      "no-matching-rate": 3
+    }
+  },
+  "cache": {
+    "requests_with_cache_read": 4,
+    "requests_with_cache_write": 0,
+    "requests_with_known_cache": 5,
+    "requests_with_unknown_cache": 0,
+    "cache_read_tokens": 10000,
+    "inclusive_input_tokens": 20200
   },
   "diagnostics": [
     {
       "code": "codex-history-boundary-unverified",
       "count": 1,
-      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals"
+      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals"
     }
   ],
   "totals": {
@@ -133,6 +203,14 @@ $ urollup report --all --format json --timezone UTC
           "output": 990,
           "reasoning": 340,
           "total": 21190
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.0147"
+          },
+          "priced_tokens": 9600,
+          "unpriced_tokens": 11590,
+          "complete": false
         }
       }
     ],
@@ -153,6 +231,12 @@ $ urollup report --all --format json --timezone UTC
           "output": 240,
           "reasoning": 90,
           "total": 7440
+        },
+        "cost": {
+          "known_amounts": {},
+          "priced_tokens": 0,
+          "unpriced_tokens": 7440,
+          "complete": false
         }
       },
       {
@@ -171,6 +255,14 @@ $ urollup report --all --format json --timezone UTC
           "output": 600,
           "reasoning": 200,
           "total": 9600
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.0147"
+          },
+          "priced_tokens": 9600,
+          "unpriced_tokens": 0,
+          "complete": true
         }
       },
       {
@@ -189,6 +281,12 @@ $ urollup report --all --format json --timezone UTC
           "output": 150,
           "reasoning": 50,
           "total": 4150
+        },
+        "cost": {
+          "known_amounts": {},
+          "priced_tokens": 0,
+          "unpriced_tokens": 4150,
+          "complete": false
         }
       }
     ],
@@ -209,6 +307,12 @@ $ urollup report --all --format json --timezone UTC
           "output": 240,
           "reasoning": 90,
           "total": 7440
+        },
+        "cost": {
+          "known_amounts": {},
+          "priced_tokens": 0,
+          "unpriced_tokens": 7440,
+          "complete": false
         }
       },
       {
@@ -227,6 +331,14 @@ $ urollup report --all --format json --timezone UTC
           "output": 600,
           "reasoning": 200,
           "total": 9600
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.0147"
+          },
+          "priced_tokens": 9600,
+          "unpriced_tokens": 0,
+          "complete": true
         }
       },
       {
@@ -245,6 +357,12 @@ $ urollup report --all --format json --timezone UTC
           "output": 150,
           "reasoning": 50,
           "total": 4150
+        },
+        "cost": {
+          "known_amounts": {},
+          "priced_tokens": 0,
+          "unpriced_tokens": 4150,
+          "complete": false
         }
       }
     ],
@@ -265,6 +383,14 @@ $ urollup report --all --format json --timezone UTC
           "output": 990,
           "reasoning": 340,
           "total": 21190
+        },
+        "cost": {
+          "known_amounts": {
+            "USD": "0.0147"
+          },
+          "priced_tokens": 9600,
+          "unpriced_tokens": 11590,
+          "complete": false
         }
       }
     ]
@@ -287,11 +413,25 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
-2026-09-19 | 5 | 10,200 | 10,000 | 0 | 990 | 21,190
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL      COST
+----------  --------  --------  ----------  -----------  ------  ------  --------
+2026-09-19         5    10,200      10,000            0     990  21,190  $0.0147+
+----------  --------  --------  ----------  -----------  ------  ------  --------
+TOTAL              5    10,200      10,000            0     990  21,190  $0.0147+
+
+COST (list-price estimate)
+Estimate  $0.0147+
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  1 default-assumed  0 partial  4 unpriced  (9,600 priced / 11,590 unpriced tokens)
+Unpriced  missing-model x1, no-matching-rate x3
+
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap unverified-history-boundary: 1 gap(s), 1 thread(s), 1 excluded request(s)
 
 DIAGNOSTICS
-codex-history-boundary-unverified x1: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals
+codex-history-boundary-unverified x1: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
 ? 0
 ```
 
@@ -300,12 +440,57 @@ codex-history-boundary-unverified x1: Codex fork-boundary evidence could not pro
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "unverified-history-boundary",
+        "count": 1,
+        "threads": 1,
+        "excluded_requests": 1,
+        "excluded_tokens": {}
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
+  },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.0147"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 1,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 4,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 9600,
+    "unpriced_tokens": 11590,
+    "unpriced_reasons": {
+      "missing-model": 1,
+      "no-matching-rate": 3
+    }
   },
   "rows": [
     {
@@ -323,6 +508,14 @@ $ urollup daily --all --format json --timezone UTC
         "output": 990,
         "reasoning": 340,
         "total": 21190
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.0147"
+        },
+        "priced_tokens": 9600,
+        "unpriced_tokens": 11590,
+        "complete": false
       }
     }
   ],
@@ -330,7 +523,7 @@ $ urollup daily --all --format json --timezone UTC
     {
       "code": "codex-history-boundary-unverified",
       "count": 1,
-      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals"
+      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals"
     }
   ]
 }
@@ -344,13 +537,27 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-28kcjsrhm8jqxx1g09tvfcr2nh | codex | project | 1 | 9,000 | 600 | 9,600
-thr-v1-6677t9nz0gvmcckg2155pb16rb | codex | project | 2 | 5,400 | 180 | 5,580
-thr-v1-7pewbzqqw85gcpmgzy1ng3gvf9 | codex | project | 2 | 5,800 | 210 | 6,010
+SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS      COST  STATUS
+-------------  -----  -------  ----------  ----------  --------  ------  --------  -------
+019f0000…0001  codex  project  2026-09-19  2026-09-19         1   9,600   $0.0147
+019f0000…0002  codex  project  2026-09-19  2026-09-19         2   5,580         -
+019f0000…0003  codex  project  2026-09-19  2026-09-19         2   6,010         -  partial
+-------------  -----  -------  ----------  ----------  --------  ------  --------  -------
+TOTAL (3)                                                     5  21,190  $0.0147+  partial
+
+COST (list-price estimate)
+Estimate  $0.0147+
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  1 default-assumed  0 partial  4 unpriced  (9,600 priced / 11,590 unpriced tokens)
+Unpriced  missing-model x1, no-matching-rate x3
+
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap unverified-history-boundary: 1 gap(s), 1 thread(s), 1 excluded request(s)
 
 DIAGNOSTICS
-codex-history-boundary-unverified x1: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals
+codex-history-boundary-unverified x1: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
 ? 0
 ```
 
@@ -359,12 +566,57 @@ codex-history-boundary-unverified x1: Codex fork-boundary evidence could not pro
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "unverified-history-boundary",
+        "count": 1,
+        "threads": 1,
+        "excluded_requests": 1,
+        "excluded_tokens": {}
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
+  },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.0147"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 1,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 4,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 9600,
+    "unpriced_tokens": 11590,
+    "unpriced_reasons": {
+      "missing-model": 1,
+      "no-matching-rate": 3
+    }
   },
   "rows": [
     {
@@ -386,8 +638,18 @@ $ urollup sessions --all --format json --timezone UTC
         "reasoning": 200,
         "total": 9600
       },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.0147"
+        },
+        "priced_tokens": 9600,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-19",
       "last_date": "2026-09-19",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-6677t9nz0gvmcckg2155pb16rb",
@@ -408,8 +670,16 @@ $ urollup sessions --all --format json --timezone UTC
         "reasoning": 70,
         "total": 5580
       },
+      "cost": {
+        "known_amounts": {},
+        "priced_tokens": 0,
+        "unpriced_tokens": 5580,
+        "complete": false
+      },
+      "first_date": "2026-09-19",
       "last_date": "2026-09-19",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-7pewbzqqw85gcpmgzy1ng3gvf9",
@@ -430,15 +700,23 @@ $ urollup sessions --all --format json --timezone UTC
         "reasoning": 70,
         "total": 6010
       },
+      "cost": {
+        "known_amounts": {},
+        "priced_tokens": 0,
+        "unpriced_tokens": 6010,
+        "complete": false
+      },
+      "first_date": "2026-09-19",
       "last_date": "2026-09-19",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": true
     }
   ],
   "diagnostics": [
     {
       "code": "codex-history-boundary-unverified",
       "count": 1,
-      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals"
+      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals"
     }
   ]
 }
@@ -452,13 +730,27 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-28kcjsrhm8jqxx1g09tvfcr2nh | codex | project | 1 | 9,000 | 600 | 9,600
-thr-v1-6677t9nz0gvmcckg2155pb16rb | codex | project | 2 | 5,400 | 180 | 5,580
-thr-v1-7pewbzqqw85gcpmgzy1ng3gvf9 | codex | project | 2 | 5,800 | 210 | 6,010
+SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS      COST  STATUS
+-------------  -----  -------  ----------  ----------  --------  ------  --------  -------
+019f0000…0001  codex  project  2026-09-19  2026-09-19         1   9,600   $0.0147
+019f0000…0002  codex  project  2026-09-19  2026-09-19         2   5,580         -
+019f0000…0003  codex  project  2026-09-19  2026-09-19         2   6,010         -  partial
+-------------  -----  -------  ----------  ----------  --------  ------  --------  -------
+TOTAL (3)                                                     5  21,190  $0.0147+  partial
+
+COST (list-price estimate)
+Estimate  $0.0147+
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  1 default-assumed  0 partial  4 unpriced  (9,600 priced / 11,590 unpriced tokens)
+Unpriced  missing-model x1, no-matching-rate x3
+
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap unverified-history-boundary: 1 gap(s), 1 thread(s), 1 excluded request(s)
 
 DIAGNOSTICS
-codex-history-boundary-unverified x1: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals
+codex-history-boundary-unverified x1: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
 ? 0
 ```
 
@@ -467,12 +759,57 @@ codex-history-boundary-unverified x1: Codex fork-boundary evidence could not pro
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "unverified-history-boundary",
+        "count": 1,
+        "threads": 1,
+        "excluded_requests": 1,
+        "excluded_tokens": {}
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
+  },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.0147"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 1,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 4,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 9600,
+    "unpriced_tokens": 11590,
+    "unpriced_reasons": {
+      "missing-model": 1,
+      "no-matching-rate": 3
+    }
   },
   "rows": [
     {
@@ -494,8 +831,18 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "reasoning": 200,
         "total": 9600
       },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.0147"
+        },
+        "priced_tokens": 9600,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-19",
       "last_date": "2026-09-19",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-6677t9nz0gvmcckg2155pb16rb",
@@ -516,8 +863,16 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "reasoning": 70,
         "total": 5580
       },
+      "cost": {
+        "known_amounts": {},
+        "priced_tokens": 0,
+        "unpriced_tokens": 5580,
+        "complete": false
+      },
+      "first_date": "2026-09-19",
       "last_date": "2026-09-19",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-7pewbzqqw85gcpmgzy1ng3gvf9",
@@ -538,15 +893,23 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "reasoning": 70,
         "total": 6010
       },
+      "cost": {
+        "known_amounts": {},
+        "priced_tokens": 0,
+        "unpriced_tokens": 6010,
+        "complete": false
+      },
+      "first_date": "2026-09-19",
       "last_date": "2026-09-19",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": true
     }
   ],
   "diagnostics": [
     {
       "code": "codex-history-boundary-unverified",
       "count": 1,
-      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals"
+      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals"
     }
   ]
 }

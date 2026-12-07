@@ -20,8 +20,7 @@
 //! Each map and B-tree term states the precondition under which it bounds the standard
 //! structure; the model-bound harness checks every primitive against a counting allocator
 //! at every count up to a few thousand. Totals are monotone in their counts, so a push site
-//! can charge the difference between the total after and before it. Only the large-record
-//! permit charges from them so far, in the source reader.
+//! can charge the difference between the total after and before it.
 
 use std::mem::size_of;
 
@@ -105,6 +104,14 @@ pub const fn grown_vec(len: u64, element: u64) -> u64 {
     }
     let slots = max(len, minimum_capacity(element));
     slots.saturating_mul(element).saturating_mul(3).saturating_add(2 * ALLOCATION_COST)
+}
+
+/// The part of [`grown_vec`] that does not grow with the elements, charged once per
+/// vector at its first push: its minimum capacity beyond one element and both buffers'
+/// allocation costs. With 3 × `element` per element pushed, it bounds `grown_vec` at every
+/// length from one.
+pub const fn grown_vec_base(element: u64) -> u64 {
+    grown_vec(1, element).saturating_sub(element.saturating_mul(3))
 }
 
 /// A vector allocated once with exactly `capacity` elements of `element` bytes.
@@ -322,7 +329,7 @@ pub mod sizes {
 /// key. Unit tests on each adapter's observation builders assert both.
 pub const fn key_bound(agent: Agent) -> u64 {
     match agent {
-        Agent::Codex => 1,
+        Agent::Codex | Agent::Antigravity => 1,
         Agent::Claude => 3,
         Agent::Pi => 0,
     }
@@ -333,6 +340,7 @@ pub const fn decoded_record(agent: Agent) -> u64 {
     let size = match agent {
         Agent::Codex => crate::adapters::codex_rollout::DECODED_RECORD_BYTES,
         Agent::Claude => crate::adapters::claude_project::DECODED_RECORD_BYTES,
+        Agent::Antigravity => crate::adapters::antigravity::DECODED_RECORD_BYTES,
         Agent::Pi => 0,
     };
     3 * size
@@ -373,7 +381,7 @@ pub struct RequestStructure {
     /// Grouping: the observation, the key graph and one alias to the dialect's key bound,
     /// the first key and grouping order, the request vector as presized (33/32 of a request
     /// per linked set), and one evidence reference. Requests that conflicting keys split
-    /// past the presized capacity are charged where they are pushed ([`split_growth`]).
+    /// past the presized capacity are charged before they are pushed ([`split_growth`]).
     pub grouping: u64,
     /// Finalize: the request vector at 3 × (vector, sorted copy and shrink), its
     /// permutation, and the canonical-ID map's entry for each alias.
@@ -417,7 +425,7 @@ pub const fn request_structure(agent: Agent) -> RequestStructure {
             crate::adapters::claude_project::OWNER_STATE_PER_RECORD
                 + crate::adapters::claude_project::ELIGIBLE_ENTRY_BYTES
         }
-        Agent::Pi => 0,
+        Agent::Antigravity | Agent::Pi => 0,
     };
     RequestStructure {
         construction: 3 * sizes::OBSERVATION + construction_state,
@@ -433,7 +441,8 @@ pub const fn request_structure(agent: Agent) -> RequestStructure {
 }
 
 /// The request vector once split parts push it past its presized capacity: all of it at
-/// the doubling rate. Charged where the first such part is pushed.
+/// the doubling rate. Reconciliation reports the growth before each such part is pushed,
+/// so the charge precedes any reallocation.
 pub const fn split_growth(requests: u64) -> u64 {
     grown_vec(requests, sizes::REQUEST)
 }
@@ -496,6 +505,13 @@ pub const fn diagnostic(detail_capacity: u64, evidence: u64) -> u64 {
     DIAGNOSTIC_ROW
         .saturating_add(diagnostic_detail(detail_capacity))
         .saturating_add(diagnostic_evidence(evidence))
+}
+
+/// [`diagnostic`] for a diagnostic already built, where it is pushed: its detail's
+/// capacity and its evidence.
+pub fn diagnostic_of(built: &Diagnostic) -> u64 {
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    diagnostic(count(built.detail.capacity()), count(built.evidence.len()))
 }
 
 /// A new process-interned [`Name`] of `text` bytes: the text, its leaked reference and
@@ -635,9 +651,11 @@ pub const QUOTA_DOCUMENT_TEXT: u64 = 4 << 10;
 /// The slot's allowance for one `quotaLimits` document.
 pub const QUOTA_DOCUMENT_ALLOWANCE: u64 = 640 << 10;
 
-/// The most a `quotaLimits` document costs per byte of its text: the allowance over the
-/// text it holds, 160, above the densest document, one-entry objects nested in each other,
-/// which cost one B-tree node per 5 bytes of text.
+/// The most a `quotaLimits` document built from flat/nested objects or flat arrays costs
+/// per byte of its text: the allowance over the text it holds, 160, above one-entry
+/// objects nested in each other (one B-tree node per 5 bytes of text). Pathological
+/// nested single-element arrays can exceed this ratio and safely take the large-record
+/// permit earlier.
 pub const QUOTA_COST_PER_TEXT_BYTE: u64 = QUOTA_DOCUMENT_ALLOWANCE / QUOTA_DOCUMENT_TEXT;
 
 const _: () = assert!(
@@ -756,6 +774,10 @@ pub const QUERY_PER_ROW: u64 = 1024;
 /// [`QUERY_PER_ROW`]; the model harness's empty report document holds under 1 KiB.
 pub const QUERY_FIXED: u64 = 64 << 10;
 
+/// One-time process-static built-in list-price table initialized on the first priced query
+/// (including the interned built-in model/provider names).
+pub const BUILTIN_PRICE_TABLE: u64 = 768 << 10;
+
 /// A phase's modeled heap, broken down by the ledger's charge components, as slice 7's
 /// statistics line prints it. [`PhaseEstimate::total`] is what a checkpoint compares.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -821,9 +843,11 @@ pub const fn render(rendered: u64) -> u64 {
 }
 
 /// The query's working set over `requests` counted requests that yields `rows` rows and
-/// renders `rendered` bytes: the document and its rendering.
+/// renders `rendered` bytes: the process-static price table intern, the document, and its
+/// rendering.
 pub const fn query(requests: u64, rows: u64, rendered: u64) -> PhaseEstimate {
     PhaseEstimate {
+        interns: BUILTIN_PRICE_TABLE,
         reserves: query_document(requests, rows).saturating_add(render(rendered)),
         ..PhaseEstimate::ZERO
     }
@@ -868,9 +892,9 @@ pub struct ConstructionCounts {
 /// their payloads, which each observation may copy once, the construction share of κ per
 /// request-bearing record, the eligibility sort's minimum scratch and the maps' bases,
 /// Codex turn state and its largest rollout's own observation vectors, worker-built
-/// observations, limit rows and metadata. The model harness cannot reach this phase from
-/// outside the adapters, so this estimate is checked only once slices 5 and 6 charge
-/// construction.
+/// observations, limit rows and metadata. An adapter adds what these counts do not cover,
+/// such as the rows it charged per source at decode, and the model-bound harness checks the
+/// sum against live heap through construction.
 pub const fn construction_estimate(agent: Agent, counts: &ConstructionCounts) -> PhaseEstimate {
     let structure = request_structure(agent);
     let mut kappa = counts
@@ -937,6 +961,88 @@ pub struct ReconcileCounts {
     /// The deep size of everything else the input holds: relationships, tool actions,
     /// links, gaps, diagnostics, the source table and the thread vector itself.
     pub metadata: u64,
+}
+
+impl ReconcileCounts {
+    /// The counts a grouping checkpoint before
+    /// [`ReconcileStage::Order`](crate::ledger::reconcile::ReconcileStage) sees in `input`:
+    /// no group is built yet, so the largest linked set is 0, and the `Order` checkpoint
+    /// sets it.
+    pub fn of(input: &crate::ledger::reconcile::ReconcileInput) -> Self {
+        use std::collections::BTreeSet;
+
+        use super::deep_size::DeepSize;
+        use crate::ledger::entities::ModelBasis;
+
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let key_nodes = input
+            .requests
+            .iter()
+            .map(|observation| {
+                count(observation.keys.len().max(1))
+                    .saturating_add(u64::from(!observation.invariants.is_empty()))
+            })
+            .fold(0, u64::saturating_add)
+            .saturating_add(count(input.links.len()).saturating_mul(2));
+        let models: BTreeSet<&str> = input
+            .requests
+            .iter()
+            .filter_map(|observation| observation.model.as_ref())
+            .filter(|model| model.basis == ModelBasis::Served)
+            .map(|model| model.name.as_str())
+            .collect();
+        // Each dimension's distinct names, as its conflict lists them.
+        let mut pricing: [BTreeSet<&str>; 5] = Default::default();
+        for context in input.requests.iter().filter_map(|observation| observation.pricing) {
+            let names = [
+                context.provider,
+                context.billing_channel,
+                context.service_tier.map(|tier| tier.name),
+                context.speed,
+                context.inference_geo,
+            ];
+            for (dimension, name) in pricing.iter_mut().zip(names) {
+                dimension.extend(name.map(Name::as_str));
+            }
+        }
+        let text = |names: &BTreeSet<&str>| {
+            names.iter().fold(0, |total: u64, name| total.saturating_add(count(name.len())))
+        };
+        Self {
+            observations: count(input.requests.len()),
+            observation_capacity: count(input.requests.capacity()),
+            key_nodes,
+            observation_payload: input
+                .requests
+                .iter()
+                .map(DeepSize::heap)
+                .fold(0, u64::saturating_add),
+            largest_group: 0,
+            model_text: text(&models),
+            pricing_text: pricing.iter().map(text).fold(0, u64::saturating_add),
+            limit_rows: count(input.limit_observations.len()),
+            threads: count(input.threads.len()),
+            thread_heap: input.threads.iter().map(DeepSize::heap).fold(0, u64::saturating_add),
+            largest_thread_evidence: input
+                .threads
+                .iter()
+                .map(|thread| count(thread.evidence.len()))
+                .max()
+                .unwrap_or(0),
+            links: count(input.links.len()),
+            metadata: [
+                sized_vec(count(input.threads.capacity()), sizes::THREAD),
+                input.relationships.heap(),
+                input.tool_actions.heap(),
+                input.links.heap(),
+                input.gaps.heap(),
+                input.diagnostics.heap(),
+                input.source_table.heap(),
+            ]
+            .into_iter()
+            .fold(0, u64::saturating_add),
+        }
+    }
 }
 
 /// Whether `agent`'s observations carry a revision-invariant field, so that a group whose
@@ -1018,7 +1124,10 @@ pub const fn group_keys(keys: u64) -> u64 {
 /// sequences, which grow as they are collected, and a block disagreement, its copy and the
 /// detail that lists it.
 pub const fn group_revisions(members: u64) -> u64 {
-    let text = crate::adapters::claude_project::BLOCK_DISAGREEMENT.len() as u64;
+    let text = max(
+        crate::adapters::claude_project::BLOCK_DISAGREEMENT.len() as u64,
+        crate::ledger::reconcile::LATEST_REVISION_DISAGREEMENT.len() as u64,
+    );
     grown_vec(members, size_of::<u64>() as u64)
         .saturating_add(2 * (sized_vec(1, sizes::STRING) + allocation(text)))
         .saturating_add(listed_detail(1, text))
@@ -1338,6 +1447,21 @@ mod tests {
         assert_eq!(sort_scratch(1_000, 16), sized_vec(1_000, 16));
     }
 
+    /// A push site that charges a vector's base at its first push and 3 × each element
+    /// covers the vector at every length.
+    #[test]
+    fn a_vectors_base_and_three_times_its_elements_bound_it() {
+        for element in [1, 2, 4, 8, 16, 80, 232, 1024, 1025, 4096] {
+            for len in 1..3000 {
+                assert!(
+                    grown_vec(len, element) <= 3 * len * element + grown_vec_base(element),
+                    "{len} × {element}"
+                );
+            }
+            assert_eq!(grown_vec(1, element), 3 * element + grown_vec_base(element));
+        }
+    }
+
     #[test]
     fn hash_tables_follow_hashbrown_and_the_per_entry_rule_bounds_them() {
         assert_eq!(buckets(1, 16), 4);
@@ -1401,8 +1525,8 @@ mod tests {
                 (232, 224, 17, 30, 16),
                 (240, 552),
                 (816, 670, 680, 353),
-                (1098, 996, 892, 451),
-                (816, 1098)
+                (1204, 996, 892, 451),
+                (816, 1204)
             )
         );
         for structure in [codex, claude] {
@@ -1488,7 +1612,7 @@ mod tests {
         };
         assert_eq!(
             (parts(Agent::Codex), parts(Agent::Claude)),
-            ((40, 86, 24, 191, 93, 182, 48, 0), (134, 255, 24, 191, 93, 182, 48, 68))
+            ((40, 86, 24, 191, 93, 183, 48, 0), (134, 255, 24, 191, 93, 183, 48, 68))
         );
         for agent in [Agent::Codex, Agent::Claude] {
             for members in [0, 1, 2, 7, 100, 1_000, 100_000] {
@@ -1613,6 +1737,9 @@ mod tests {
         }
         let saturated = ReconcileCounts { observations: u64::MAX, ..counts };
         assert_eq!(grouping_estimate(Agent::Claude, &saturated).total(), u64::MAX);
-        assert_eq!(query(10, 2, 100).total(), 10 * 48 + 2 * 1024 + 300 + (64 << 10));
+        assert_eq!(
+            query(10, 2, 100).total(),
+            BUILTIN_PRICE_TABLE + 10 * 48 + 2 * 1024 + 300 + (64 << 10)
+        );
     }
 }

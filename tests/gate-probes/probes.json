@@ -552,7 +552,7 @@
           "append": "files/msrv-api.rs.probe"
         }
       ],
-      "expect": "integer_sign_cast|cast_unsigned"
+      "expect": "strict_overflow_ops|strict_add"
     },
     {
       "id": "cargo-deny-license",

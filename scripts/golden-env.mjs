@@ -70,6 +70,10 @@ const CANARY_FILES = [
     lines: [JSON.stringify({ type: "session", id: CANARY_ID, timestamp: "2026-01-01T00:00:00.000Z", cwd: `/${HOME_CANARY_TOKEN}` })],
   },
   {
+    path: `.gemini/antigravity/brain/${CANARY_ID}/.system_generated/logs/transcript.jsonl`,
+    lines: [antigravityRecord()],
+  },
+  {
     path: ".config/urollup/sources.yaml",
     lines: [`# ${HOME_CANARY_TOKEN}: a golden run read the default source manifest`, `roots: [/${HOME_CANARY_TOKEN}]`],
   },
@@ -103,6 +107,20 @@ function codexRecords() {
     { timestamp: "2026-01-01T00:00:01.000Z", type: "turn_context", payload: { cwd: `/${HOME_CANARY_TOKEN}`, model: HOME_CANARY_TOKEN } },
     { timestamp: "2026-01-01T00:00:02.000Z", type: "event_msg", payload: { type: "token_count", info: { total_token_usage: usage, last_token_usage: usage } } },
   ].map((record) => JSON.stringify(record));
+}
+
+function antigravityRecord() {
+  return JSON.stringify({
+    step_index: 0,
+    source: "MODEL",
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: "2026-01-01T00:00:00.000Z",
+    model: HOME_CANARY_TOKEN,
+    input_tokens: 1,
+    cache_read_tokens: 0,
+    output_tokens: 1,
+  });
 }
 
 /**
@@ -167,7 +185,7 @@ export function createGoldenRoot({ parent = tmpdir() } = {}) {
   }
   // An existing but empty root for agents a case does not use: a missing root named by a
   // variable is an error (design §2.1), and an unset variable would fall back to HOME.
-  for (const sub of ["projects", "sessions", "archived_sessions"]) {
+  for (const sub of ["projects", "sessions", "archived_sessions", "brain"]) {
     mkdirSync(path.join(dirs.emptyRoot, sub), { recursive: true });
   }
   mkdirSync(dirs.capture);

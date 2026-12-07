@@ -42,7 +42,10 @@ It checks against the authoritative services:
   pull-request jobs grant no write permission, set `persist-credentials: false`, write
   no reusable cache, and run `npm ci --ignore-scripts`.
 - **Scripts:** any shell script under `.claude`, `.codex` or `scripts` that downloads or
-  executes packages is inventoried in the policy; tbd hook copies stay identical.
+  executes packages is inventoried in the policy; shared tbd hook copies stay identical
+  (except `.claude/scripts/ensure-gh-cli.sh` and `.codex/ensure-gh-cli.sh`, which
+  `tbd 0.13.0` generates with agent-specific `GH_SKILL_AGENT` defaults while keeping
+  both files inventoried with asset SHA-256 digests under `bootstrap.githubReleases`).
 
 GitHub API checks use `GITHUB_TOKEN` or `GH_TOKEN` when provided and otherwise reuse the
 local GitHub CLI credential without invoking a shell or printing it.
@@ -92,14 +95,14 @@ integrity, hashes and publication-time provenance are verified on every run.
 
 ## Bootstrap Scripts
 
-- `.claude/scripts/ensure-gh-cli.sh` and its `.codex` copy install gh 2.92.0 and verify
+- `.claude/scripts/ensure-gh-cli.sh` and its `.codex` copy install gh 2.97.0 and verify
   each archive against a pinned SHA-256 digest.
 - The tbd session and closing hooks fall back to `npx get-tbd@<version>`, where the
   version is `tbd_fallback_version` in `.tbd/config.yml`, checked against the policy.
-- `scripts/install-cargo-deny.sh` installs cargo-deny 0.20.2 for CI and verifies the
+- `scripts/install-cargo-deny.sh` installs cargo-deny 0.22.0 for CI and verifies the
   archive digest before extraction.
   Local development installs it with
-  `cargo install cargo-deny --locked --version 0.20.2`.
+  `cargo install cargo-deny --locked --version 0.22.0`.
 
 ## Reviewed Versions (Milestone 0.1 Scaffold)
 
@@ -152,7 +155,7 @@ checks that.
 | sha2 | 0.11.0 | 2026-03-25 | SHA-256 for analytical IDs and fingerprints; MSRV 1.85 |
 | thiserror | 2.0.20 | 2026-08-08 | Typed library errors (`rust-rules`) |
 | memchr | 2.8.3 | 2026-07-08 | `memmem` line prefilter ported from ccusage |
-| jiff (`std` only) | 0.2.35 | 2026-07-25 | RFC 3339 timestamps; 0.2.36 and 0.2.37 (2026-09-12) held back; no time zone database features yet |
+| jiff (`std`, `tz-fat`, `tz-system`, `tzdb-concatenated`, `tzdb-zoneinfo`) | 0.2.35 | 2026-07-25 | RFC 3339 timestamps and IANA time zones (superseded by 1.0.2 below; earlier note omitted the enabled tzdb features, fixed under `uro-6add`) |
 | zstd (no default features) | 0.13.3 | 2025-02-20 | `.jsonl.zst` decoding; 0.14.0 (2026-09-04) held back |
 | zstd-safe | 7.2.4 | 2025-03-20 | 7.3.0 (2026-09-04, relicensed BSD-3-Clause) held back |
 | zstd-sys | 2.0.16+zstd.1.5.7 | 2025-09-04 | Bundled libzstd 1.5.7, built with `cc`; 2.1.0 (2026-09-04) held back |
@@ -274,6 +277,71 @@ other crate in `Cargo.lock` changed.
 tryscript 0.3.0. tryscript 0.3.1 (2026-10-24, first-party) pins `zod` 4.6.6 (2026-10-11)
 and changes no other dependency.
 These two packages are the only lockfile changes.
+
+## Reviewed Versions (2026-12-06 Dependency, Toolchain and tbd Upgrade)
+
+Checked on 2026-12-06 against crates.io, npm, PyPI, GitHub, rust-lang.org, nodejs.org
+and quay.io, when the 14-day cool-off cutoff was 2026-11-22 (`uro-kefw`, `uro-6add`).
+First-party (`jlevy`) packages are upgraded to current releases under `firstParty`.
+Every Cargo crate builds on the 1.85.0 MSRV.
+
+| Item | Version | Published | Note |
+| --- | --- | --- | --- |
+| Rust toolchain (`rust-toolchain.toml`) | 1.100.0 | Channel manifest 2026-11-12 | 1.100.1 (2026-11-27) held back; MSRV stays 1.85.0 |
+| Node.js (CI) | 24.22.3 | 2026-11-10 | 24.23.0 (2026-11-30) held back |
+| uv (CI and `UV_MIN_VERSION`) | 0.13.9 | 2026-11-17 | `uv.lock` upgraded to version 1 revision 5; 0.13.13 held back |
+| cargo-deny | 0.22.0 | 2026-11-19 | 0.22.3 held back |
+| gh (bootstrap, managed by tbd 0.13.0) | 2.97.0 | 2026-07-31 | Pinned with SHA-256 digests in `.claude/scripts/ensure-gh-cli.sh` and `.codex/ensure-gh-cli.sh` |
+| gh-stack (opt-in `--with-stack`, managed by tbd 0.13.0) | 0.1.0 | 2026-07-29 | Pinned with 4 platform SHA-256 digests and skill commit `a1b4a3d` in `.claude/scripts/ensure-gh-cli.sh` and `.codex/ensure-gh-cli.sh` |
+| get-tbd (repo setup / fallback) | 0.13.0 / 0.11.0 | 2026-12-04 / 2026-11-09 | First-party; `tbd setup --auto` upgraded repo surfaces to 0.13.0 (`tbd_fallback_version: 0.11.0`) |
+| tryscript (npm) | 0.4.0 | 2026-11-17 | First-party |
+| softschema (PyPI) | 0.11.0 | 2026-11-30 | First-party |
+| flowmark-rs (PyPI) | 0.4.0 | 2026-09-04 | First-party, already latest |
+| yaml (npm) | 2.9.1 | 2026-09-11 | Dev dependency for release-workflow gate |
+| maturin (PyPI, `release` group & wheel backend) | 1.16.0 | 2026-10-29 | Kept aligned between root `pyproject.toml` and `crates/urollup/pyproject.toml` |
+| `quay.io/pypa/manylinux2014_x86_64` | `2026.11.21-1`, `sha256:8a79ff36…` | 2026-11-21 | glibc 2.17 x86_64 wheel image |
+| `quay.io/pypa/manylinux2014_aarch64` | `2026.11.21-1`, `sha256:382236bf…` | 2026-11-21 | glibc 2.17 aarch64 wheel image |
+| actions/checkout | `3d3c42e` (v7.0.1) | 2026-07-17 | Verified commit, Node 24 action runtime |
+| actions/setup-node | `949feb2` (v7.1.0) | 2026-10-08 | Verified commit |
+| actions/upload-artifact | `cf430e0` (v7.0.2) | 2026-10-07 | Verified commit |
+| actions/download-artifact | `9000827` (v8.0.2) | 2026-10-07 | Verified commit |
+| dtolnay/rust-toolchain | `683b588` (v1) | 2026-10-16 | Verified commit |
+| astral-sh/setup-uv | `1db35dd` (v10.4.0) | 2026-11-18 | Verified commit |
+| flate2 (`rust_backend` only) | 1.1.11 | 2026-11-06 |  |
+| jiff (`std`, `tz-fat`, `tz-system`, `tzdb-concatenated`, `tzdb-zoneinfo`) | 1.0.2 | 2026-11-21 | MSRV 1.85; 1.0.3 and 1.1.0 held back |
+| serde_json | 1.0.154 | 2026-10-11 | 1.0.156/1.0.157 held back |
+| sha2 | 0.11.0 | 2026-03-25 | Held at 0.11.0 for MSRV 1.85 (0.11.1+ requires Rust 1.88) |
+| thiserror | 2.0.21 | 2026-09-23 |  |
+| zstd / zstd-safe / zstd-sys | 0.14.4 / 8.3.0 / 2.1.3+zstd.1.5.7 | 2026-11-12 | 0.14.5 / 8.4.0 / 2.2.0 held back |
+| clap / clap_builder / clap_derive | 4.6.9 / 4.6.7 / 4.6.9 | 2026-11-20 | 4.6.10 held back |
+| insta (dev, YAML only) | 1.49.0 | 2026-10-03 |  |
+| proptest (dev, `std` only) | 1.11.0 | 2026-03-24 | Held at 1.11.0 for MSRV 1.85 (1.12.0 requires Rust 1.88) |
+
+Transitive crates held back to the latest release clearing both the 2026-11-22 cutoff
+and MSRV 1.85: `anstream` 1.0.0, `anstyle` 1.0.14, `anstyle-parse` 1.0.0,
+`anstyle-query` 1.1.5, `anstyle-wincon` 3.0.11, `cc` 1.11.3, `colorchoice` 1.0.5,
+`crc32fast` 1.5.5, `find-msvc-tools` 0.1.15, `jiff-core` 1.0.1, `memchr` 2.8.3,
+`zerocopy`/`zerocopy-derive` 0.8.64.
+
+## Reviewed Versions (2026-12-06 Gemini Antigravity Adapter & SQLite Support)
+
+Added for bead `uro-sf4r` so the Antigravity adapter can read the optional
+`conversation_summaries.db` SQLite database in read-only mode (including active WAL
+files) to recover project workspaces and parent-subagent spawn relationships.
+`rusqlite` 0.40.x (`libsqlite3-sys` 0.38.x, SQLite < 3.54.0) is affected by
+`RUSTSEC-2026-0459` / `CVE-2026-119375`; `rusqlite` 0.43.0 (`libsqlite3-sys` 0.40.0,
+bundled SQLite 3.54+) fixes the advisory, clears the 2026-11-22 cool-off cutoff, and
+raises the workspace MSRV to Rust 1.89.0 (published 2025-08-07).
+
+| Item | Version | Published | Note |
+| --- | --- | --- | --- |
+| Rust MSRV (`rust-version`, `Makefile`, CI) | 1.89.0 | Channel manifest 2025-08-07 | Required by patched `rusqlite` 0.43.0 |
+| rusqlite (`bundled`, `default-features = false`) | 0.43.0 | 2026-11-15 | Read-only SQLite access for Antigravity `conversation_summaries.db` |
+| libsqlite3-sys (transitive, bundled SQLite) | 0.40.0 | 2026-11-11 | Fixes `RUSTSEC-2026-0459` / `CVE-2026-119375` |
+| fallible-iterator (transitive) | 0.3.0 | 2023-05-22 | Required by `rusqlite` |
+| fallible-streaming-iterator (transitive) | 0.1.9 | 2018-05-02 | Required by `rusqlite` |
+| smallvec (transitive) | 1.16.6 | 2026-11-18 | Required by `rusqlite` |
+| vcpkg (build transitive) | 0.2.15 | 2021-06-19 | Build helper of `libsqlite3-sys` |
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

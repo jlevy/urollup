@@ -1,49 +1,164 @@
-//! Deterministic terminal-table rendering for milestone 0.1 reports.
+//! Deterministic, aligned terminal-table rendering for milestone 0.1 reports.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use clap::builder::styling::{AnsiColor, Style as AnsiStyle};
 
+use urollup_core::accounting::money::Decimal;
 use urollup_core::query::{
-    DailyDocument, ReportDocument, RequestCounts, SessionsDocument, TokenCounts,
+    CacheSummary, CostSummary, CoverageSummary, DailyDocument, PricingSummary, ReportDocument,
+    RequestCounts, SessionRow, SessionsDocument, TokenCounts,
 };
 
 const STYLE_HEADING: AnsiStyle = AnsiColor::Cyan.on_default().bold();
 const STYLE_COMPLETE: AnsiStyle = AnsiColor::Green.on_default().bold();
 const STYLE_PARTIAL: AnsiStyle = AnsiColor::Yellow.on_default().bold();
+const MAX_LABEL_WIDTH: usize = 40;
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Right,
+}
+
+struct Table {
+    headers: Vec<&'static str>,
+    align: Vec<Align>,
+    rows: Vec<Vec<String>>,
+    footer: Option<Vec<String>>,
+}
+
+impl Table {
+    fn new(columns: &[(&'static str, Align)]) -> Self {
+        Self {
+            headers: columns.iter().map(|(h, _)| *h).collect(),
+            align: columns.iter().map(|(_, a)| *a).collect(),
+            rows: Vec::new(),
+            footer: None,
+        }
+    }
+
+    fn push(&mut self, row: Vec<String>) {
+        debug_assert_eq!(row.len(), self.headers.len());
+        self.rows.push(row);
+    }
+
+    fn set_footer(&mut self, row: Vec<String>) {
+        debug_assert_eq!(row.len(), self.headers.len());
+        self.footer = Some(row);
+    }
+
+    fn write_to(&self, output: &mut String) {
+        let cols = self.headers.len();
+        let mut widths: Vec<usize> = self.headers.iter().map(|h| h.chars().count()).collect();
+        for row in self.rows.iter().chain(self.footer.iter()) {
+            for (index, cell) in row.iter().enumerate().take(cols) {
+                widths[index] = widths[index].max(cell.chars().count());
+            }
+        }
+        write_table_row(output, &self.headers, &widths, &self.align);
+        write_table_rule(output, &widths);
+        for row in &self.rows {
+            write_table_row(output, row, &widths, &self.align);
+        }
+        if let Some(footer) = &self.footer {
+            write_table_rule(output, &widths);
+            write_table_row(output, footer, &widths, &self.align);
+        }
+    }
+}
+
+fn write_table_row<S: AsRef<str>>(
+    output: &mut String,
+    cells: &[S],
+    widths: &[usize],
+    align: &[Align],
+) {
+    let last = cells.len().saturating_sub(1);
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            output.push_str("  ");
+        }
+        let text = cell.as_ref();
+        let width = widths[index];
+        let len = text.chars().count();
+        let pad = width.saturating_sub(len);
+        match align[index] {
+            Align::Left => {
+                output.push_str(text);
+                // Omit trailing padding on the final column so lines carry no trailing spaces.
+                if index < last {
+                    for _ in 0..pad {
+                        output.push(' ');
+                    }
+                }
+            }
+            Align::Right => {
+                for _ in 0..pad {
+                    output.push(' ');
+                }
+                output.push_str(text);
+            }
+        }
+    }
+    // Trim any trailing spaces when the last column is empty (e.g. blank STATUS cell).
+    while output.ends_with(' ') {
+        output.pop();
+    }
+    output.push('\n');
+}
+
+fn write_table_rule(output: &mut String, widths: &[usize]) {
+    for (index, &width) in widths.iter().enumerate() {
+        if index > 0 {
+            output.push_str("  ");
+        }
+        for _ in 0..width {
+            output.push('-');
+        }
+    }
+    output.push('\n');
+}
+
+/// Truncates a label to at most `max_chars` Unicode scalar values, replacing ASCII
+/// control characters (`\n`, `\r`, `\t`, etc.) with spaces so corrupted log values cannot
+/// break table row layout. Column widths measure scalar values (`chars().count()`); wide
+/// East Asian / emoji terminal display-width alignment is deferred until a width crate is
+/// reviewed under `SUPPLY-CHAIN-SECURITY.md`.
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let sanitized: String = text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+    let count = sanitized.chars().count();
+    if count <= max_chars || max_chars <= 1 {
+        return sanitized;
+    }
+    let mut out: String = sanitized.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
 
 pub(crate) fn report(document: &ReportDocument, color: bool) -> String {
     let mut output = String::new();
     let _ = writeln!(output, "{}", paint("urollup report", STYLE_HEADING, color));
     write_query(&mut output, &document.query);
     let _ = writeln!(output);
+    let total_requests = request_total(document.totals.requests);
+    if total_requests == 0 && document.coverage.complete && document.diagnostics.is_empty() {
+        write_empty_hint(&mut output, &document.query);
+        let _ = writeln!(output);
+    }
     let _ = writeln!(output, "{}", paint("TOTALS", STYLE_HEADING, color));
-    let _ = writeln!(output, "Requests  {}", number(request_total(document.totals.requests)));
+    let _ = writeln!(output, "Requests  {}", number(total_requests));
     let _ = writeln!(output, "Owned     {}", number(document.totals.requests.owned));
     let _ = writeln!(output, "Ambiguous {}", number(document.totals.requests.ambiguous));
     let _ = writeln!(output, "Unknown   {}", number(document.totals.requests.unknown));
     write_tokens(&mut output, &document.totals.tokens);
     let _ = writeln!(output);
-    let _ = writeln!(output, "{}", paint("COVERAGE", STYLE_HEADING, color));
-    let coverage = if document.coverage.complete {
-        paint("complete", STYLE_COMPLETE, color)
-    } else {
-        paint("partial", STYLE_PARTIAL, color)
-    };
-    let _ = writeln!(
-        output,
-        "Status {}  Copies excluded {}  Limit observations {}",
-        coverage,
-        number(document.coverage.copies_excluded),
-        number(document.coverage.limit_observations),
-    );
-    let _ = writeln!(
-        output,
-        "Unresolved {}  Possible {}  Requests without usage {}",
-        number(document.totals.unresolved.requests),
-        number(document.totals.possible.requests),
-        number(document.coverage.requests_without_usage),
-    );
+    write_pricing(&mut output, &document.pricing, color);
+    let _ = writeln!(output);
+    write_cache(&mut output, &document.cache, color);
+    let _ = writeln!(output);
+    write_coverage(&mut output, &document.coverage, color);
     let _ = writeln!(output);
     let _ = writeln!(
         output,
@@ -63,18 +178,51 @@ pub(crate) fn report(document: &ReportDocument, color: bool) -> String {
         let _ = writeln!(output);
         let heading = format!("{} BREAKDOWN", group.to_uppercase());
         let _ = writeln!(output, "{}", paint(&heading, STYLE_HEADING, color));
-        let _ = writeln!(output, "VALUE | REQUESTS | INPUT | OUTPUT | TOTAL");
+        let mut table = Table::new(&[
+            ("VALUE", Align::Left),
+            ("REQUESTS", Align::Right),
+            ("INPUT", Align::Right),
+            ("OUTPUT", Align::Right),
+            ("TOTAL", Align::Right),
+            ("COST", Align::Right),
+        ]);
+        let mut sum_requests = 0_u64;
+        let mut sum_input = OptionalSum::default();
+        let mut sum_output = OptionalSum::default();
+        let mut sum_total = OptionalSum::default();
+        let mut sum_cost = CostRollup::default();
         for row in rows {
-            let _ = writeln!(
-                output,
-                "{} | {} | {} | {} | {}",
-                row.value,
-                number(request_total(row.requests)),
+            let reqs = request_total(row.requests);
+            sum_requests = sum_requests.saturating_add(reqs);
+            sum_input.add(inclusive_input_value(&row.tokens));
+            sum_output.add(row.tokens.output);
+            sum_total.add(row.tokens.total);
+            sum_cost.add(&row.cost);
+            table.push(vec![
+                truncate_label(&row.value, MAX_LABEL_WIDTH),
+                number(reqs),
                 input(&row.tokens),
                 optional_number(row.tokens.output),
                 optional_number(row.tokens.total),
-            );
+                format_cost(&row.cost),
+            ]);
         }
+        if !rows.is_empty() {
+            let footer_requests = if group == "model" && sum_requests != total_requests {
+                "-".to_owned()
+            } else {
+                number(sum_requests)
+            };
+            table.set_footer(vec![
+                "TOTAL".to_owned(),
+                footer_requests,
+                optional_number(sum_input.value),
+                optional_number(sum_output.value),
+                optional_number(sum_total.value),
+                sum_cost.format(),
+            ]);
+        }
+        table.write_to(&mut output);
     }
     write_diagnostics(&mut output, &document.diagnostics, color);
     output
@@ -85,21 +233,62 @@ pub(crate) fn daily(document: &DailyDocument, color: bool) -> String {
     let _ = writeln!(output, "{}", paint("urollup daily", STYLE_HEADING, color));
     write_query(&mut output, &document.query);
     let _ = writeln!(output);
-    let _ =
-        writeln!(output, "DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL");
+    let mut table = Table::new(&[
+        ("DATE", Align::Left),
+        ("REQUESTS", Align::Right),
+        ("UNCACHED", Align::Right),
+        ("CACHE READ", Align::Right),
+        ("CACHE WRITE", Align::Right),
+        ("OUTPUT", Align::Right),
+        ("TOTAL", Align::Right),
+        ("COST", Align::Right),
+    ]);
+    let mut sum_requests = 0_u64;
+    let mut sum_uncached = OptionalSum::default();
+    let mut sum_cache_read = OptionalSum::default();
+    let mut sum_cache_write = OptionalSum::default();
+    let mut sum_output = OptionalSum::default();
+    let mut sum_total = OptionalSum::default();
     for row in &document.rows {
-        let _ = writeln!(
-            output,
-            "{} | {} | {} | {} | {} | {} | {}",
-            row.date.as_deref().unwrap_or("unknown"),
-            number(request_total(row.requests)),
+        let reqs = request_total(row.requests);
+        sum_requests = sum_requests.saturating_add(reqs);
+        sum_uncached.add(row.tokens.uncached_input);
+        sum_cache_read.add(row.tokens.cache_read);
+        sum_cache_write.add(row.tokens.cache_write);
+        sum_output.add(row.tokens.output);
+        sum_total.add(row.tokens.total);
+        table.push(vec![
+            row.date.as_deref().unwrap_or("unknown").to_owned(),
+            number(reqs),
             optional_number(row.tokens.uncached_input),
             optional_number(row.tokens.cache_read),
             optional_number(row.tokens.cache_write),
             optional_number(row.tokens.output),
             optional_number(row.tokens.total),
-        );
+            format_cost(&row.cost),
+        ]);
     }
+    if !document.rows.is_empty() {
+        table.set_footer(vec![
+            "TOTAL".to_owned(),
+            number(sum_requests),
+            optional_number(sum_uncached.value),
+            optional_number(sum_cache_read.value),
+            optional_number(sum_cache_write.value),
+            optional_number(sum_output.value),
+            optional_number(sum_total.value),
+            format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced()),
+        ]);
+    }
+    table.write_to(&mut output);
+    if document.rows.is_empty() && document.coverage.complete && document.diagnostics.is_empty() {
+        let _ = writeln!(output);
+        write_empty_hint(&mut output, &document.query);
+    }
+    let _ = writeln!(output);
+    write_pricing(&mut output, &document.pricing, color);
+    let _ = writeln!(output);
+    write_coverage(&mut output, &document.coverage, color);
     write_diagnostics(&mut output, &document.diagnostics, color);
     output
 }
@@ -109,36 +298,172 @@ pub(crate) fn sessions(document: &SessionsDocument, color: bool) -> String {
     let _ = writeln!(output, "{}", paint("urollup sessions", STYLE_HEADING, color));
     write_query(&mut output, &document.query);
     let _ = writeln!(output);
-    let _ = writeln!(output, "THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL");
+    let mut table = Table::new(&[
+        ("SESSION", Align::Left),
+        ("AGENT", Align::Left),
+        ("PROJECT", Align::Left),
+        ("FIRST", Align::Left),
+        ("LAST", Align::Left),
+        ("REQUESTS", Align::Right),
+        ("TOKENS", Align::Right),
+        ("COST", Align::Right),
+        ("STATUS", Align::Left),
+    ]);
+    let mut sum_requests = 0_u64;
+    let mut sum_tokens = OptionalSum::default();
+    let mut any_partial = false;
     for row in &document.rows {
+        let reqs = request_total(row.requests);
+        sum_requests = sum_requests.saturating_add(reqs);
+        sum_tokens.add(row.tokens.total);
+        any_partial |= row.partial;
         // An unowned row is not a session, so it has no project to be unknown: `-`, as its
         // JSON row has no `project`. A thread whose project was not recorded is `unknown`.
         let project = match row.thread {
             None => "-",
             Some(_) => row.project.as_deref().unwrap_or("unknown"),
         };
-        let _ = writeln!(
-            output,
-            "{} | {} | {} | {} | {} | {} | {}",
-            row.thread.as_deref().unwrap_or("unowned"),
-            row.agent,
-            project,
-            number(request_total(row.requests)),
-            input(&row.tokens),
-            optional_number(row.tokens.output),
+        table.push(vec![
+            display_session_id(row),
+            row.agent.clone(),
+            truncate_label(project, MAX_LABEL_WIDTH),
+            row.first_date.as_deref().unwrap_or("-").to_owned(),
+            row.last_date.as_deref().unwrap_or("-").to_owned(),
+            number(reqs),
             optional_number(row.tokens.total),
-        );
+            format_cost(&row.cost),
+            if row.partial { "partial".to_owned() } else { String::new() },
+        ]);
     }
+    if !document.rows.is_empty() {
+        table.set_footer(vec![
+            format!("TOTAL ({})", number(document.rows.len() as u64)),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            number(sum_requests),
+            optional_number(sum_tokens.value),
+            format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced()),
+            if any_partial || !document.coverage.complete {
+                "partial".to_owned()
+            } else {
+                String::new()
+            },
+        ]);
+    }
+    table.write_to(&mut output);
+    if document.rows.is_empty() && document.coverage.complete && document.diagnostics.is_empty() {
+        let _ = writeln!(output);
+        write_empty_hint(&mut output, &document.query);
+    }
+    let _ = writeln!(output);
+    write_pricing(&mut output, &document.pricing, color);
+    let _ = writeln!(output);
+    write_coverage(&mut output, &document.coverage, color);
     write_diagnostics(&mut output, &document.diagnostics, color);
     output
 }
 
+fn display_session_id(row: &SessionRow) -> String {
+    if let Some(native) = row.session.as_deref() {
+        return abbreviate_session_id(native);
+    }
+    if let Some(thread) = row.thread.as_deref() {
+        return abbreviate_token(thread);
+    }
+    "unowned".to_owned()
+}
+
+fn abbreviate_session_id(native: &str) -> String {
+    if let Some((parent, subagent)) = native.split_once('/') {
+        return format!("{}/{}", abbreviate_token(parent), abbreviate_token(subagent));
+    }
+    abbreviate_token(native)
+}
+
+fn abbreviate_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() <= 16 {
+        return token.to_owned();
+    }
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+#[derive(Default)]
+struct OptionalSum {
+    value: Option<u64>,
+}
+
+impl OptionalSum {
+    fn add(&mut self, incoming: Option<u64>) {
+        if let Some(amount) = incoming {
+            self.value = Some(self.value.unwrap_or(0).saturating_add(amount));
+        }
+    }
+}
+
+struct CostRollup {
+    amounts: BTreeMap<String, Decimal>,
+    complete: bool,
+}
+
+impl Default for CostRollup {
+    fn default() -> Self {
+        Self { amounts: BTreeMap::new(), complete: true }
+    }
+}
+
+impl CostRollup {
+    fn add(&mut self, cost: &CostSummary) {
+        self.complete &= cost.complete;
+        for (currency, &amount) in &cost.known_amounts {
+            let entry = self.amounts.entry(currency.clone()).or_default();
+            if let Ok(sum) = entry.checked_add(amount) {
+                *entry = sum;
+            } else {
+                self.complete = false;
+            }
+        }
+    }
+
+    fn format(&self) -> String {
+        format_amounts(&self.amounts, self.complete)
+    }
+}
+
 fn write_query(output: &mut String, query: &urollup_core::query::QueryMetadata) {
-    let _ = writeln!(
+    let _ = write!(
         output,
         "Selection {}  Scope {}  Timezone {}",
         query.selection, query.scope, query.timezone
     );
+    if !query.agents.is_empty() {
+        let _ = write!(output, "  Agents {}", query.agents.join(","));
+    }
+    if let Some(since) = &query.since {
+        let _ = write!(output, "  Since {since}");
+    }
+    if let Some(until) = &query.until {
+        let _ = write!(output, "  Until {until}");
+    }
+    output.push('\n');
+}
+
+fn write_empty_hint(output: &mut String, query: &urollup_core::query::QueryMetadata) {
+    if query.since.is_some() || query.until.is_some() || !query.agents.is_empty() {
+        let _ =
+            writeln!(output, "No matching sessions or requests found for the requested filter.");
+    } else if query.selection != "all" {
+        let _ = writeln!(output, "No counted requests found in the selected session(s).");
+    } else {
+        let _ = writeln!(
+            output,
+            "No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check default log directories)."
+        );
+    }
 }
 
 fn write_tokens(output: &mut String, tokens: &TokenCounts) {
@@ -148,6 +473,170 @@ fn write_tokens(output: &mut String, tokens: &TokenCounts) {
     let _ = writeln!(output, "Output         {}", optional_number(tokens.output));
     let _ = writeln!(output, "Reasoning      {}", optional_number(tokens.reasoning));
     let _ = writeln!(output, "Total tokens   {}", optional_number(tokens.total));
+}
+
+fn write_pricing(output: &mut String, pricing: &PricingSummary, color: bool) {
+    let _ = writeln!(output, "{}", paint("COST (list-price estimate)", STYLE_HEADING, color));
+    let amounts = format_amounts(&pricing.known_amounts, !pricing.has_unpriced());
+    let _ = writeln!(output, "Estimate  {amounts}");
+    let stale_note = if pricing.stale { "; stale" } else { "" };
+    let _ = writeln!(
+        output,
+        "Table     {} (reviewed {}{})",
+        pricing.table, pricing.reviewed, stale_note
+    );
+    let _ = writeln!(
+        output,
+        "Coverage  {} priced  {} default-assumed  {} partial  {} unpriced  ({} priced / {} unpriced tokens)",
+        number(pricing.priced_requests),
+        number(pricing.default_assumed_requests),
+        number(pricing.partially_priced_requests),
+        number(pricing.unpriced_requests),
+        number(pricing.priced_tokens),
+        number(pricing.unpriced_tokens),
+    );
+    if !pricing.unpriced_reasons.is_empty() {
+        let reasons: Vec<String> = pricing
+            .unpriced_reasons
+            .iter()
+            .map(|(reason, count)| format!("{reason} x{}", number(*count)))
+            .collect();
+        let _ = writeln!(output, "Unpriced  {}", reasons.join(", "));
+    }
+}
+
+fn write_cache(output: &mut String, cache: &CacheSummary, color: bool) {
+    let _ = writeln!(output, "{}", paint("CACHE", STYLE_HEADING, color));
+    let share = match (cache.cache_read_tokens, cache.inclusive_input_tokens) {
+        (Some(read), Some(input)) if input > 0 => {
+            let tenths = (u128::from(read) * 2000 + u128::from(input)) / (u128::from(input) * 2);
+            format!("{}.{}%", tenths / 10, tenths % 10)
+        }
+        _ => "-".to_owned(),
+    };
+    let _ = writeln!(
+        output,
+        "Requests  {} cache-read  {} cache-write  ({} known / {} unknown cache)  Read share {}",
+        number(cache.requests_with_cache_read),
+        number(cache.requests_with_cache_write),
+        number(cache.requests_with_known_cache),
+        number(cache.requests_with_unknown_cache),
+        share,
+    );
+}
+
+fn format_cost(cost: &CostSummary) -> String {
+    format_amounts(&cost.known_amounts, cost.complete)
+}
+
+fn format_amounts(amounts: &BTreeMap<String, Decimal>, complete: bool) -> String {
+    if amounts.is_empty() {
+        return "-".to_owned();
+    }
+    let parts: Vec<String> = amounts
+        .iter()
+        .map(|(currency, amount)| {
+            let formatted = format_decimal_currency(currency, *amount);
+            if complete { formatted } else { format!("{formatted}+") }
+        })
+        .collect();
+    parts.join(", ")
+}
+
+fn format_decimal_currency(currency: &str, amount: Decimal) -> String {
+    let text = amount.to_string();
+    let display = if let Some((whole, frac)) = text.split_once('.') {
+        if frac.len() < 2 {
+            format!("{whole}.{frac:0<2}")
+        } else if frac.len() <= 4 {
+            text
+        } else {
+            round_half_up_4(whole, frac)
+        }
+    } else {
+        format!("{text}.00")
+    };
+    if currency == "USD" { format!("${display}") } else { format!("{currency} {display}") }
+}
+
+fn round_half_up_4(whole: &str, frac: &str) -> String {
+    let mut digits: Vec<u8> = whole.bytes().chain(frac.bytes().take(4)).map(|b| b - b'0').collect();
+    let round_up = frac.as_bytes().get(4).is_some_and(|&b| b >= b'5');
+    if round_up {
+        let mut carry = 1_u8;
+        for d in digits.iter_mut().rev() {
+            let sum = *d + carry;
+            if sum >= 10 {
+                *d = sum - 10;
+            } else {
+                *d = sum;
+                carry = 0;
+                break;
+            }
+        }
+        if carry > 0 {
+            digits.insert(0, carry);
+        }
+    }
+    let split = digits.len() - 4;
+    let mut out = String::with_capacity(digits.len() + 1);
+    for (i, d) in digits.into_iter().enumerate() {
+        if i == split {
+            out.push('.');
+        }
+        out.push(char::from(b'0' + d));
+    }
+    out
+}
+
+fn write_coverage(output: &mut String, coverage: &CoverageSummary, color: bool) {
+    let _ = writeln!(output, "{}", paint("COVERAGE", STYLE_HEADING, color));
+    let status = if coverage.complete {
+        paint("complete", STYLE_COMPLETE, color)
+    } else if coverage.partial_reasons.is_empty() {
+        paint("partial", STYLE_PARTIAL, color)
+    } else {
+        format!(
+            "{} ({})",
+            paint("partial", STYLE_PARTIAL, color),
+            coverage.partial_reasons.join(", ")
+        )
+    };
+    let _ = writeln!(
+        output,
+        "Status {}  Copies excluded {}  Limit observations {}",
+        status,
+        number(coverage.copies_excluded),
+        number(coverage.limit_observations),
+    );
+    let _ = writeln!(
+        output,
+        "Unresolved {}  Possible {}  Requests without usage {}",
+        number(coverage.unresolved.requests),
+        number(coverage.possible.requests),
+        number(coverage.requests_without_usage),
+    );
+    if coverage.unowned_excluded.requests > 0 {
+        let _ = writeln!(
+            output,
+            "Unowned excluded {} requests ({} tokens)",
+            number(coverage.unowned_excluded.requests),
+            optional_number(coverage.unowned_excluded.tokens.total),
+        );
+    }
+    for gap in &coverage.gaps {
+        let mut line = format!("Gap {}: {} gap(s)", gap.reason, number(gap.count));
+        if gap.threads > 0 {
+            let _ = write!(line, ", {} thread(s)", number(gap.threads));
+        }
+        if gap.excluded_requests > 0 {
+            let _ = write!(line, ", {} excluded request(s)", number(gap.excluded_requests));
+        }
+        if let Some(tokens) = gap.excluded_tokens.total {
+            let _ = write!(line, ", {} excluded tokens", number(tokens));
+        }
+        let _ = writeln!(output, "{line}");
+    }
 }
 
 fn write_diagnostics(
@@ -170,7 +659,7 @@ fn request_total(counts: RequestCounts) -> u64 {
     counts.owned.saturating_add(counts.ambiguous).saturating_add(counts.unknown)
 }
 
-fn input(tokens: &TokenCounts) -> String {
+fn inclusive_input_value(tokens: &TokenCounts) -> Option<u64> {
     let values = [
         tokens.uncached_input,
         tokens.cache_read,
@@ -178,11 +667,14 @@ fn input(tokens: &TokenCounts) -> String {
         tokens.cache_write_1h,
         tokens.cache_write_unspecified,
     ];
-    let any = values.iter().any(Option::is_some);
-    if !any {
-        return "-".to_owned();
-    }
-    number(values.into_iter().flatten().fold(0_u64, u64::saturating_add))
+    values
+        .iter()
+        .any(Option::is_some)
+        .then(|| values.into_iter().flatten().fold(0_u64, u64::saturating_add))
+}
+
+fn input(tokens: &TokenCounts) -> String {
+    optional_number(inclusive_input_value(tokens))
 }
 
 fn optional_number(value: Option<u64>) -> String {
@@ -209,11 +701,12 @@ fn paint(text: &str, style: AnsiStyle, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use urollup_core::query::{
-        QueryMetadata, RequestCounts, ResolvedTimeZone, SessionRow, SessionsDocument, TokenCounts,
+        CostSummary, CoverageSummary, PricingSummary, QueryMetadata, RequestCounts,
+        ResolvedTimeZone, SessionRow, SessionsDocument, TokenCounts,
     };
     use urollup_core::selection::Scope;
 
-    use super::{number, sessions};
+    use super::{abbreviate_session_id, number, sessions};
 
     #[test]
     fn formats_counts_without_locale_state() {
@@ -224,37 +717,86 @@ mod tests {
     }
 
     #[test]
-    fn unowned_session_rows_have_no_project() {
+    fn formats_currency_with_half_up_rounding_and_exact_currencies() {
+        use urollup_core::accounting::money::Decimal;
+        let dec = |s: &str| s.parse::<Decimal>().unwrap();
+        assert_eq!(super::format_decimal_currency("USD", dec("0")), "$0.00");
+        assert_eq!(super::format_decimal_currency("USD", dec("1.5")), "$1.50");
+        assert_eq!(super::format_decimal_currency("USD", dec("0.0395985")), "$0.0396");
+        assert_eq!(super::format_decimal_currency("USD", dec("0.14875")), "$0.1488");
+        assert_eq!(super::format_decimal_currency("USD", dec("0.99999")), "$1.0000");
+        assert_eq!(super::format_decimal_currency("EUR", dec("0.25")), "EUR 0.25");
+    }
+
+    #[test]
+    fn abbreviates_uuid_and_subagent_session_ids() {
+        assert_eq!(abbreviate_session_id("00000000-0000-4000-8000-000200000001"), "00000000…0001");
+        assert_eq!(
+            abbreviate_session_id("00000000-0000-4000-8000-000200000001/sub-1"),
+            "00000000…0001/sub-1"
+        );
+        assert_eq!(abbreviate_session_id("short-id"), "short-id");
+    }
+
+    #[test]
+    fn unowned_session_rows_have_no_project_and_render_aligned_table_with_total() {
         let timezone = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
-        let row = |thread: Option<&str>, project: Option<&str>| SessionRow {
+        let row = |thread: Option<&str>, session: Option<&str>, project: Option<&str>| SessionRow {
             thread: thread.map(str::to_owned),
-            session: None,
+            session: session.map(str::to_owned),
             agent: "claude".to_owned(),
             project: project.map(str::to_owned),
             requests: RequestCounts { owned: 1, ..RequestCounts::default() },
             tokens: TokenCounts { total: Some(5), ..TokenCounts::default() },
+            cost: CostSummary::default(),
+            first_date: Some("2026-09-04".to_owned()),
             last_date: Some("2026-09-05".to_owned()),
             undated_requests: 0,
+            partial: false,
         };
         let document = SessionsDocument {
-            schema_version: 1,
+            schema_version: 2,
             query: QueryMetadata::new("sessions", "all", Scope::SelfOnly, &timezone),
+            coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
+            pricing: PricingSummary::default(),
             rows: vec![
-                row(None, None),
-                row(Some("thr-v1-unrecorded"), None),
-                row(Some("thr-v1-recorded"), Some("project")),
+                row(None, None, None),
+                row(Some("thr-v1-unrecorded"), Some("00000000-0000-4000-8000-000200000001"), None),
+                row(
+                    Some("thr-v1-recorded"),
+                    Some("00000000-0000-4000-8000-000200000002"),
+                    Some("project"),
+                ),
             ],
             diagnostics: Vec::new(),
         };
         let table = sessions(&document, false);
-        let lines: Vec<_> = table.lines().filter(|line| line.contains(" | claude | ")).collect();
-        assert_eq!(
-            lines,
-            [
-                "unowned | claude | - | 1 | - | - | 5",
-                "thr-v1-unrecorded | claude | unknown | 1 | - | - | 5",
-                "thr-v1-recorded | claude | project | 1 | - | - | 5",
-            ]
+        assert!(table.contains(
+            "SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS  COST  STATUS"
+        ));
+        assert!(table.contains(
+            "unowned        claude  -        2026-09-04  2026-09-05         1       5     -"
+        ));
+        assert!(table.contains(
+            "00000000…0001  claude  unknown  2026-09-04  2026-09-05         1       5     -"
+        ));
+        assert!(table.contains(
+            "00000000…0002  claude  project  2026-09-04  2026-09-05         1       5     -"
+        ));
+        assert!(table.contains("TOTAL (3)"));
+    }
+
+    #[test]
+    fn empty_hint_distinguishes_selected_session_and_truncation_sanitizes_control_chars() {
+        let timezone = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let mut out = String::new();
+        super::write_empty_hint(
+            &mut out,
+            &QueryMetadata::new("report", "session", Scope::Descendants, &timezone),
         );
+        assert!(out.contains("No counted requests found in the selected session(s)."));
+        assert!(!out.contains("No Claude Code"));
+
+        assert_eq!(super::truncate_label("bad\nname\twith\rctrl", 40), "bad name with ctrl");
     }
 }

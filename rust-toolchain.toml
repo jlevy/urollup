@@ -2,6 +2,6 @@
 # The development and CI toolchain, pinned exactly and at least 14 days old. The MSRV is
 # `rust-version` in Cargo.toml, proved by the MSRV CI job; the two are separate things.
 [toolchain]
-channel = "1.98.0"
+channel = "1.100.0"
 components = ["clippy", "rustfmt"]
 profile = "minimal"

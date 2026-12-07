@@ -13,16 +13,85 @@ use crate::ledger::coverage::{CoverageGap, UnobservedReason};
 use crate::ledger::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::ledger::entities::{ProviderLimitObservation, Relationship, SourceArtifact, Thread};
 use crate::ledger::identity::AnalyticalId;
-use crate::ledger::reconcile::{Ledger, ReconcileError};
+use crate::ledger::reconcile::{
+    Ledger, ReconcileError, ReconcileInput, ReconcileStage, RevisionSelector, reconcile_with_stages,
+};
 use crate::selection::Agent;
 use crate::sources::evidence::EvidenceRef;
-use crate::sources::manifest::{ManifestEntry, Representation, SnapshotManifest};
+use crate::sources::manifest::{
+    ManifestEntry, Representation, SkippedLink, SkippedLinkReason, SnapshotManifest,
+};
 use crate::sources::reader::SourceReadError;
-use crate::sources::roots::Discovery;
+use crate::sources::roots::{Discovery, UnreadableEntry};
 
+pub mod antigravity;
 pub mod claude_project;
 pub mod codex_rollout;
 pub mod discovery;
+
+fn is_windows_drive(segment: &str) -> bool {
+    matches!(segment.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':'])
+}
+
+fn is_home_prefix(prefix: &[&str]) -> bool {
+    match prefix {
+        ["Users" | "home", _] | ["root"] => true,
+        [drive, "Users", _] if is_windows_drive(drive) => true,
+        _ => false,
+    }
+}
+
+/// Derives a logical project name from a recorded working directory path without touching
+/// the local filesystem (`uro-f5ss`).
+///
+/// Recognizes nested git worktree directories (`<repo>/.claude/worktrees/<name>`,
+/// `<repo>/.codex/worktrees/<name>`, `<repo>/.git/worktrees/<name>`, and
+/// `<repo>/.worktrees/<name>`) as well as Codex's standard
+/// `$CODEX_HOME/worktrees/<id>/<repo>` layout under a user home directory, returning
+/// `<repo>` while keeping the thread's recorded `cwd` untouched.
+pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in cwd.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|last| !is_windows_drive(last)) {
+                    segments.pop();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    for index in 1..segments.len() {
+        let seg = segments[index];
+        if seg == ".codex"
+            && segments.get(index + 1) == Some(&"worktrees")
+            && is_home_prefix(&segments[..index])
+        {
+            if let Some(&repo) = segments.get(index + 3)
+                && !is_windows_drive(repo)
+            {
+                return Some(repo);
+            }
+            // Do not fall through to the `<repo>/.codex/worktrees/<name>` rule when the
+            // prefix is a user home directory, or a truncated path would return the OS
+            // username.
+            continue;
+        }
+        let is_two_part_worktree = matches!(seg, ".claude" | ".codex" | ".git")
+            && segments.get(index + 1) == Some(&"worktrees")
+            && index + 2 < segments.len();
+        let is_one_part_worktree = seg == ".worktrees" && index + 1 < segments.len();
+        if is_two_part_worktree || is_one_part_worktree {
+            let repo = segments[index - 1];
+            if !is_windows_drive(repo) {
+                return Some(repo);
+            }
+        }
+    }
+    let last = *segments.last()?;
+    (!is_windows_drive(last)).then_some(last)
+}
 
 /// The normalized result of ingesting one or more roots of one dialect.
 ///
@@ -95,11 +164,7 @@ pub(crate) fn snapshot_losses(
         }
         let evidence: Vec<EvidenceRef> = evidence(entry).into_iter().collect();
         cited.extend(evidence.iter().copied());
-        gaps.push(CoverageGap {
-            reason: UnobservedReason::UnreadableSource,
-            thread: None,
-            evidence,
-        });
+        gaps.push(CoverageGap::new(UnobservedReason::UnreadableSource, None, evidence));
     }
     let detail = match sources {
         0 => return (None, gaps),
@@ -119,6 +184,95 @@ pub(crate) fn snapshot_losses(
     let diagnostic = Diagnostic::new(DiagnosticCode::SourceIncomplete, None, cited, detail)
         .with_occurrences(sources);
     (Some(diagnostic), gaps)
+}
+
+/// Reports broken or outside-root symlinks skipped during discovery as a `skipped-link`
+/// diagnostic and `SkippedLink` coverage gap (`uro-0aoi`).
+///
+/// `AlreadyVisited` links point to directories already walked and do not lose coverage.
+pub(crate) fn skipped_link_losses(
+    skipped_links: &[SkippedLink],
+    kind: &str,
+) -> (Option<Diagnostic>, Vec<CoverageGap>) {
+    let mut total: u64 = 0;
+    let mut by_reason: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut gaps = Vec::new();
+    for link in skipped_links {
+        let token = match link.reason {
+            SkippedLinkReason::Broken => "broken",
+            SkippedLinkReason::OutsideRoots => "outside-roots",
+            SkippedLinkReason::AlreadyVisited => continue,
+        };
+        total = total.saturating_add(1);
+        *by_reason.entry(token).or_default() += 1;
+        gaps.push(CoverageGap::new(UnobservedReason::SkippedLink, None, Vec::new()));
+    }
+    if total == 0 {
+        return (None, gaps);
+    }
+    let summary = by_reason
+        .into_iter()
+        .map(|(reason, count)| format!("{reason} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let detail =
+        format!("{total} symlink(s) skipped during {kind} discovery without following: {summary}");
+    let diagnostic = Diagnostic::new(DiagnosticCode::SkippedLink, None, Vec::new(), detail)
+        .with_occurrences(total);
+    (Some(diagnostic), gaps)
+}
+
+/// Degrades discovery-walk unreadable paths to a `source-incomplete` diagnostic and
+/// `UnreadableSource` coverage gaps (`uro-57db`).
+pub(crate) fn unreadable_path_losses(
+    unreadable: &[UnreadableEntry],
+    kind: &str,
+) -> (Option<Diagnostic>, Vec<CoverageGap>) {
+    if unreadable.is_empty() {
+        return (None, Vec::new());
+    }
+    let count = u64::try_from(unreadable.len()).unwrap_or(u64::MAX);
+    let gaps: Vec<CoverageGap> = unreadable
+        .iter()
+        .map(|_| CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new()))
+        .collect();
+    let detail =
+        format!("{count} {kind} path(s) could not be inspected during discovery and were skipped");
+    let diagnostic = Diagnostic::new(DiagnosticCode::SourceIncomplete, None, Vec::new(), detail)
+        .with_occurrences(count);
+    (Some(diagnostic), gaps)
+}
+
+/// Parses a dot-separated numeric semver prefix (`major.minor.patch`) for format-drift
+/// checks (`uro-4z5o`).
+pub(crate) fn parse_semver_prefix(observed: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = observed.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u64>().ok())?;
+    let minor = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Builds a `format-drift` diagnostic when one or more sources report an agent version
+/// newer than the newest tested contract (`uro-4z5o`).
+pub(crate) fn format_drift_diagnostic(
+    agent_name: &str,
+    newest_tested: &str,
+    newer_sources: u64,
+    highest_observed: &str,
+) -> Option<Diagnostic> {
+    if newer_sources == 0 {
+        return None;
+    }
+    let detail = format!(
+        "{newer_sources} {agent_name} source(s) report a version newer than tested {newest_tested} (highest observed: {highest_observed}); verify format compatibility"
+    );
+    Some(
+        Diagnostic::new(DiagnosticCode::FormatDrift, None, Vec::new(), detail)
+            .with_occurrences(newer_sources),
+    )
 }
 
 /// A persistent-log adapter could not produce a normalized result.
@@ -178,7 +332,7 @@ pub enum AdapterError {
     Key(#[from] crate::ledger::scope::KeyScopeError),
     /// Request observations could not be reconciled.
     #[error(transparent)]
-    Reconcile(#[from] ReconcileError),
+    Reconcile(ReconcileError),
     /// Process-wide memory admission refused the invocation. A row-ceiling refusal
     /// converts to [`ReconcileError::CapacityExceeded`] instead, which keeps its message.
     #[error(transparent)]
@@ -194,6 +348,22 @@ pub enum AdapterError {
     /// A source-decoding worker thread panicked.
     #[error(transparent)]
     Worker(#[from] crate::sources::parallel::ParallelReadError),
+}
+
+impl From<ReconcileError> for AdapterError {
+    /// A refusal a reconciliation checkpoint returned is the invocation's capacity error;
+    /// any other reconciliation failure stays one.
+    fn from(error: ReconcileError) -> Self {
+        match error {
+            ReconcileError::Admission(error) => error.into(),
+            error @ (ReconcileError::Identity(_)
+            | ReconcileError::WrongPrefix { .. }
+            | ReconcileError::WrongEntityPrefix { .. }
+            | ReconcileError::OffsetOutOfRange(_)
+            | ReconcileError::InvalidRevisionChoice { .. }
+            | ReconcileError::CapacityExceeded { .. }) => Self::Reconcile(error),
+        }
+    }
 }
 
 impl From<CapacityError> for AdapterError {
@@ -309,6 +479,224 @@ impl Decoding<'_> {
             .cloned()
             .unwrap_or_else(|| crate::ledger::capacity::ObservationCapacity::from_rows(usize::MAX))
     }
+
+    /// Charges `bytes` of `component` for the source at `path` before they are held: on a
+    /// decoding worker, or where a single-threaded phase pushes what its counts cannot
+    /// predict. A refusal ends that source's read as admission stopping it, and the ingest
+    /// reports the refusal, which ranks above it.
+    pub(crate) fn charge(
+        &self,
+        component: Component,
+        bytes: u64,
+        path: &std::path::Path,
+    ) -> Result<(), AdapterError> {
+        if self.admission.charge(component, bytes) {
+            Ok(())
+        } else {
+            Err(AdapterError::Read { path: path.to_owned(), source: SourceReadError::Stopped })
+        }
+    }
+
+    /// The construction checkpoint for `agent`, once its workers have joined: replaces
+    /// decode's charges, its worker slots and the large-record permit's charge with
+    /// `estimate`, the modeled heap of building its observations, and refuses before
+    /// construction allocates.
+    pub(crate) fn construct(&self, agent: Agent, estimate: u64) -> Result<(), AdapterError> {
+        Ok(self.admission.checkpoint(Phase::Construction(agent), estimate, &[])?)
+    }
+
+    /// Reconciles `agent`'s observations under admission (scalable-ingestion plan, "Phases
+    /// and Checkpoints"): the grouping checkpoints before the key graph and at
+    /// [`ReconcileStage::Order`], the finalize checkpoint once observations are released,
+    /// and a charge where reconciliation pushes what its counts cannot predict, each of
+    /// which can refuse and stop reconciliation before it allocates further.
+    ///
+    /// `held` is the adapter's own state beside the input until reconciliation returns, and
+    /// `after` what the adapter allocates once it returns and before it commits, both by
+    /// their deep size. Each checkpoint also carries the pushed state that stays until the
+    /// ledger is finalized.
+    pub(crate) fn reconcile(
+        &self,
+        agent: Agent,
+        input: ReconcileInput,
+        selector: &dyn RevisionSelector,
+        held: u64,
+        after: u64,
+    ) -> Result<Ledger, AdapterError> {
+        let counts = model::ReconcileCounts::of(&input);
+        debug_assert!(
+            meets_thread_precondition(&input),
+            "thread reconciliation's estimate needs each thread once and without aliases"
+        );
+        let admission = self.admission;
+        let mut carried: u64 = 0;
+        let refused = ReconcileError::Admission;
+        let ledger = reconcile_with_stages(input, selector, &self.row_ceiling(), &mut |stage| {
+            let (phase, estimate) = match stage {
+                ReconcileStage::Start => {
+                    (Phase::Grouping(agent), model::grouping_estimate(agent, &counts).total())
+                }
+                ReconcileStage::Order { largest_group, .. } => {
+                    let counts = model::ReconcileCounts { largest_group, ..counts };
+                    (Phase::Grouping(agent), model::grouping_estimate(agent, &counts).total())
+                }
+                ReconcileStage::Released => (
+                    Phase::Finalize(agent),
+                    model::finalize_estimate(agent, &counts).total().saturating_add(after),
+                ),
+                ReconcileStage::Pushed { component, bytes, kept } => {
+                    admission.try_charge(component, bytes).map_err(refused)?;
+                    if kept {
+                        carried = carried.saturating_add(bytes);
+                    }
+                    return Ok(());
+                }
+                ReconcileStage::Canonical
+                | ReconcileStage::KeyGraph
+                | ReconcileStage::Requests
+                | ReconcileStage::Sorted
+                | ReconcileStage::Finalized => return Ok(()),
+            };
+            let estimate = estimate.saturating_add(held).saturating_add(carried);
+            admission.checkpoint(phase, estimate, &[]).map_err(refused)
+        });
+        // A refusal anywhere in the invocation ranks above what it interrupted.
+        if let Some(refusal) = admission.refusal() {
+            return Err(refusal.into());
+        }
+        Ok(ledger?)
+    }
+
+    /// Commits `agent`'s ingest: releases its phase charges and discovery hold and holds
+    /// what it retains ([`Retained`]).
+    pub(crate) fn commit(&self, agent: Agent, ingested: &Ingested) -> Result<(), AdapterError> {
+        Ok(self.admission.commit(agent, Retained::of(agent, ingested).total())?)
+    }
+}
+
+/// Whether every thread observation has its own identity and no aliases, as both adapters
+/// emit them: the precondition of thread reconciliation's estimate
+/// ([`model::thread_reconcile`]).
+fn meets_thread_precondition(input: &ReconcileInput) -> bool {
+    let mut identities: Vec<&AnalyticalId> =
+        input.threads.iter().map(|thread| &thread.identity.id).collect();
+    identities.sort_unstable();
+    identities.windows(2).all(|pair| pair[0] != pair[1])
+        && input.threads.iter().all(|thread| thread.aliases.is_empty())
+}
+
+/// What the source rows an adapter builds after reconciliation hold, by their deep size:
+/// the row vector, sized once, and per row its copy of its manifest entry and of the
+/// dialect version of its source ID, which every source sharing that ID copies.
+pub(crate) fn source_rows_after(
+    entries: &[ManifestEntry],
+    versions: &BTreeMap<AnalyticalId, String>,
+) -> u64 {
+    use crate::ledger::admission::deep_size::DeepSize as _;
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    entries.iter().fold(
+        model::sized_vec(count(entries.len()), model::sizes::SOURCE_ARTIFACT),
+        |total, entry| {
+            let version = entry.source.as_ref().and_then(|source| versions.get(&source.id));
+            total.saturating_add(entry.heap()).saturating_add(
+                version.map_or(0, |version| model::allocation(count(version.len()))),
+            )
+        },
+    )
+}
+
+/// What an agent's committed ingest holds until exit (scalable-ingestion plan,
+/// "Reservation Model"): its retained ledger at its deep size, the query reserve for its
+/// requests and the index reserve for its threads, which the session index replaces with
+/// its own deep size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Retained {
+    /// The deep size of the ingest's result.
+    pub ledger: u64,
+    /// [`model::QUERY_RESERVE`] per request.
+    pub query_reserve: u64,
+    /// A bound on what the session index builds from the ingest: one session per thread,
+    /// with a copy of its thread, the paths of the sources it matches and its entry in the
+    /// index; and each relationship's copy.
+    pub index_reserve: u64,
+}
+
+impl Retained {
+    /// What `agent`'s `ingested` retains.
+    pub fn of(agent: Agent, ingested: &Ingested) -> Self {
+        use crate::ledger::admission::deep_size::DeepSize as _;
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        Self {
+            ledger: ingested.heap(),
+            query_reserve: count(ingested.ledger.requests.len())
+                .saturating_mul(model::QUERY_RESERVE),
+            index_reserve: index_reserve(agent, ingested),
+        }
+    }
+
+    /// Everything committed.
+    pub const fn total(&self) -> u64 {
+        self.ledger.saturating_add(self.query_reserve).saturating_add(self.index_reserve)
+    }
+}
+
+/// A bound on what [`crate::selection::SessionIndex::add`] keeps of `ingested`.
+///
+/// Each thread becomes a session in a B-tree, holding a copy of the thread (no larger than
+/// the thread, whose evidence and aliases the copy drops) and the paths of the sources it
+/// matches, in a vector that grows by doubling. A thread that is not an inline sidechain
+/// matches the sources its evidence cites, each charged at the costliest source's paths,
+/// and a Codex thread also every rollout of its thread ID, which matches no other thread.
+/// Each relationship is copied into a vector that grows by doubling and is stable-sorted.
+fn index_reserve(agent: Agent, ingested: &Ingested) -> u64 {
+    use std::mem::size_of;
+
+    use crate::ledger::admission::deep_size::DeepSize as _;
+    use crate::sources::manifest::FileIdentity;
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let paths = |entry: &ManifestEntry| {
+        std::iter::once(&entry.file).chain(&entry.twins).fold(
+            0,
+            |total: u64, file: &FileIdentity| {
+                total
+                    .saturating_add(model::grown_vec(1, count(size_of::<PathBuf>())))
+                    .saturating_add(model::allocation(count(file.path.as_os_str().len())))
+            },
+        )
+    };
+    let costliest =
+        ingested.sources.iter().map(|source| paths(&source.snapshot)).max().unwrap_or(0);
+    let session =
+        model::btree_entry(model::sizes::ID, count(size_of::<crate::selection::IndexedSession>()));
+    let mut reserve =
+        model::btree_node(model::sizes::ID, count(size_of::<crate::selection::IndexedSession>()));
+    for thread in ingested.threads.values() {
+        reserve = reserve.saturating_add(session).saturating_add(thread.heap());
+        if thread.source.value().map(String::as_str) != Some("inline-sidechain") {
+            // Evidence is sorted by source first, so each source cited starts a run.
+            let sources = thread
+                .evidence
+                .iter()
+                .enumerate()
+                .filter(|(index, evidence)| {
+                    index
+                        .checked_sub(1)
+                        .and_then(|previous| thread.evidence.get(previous))
+                        .is_none_or(|previous| previous.source != evidence.source)
+                })
+                .count();
+            reserve = reserve.saturating_add(count(sources).saturating_mul(costliest));
+        }
+    }
+    if let Agent::Codex = agent {
+        for source in &ingested.sources {
+            reserve = reserve.saturating_add(paths(&source.snapshot));
+        }
+    }
+    let relationship = count(size_of::<Relationship>());
+    ingested.relationships.iter().fold(reserve, |total, relationship_row| {
+        total.saturating_add(4 * relationship).saturating_add(relationship_row.heap())
+    })
 }
 
 /// The worker slot `b` for an invocation whose discovery found `discoveries`: the plain
@@ -422,5 +810,59 @@ mod tests {
             estimate,
             Some(ProcessModel::DEFAULT.whole_process(slot + model::work_order(0)))
         );
+    }
+
+    #[test]
+    fn project_name_maps_git_worktree_paths_to_repo_name() {
+        use super::project_name_from_cwd;
+
+        assert_eq!(project_name_from_cwd("/Users/dev/wrk/urollup"), Some("urollup"));
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/wrk/urollup/.claude/worktrees/feature-a"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/wrk/urollup/.codex/worktrees/wt-1/crates/core"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/wrk/urollup/.git/worktrees/wt-2"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/wrk/urollup/.worktrees/experiment/sub"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd(r"C:\Users\dev\urollup\.claude\worktrees\win-wt\src"),
+            Some("urollup")
+        );
+        // A3: Codex's standard $CODEX_HOME/worktrees/<id>/<repo> layout under a home directory.
+        assert_eq!(
+            project_name_from_cwd("/Users/alice/.codex/worktrees/8f3a/urollup"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd("/home/alice/.codex/worktrees/8f3a/urollup/crates/core"),
+            Some("urollup")
+        );
+        assert_eq!(project_name_from_cwd("/root/.codex/worktrees/8f3a/urollup"), Some("urollup"));
+        assert_eq!(
+            project_name_from_cwd(r"C:\Users\alice\.codex\worktrees\8f3a\urollup\src"),
+            Some("urollup")
+        );
+        // Truncated home-prefix Codex worktree path must not fall back to the OS username.
+        assert_eq!(project_name_from_cwd("/Users/alice/.codex/worktrees/8f3a"), Some("8f3a"));
+        // A4: Normalize `..` segments and accept POSIX basenames containing `:`.
+        assert_eq!(project_name_from_cwd("/Users/dev/urollup/sub/.."), Some("urollup"));
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/urollup/sub/../.claude/worktrees/wt"),
+            Some("urollup")
+        );
+        assert_eq!(project_name_from_cwd("/work/proj:"), Some("proj:"));
+        assert_eq!(project_name_from_cwd("/"), None);
+        assert_eq!(project_name_from_cwd(r"C:\"), None);
+        assert_eq!(project_name_from_cwd(r"C:\.."), None);
+        assert_eq!(project_name_from_cwd(""), None);
     }
 }

@@ -7,9 +7,13 @@
 
 use std::collections::BTreeMap;
 
+use jiff::Timestamp;
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde::Serialize;
 
+use crate::accounting::money::Decimal;
+use crate::accounting::pricing::PricingError;
 use crate::adapters::Ingested;
 use crate::ledger::tokens::{TokenMeasures, TokenOverflow};
 use crate::selection::{Agent, Scope};
@@ -18,8 +22,8 @@ mod aggregate;
 
 pub use aggregate::{daily, report, sessions};
 
-/// The JSON schema version of milestone 0.1 report renderings.
-pub const REPORT_SCHEMA_VERSION: u8 = 1;
+/// The JSON schema version of alpha report renderings.
+pub const REPORT_SCHEMA_VERSION: u8 = 2;
 
 /// One reconciled adapter result available to a query.
 #[derive(Clone, Copy, Debug)]
@@ -39,12 +43,20 @@ pub struct ResolvedTimeZone {
 
 impl ResolvedTimeZone {
     /// Resolves an IANA timezone, or the system timezone when no name was supplied.
+    ///
+    /// When `name` is `None` and the `TZ` environment variable is set, validates `TZ`
+    /// (supporting `UTC`/`Etc/UTC`/`Etc/GMT`, IANA names, optional leading `:`, and POSIX
+    /// TZ strings) and returns [`QueryError::InvalidTimeZone`] for invalid, whitespace-only,
+    /// or non-UTF-8 values instead of silently falling back to `Etc/Unknown` (`uro-o3l4`).
     pub fn resolve(name: Option<&str>) -> Result<Self, QueryError> {
         let zone = match name {
             Some("UTC" | "Etc/UTC" | "Etc/GMT") => TimeZone::UTC,
             Some(name) => TimeZone::get(name)
                 .map_err(|source| QueryError::InvalidTimeZone { name: name.to_owned(), source })?,
-            None => TimeZone::system(),
+            None => match std::env::var_os("TZ") {
+                None => TimeZone::system(),
+                Some(raw) => resolve_tz_env(&raw)?,
+            },
         };
         let name = zone.iana_name().unwrap_or("Etc/Unknown").to_owned();
         Ok(Self { zone, name })
@@ -54,6 +66,38 @@ impl ResolvedTimeZone {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
+
+fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
+    let Some(text) = raw.to_str() else {
+        return Err(QueryError::InvalidTimeZoneEnv { name: raw.to_string_lossy().into_owned() });
+    };
+    if text.is_empty() {
+        // POSIX treats empty `TZ=""` as UTC.
+        return Ok(TimeZone::UTC);
+    }
+    let stripped = text.strip_prefix(':').unwrap_or(text);
+    if matches!(stripped, "UTC" | "Etc/UTC" | "Etc/GMT") {
+        return Ok(TimeZone::UTC);
+    }
+    if let Ok(zone) = TimeZone::get(stripped) {
+        return Ok(zone);
+    }
+    if !text.starts_with(':')
+        && let Ok(zone) = TimeZone::posix(text)
+    {
+        return Ok(zone);
+    }
+    if stripped.starts_with('/')
+        && let Ok(meta) = std::fs::metadata(stripped)
+        && meta.len() <= 1024 * 1024
+        && let Ok(bytes) = std::fs::read(stripped)
+        && let Ok(zone) = TimeZone::tzif(stripped, &bytes)
+    {
+        return Ok(zone);
+    }
+    let source = TimeZone::get(stripped).expect_err("already failed above");
+    Err(QueryError::InvalidTimeZone { name: text.to_owned(), source })
 }
 
 /// A report grouping supported in milestone 0.1.
@@ -81,6 +125,108 @@ impl GroupBy {
     }
 }
 
+/// Half-open timestamp window `[since, until)` for `--since` and `--until` filtering (`uro-4u5a`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TimeWindow {
+    /// Inclusive lower bound.
+    pub since: Option<Timestamp>,
+    /// Exclusive upper bound.
+    pub until: Option<Timestamp>,
+}
+
+impl TimeWindow {
+    /// Whether either bound is active.
+    pub const fn is_active(self) -> bool {
+        self.since.is_some() || self.until.is_some()
+    }
+
+    /// Parses optional `--since` and `--until` CLI strings in `timezone` and validates that
+    /// `since < until` when both are provided.
+    ///
+    /// Full RFC 3339 instants (`YYYY-MM-DDTHH:MM:SSZ` / offset) define half-open bounds
+    /// `[since, until)`. Plain calendar dates (`YYYY-MM-DD`) interpret `--since` as local
+    /// midnight at the start of that date and `--until` as local midnight at the start of the
+    /// following date (inclusive local calendar date) in `timezone`.
+    pub fn parse(
+        since: Option<&str>,
+        until: Option<&str>,
+        timezone: &ResolvedTimeZone,
+    ) -> Result<Self, QueryError> {
+        let since_ts =
+            since.map(|raw| parse_time_bound("--since", raw, timezone, false)).transpose()?;
+        let until_ts =
+            until.map(|raw| parse_time_bound("--until", raw, timezone, true)).transpose()?;
+        if let (Some(s), Some(u)) = (since_ts, until_ts)
+            && s >= u
+        {
+            return Err(QueryError::InvalidTimeRange {
+                since: since.unwrap_or_default().to_owned(),
+                until: until.unwrap_or_default().to_owned(),
+            });
+        }
+        Ok(Self { since: since_ts, until: until_ts })
+    }
+
+    /// Whether a request timestamp falls inside this half-open window.
+    /// When the window is active, undated requests (`None`) are excluded.
+    pub fn contains(self, timestamp: Option<Timestamp>) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        let Some(ts) = timestamp else {
+            return false;
+        };
+        self.since.is_none_or(|since| ts >= since) && self.until.is_none_or(|until| ts < until)
+    }
+}
+
+fn parse_time_bound(
+    flag: &'static str,
+    raw: &str,
+    timezone: &ResolvedTimeZone,
+    is_until: bool,
+) -> Result<Timestamp, QueryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(QueryError::InvalidTimeBound {
+            flag,
+            value: raw.to_owned(),
+            detail: "expected YYYY-MM-DD or RFC 3339 timestamp".to_owned(),
+        });
+    }
+    if trimmed.contains(['T', 't', ' ']) {
+        return trimmed.parse::<Timestamp>().map_err(|error| QueryError::InvalidTimeBound {
+            flag,
+            value: raw.to_owned(),
+            detail: error.to_string(),
+        });
+    }
+    let date = trimmed.parse::<Date>().map_err(|error| QueryError::InvalidTimeBound {
+        flag,
+        value: raw.to_owned(),
+        detail: error.to_string(),
+    })?;
+    let boundary_date = if is_until {
+        date.tomorrow().map_err(|error| QueryError::InvalidTimeBound {
+            flag,
+            value: raw.to_owned(),
+            detail: error.to_string(),
+        })?
+    } else {
+        date
+    };
+    let zoned = timezone
+        .zone
+        .to_ambiguous_zoned_datetime(boundary_date.at(0, 0, 0, 0))
+        .compatible()
+        .map_err(|error| QueryError::InvalidTimeBound {
+            flag,
+            value: raw.to_owned(),
+            detail: error.to_string(),
+        })?;
+    Ok(zoned.timestamp())
+}
+
 /// The selection and calendar policy recorded with every report.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct QueryMetadata {
@@ -92,6 +238,18 @@ pub struct QueryMetadata {
     pub scope: String,
     /// Normalized IANA timezone name.
     pub timezone: String,
+    /// Agent filter when `--agent` was specified; empty when every agent is included.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    /// Recorded `--since` bound when specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// Recorded `--until` bound when specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// Active half-open timestamp window `[since, until)`.
+    #[serde(skip)]
+    pub window: TimeWindow,
 }
 
 impl QueryMetadata {
@@ -111,7 +269,32 @@ impl QueryMetadata {
             }
             .to_owned(),
             timezone: timezone.name().to_owned(),
+            agents: Vec::new(),
+            since: None,
+            until: None,
+            window: TimeWindow::default(),
         }
+    }
+
+    /// Attaches an explicit agent filter to this query metadata.
+    #[must_use]
+    pub fn with_agents(mut self, agents: Vec<String>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    /// Attaches an explicit half-open time window and its trimmed user-supplied labels.
+    #[must_use]
+    pub fn with_time_window(
+        mut self,
+        since: Option<String>,
+        until: Option<String>,
+        window: TimeWindow,
+    ) -> Self {
+        self.since = since.map(|value| value.trim().to_owned());
+        self.until = until.map(|value| value.trim().to_owned());
+        self.window = window;
+        self
     }
 }
 
@@ -186,10 +369,27 @@ impl TokenCounts {
             total: measures.total()?,
         })
     }
+
+    pub(crate) fn from_measures_saturating(measures: TokenMeasures) -> Self {
+        let cache_write = measures.cache_write().unwrap_or(Some(u64::MAX));
+        let total = measures.total().unwrap_or(Some(u64::MAX));
+        Self {
+            uncached_input: measures.uncached_input,
+            cache_read: measures.cache_read,
+            cache_write,
+            cache_write_5m: measures.cache_write_5m,
+            cache_write_1h: measures.cache_write_1h,
+            cache_write_unspecified: measures.cache_write_unspecified,
+            output: measures.output,
+            reasoning: measures.reasoning,
+            provider_only: measures.provider_only,
+            total,
+        }
+    }
 }
 
 /// Non-counted usage shown beside, never added to, the main totals.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct SideTotals {
     /// Requests in this side measure.
     pub requests: u64,
@@ -210,8 +410,23 @@ pub struct AggregateTotals {
     pub possible: SideTotals,
 }
 
-/// Coverage counters for a report.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+/// One kind of unobserved coverage gap summed over the selection, with excluded magnitudes.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct GapSummary {
+    /// Stable reason token (for example `unverified-history-boundary`, `unreadable-source`).
+    pub reason: String,
+    /// Number of gap records of this kind.
+    pub count: u64,
+    /// Number of distinct threads affected by gaps of this kind.
+    pub threads: u64,
+    /// Excluded request count known to sit behind gaps of this kind.
+    pub excluded_requests: u64,
+    /// Excluded token measures known to sit behind gaps of this kind; never added to totals.
+    pub excluded_tokens: TokenCounts,
+}
+
+/// Shared coverage block carried by `report`, `daily`, and `sessions`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct CoverageSummary {
     /// Copy observations excluded from totals.
     pub copies_excluded: u64,
@@ -221,6 +436,23 @@ pub struct CoverageSummary {
     pub requests_without_usage: u64,
     /// Whether no known usage is missing or unresolved.
     pub complete: bool,
+    /// Stable reasons why `complete` is `false`; empty when complete.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub partial_reasons: Vec<String>,
+    /// Unobserved coverage gaps grouped by reason, with excluded magnitudes when known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<GapSummary>,
+    /// Unresolved candidate-set members touching the selection; never added to totals.
+    pub unresolved: SideTotals,
+    /// Ambiguous requests partly inside an explicit selection; never added to totals.
+    pub possible: SideTotals,
+    /// Counted requests with no known owner omitted from an explicit selection.
+    #[serde(skip_serializing_if = "is_empty_side_totals")]
+    pub unowned_excluded: SideTotals,
+}
+
+fn is_empty_side_totals(side: &SideTotals) -> bool {
+    side.requests == 0 && side.tokens == TokenCounts::default()
 }
 
 /// One stable diagnostic code with its occurrences summed over the selection.
@@ -234,6 +466,77 @@ pub struct DiagnosticSummary {
     pub detail: String,
 }
 
+/// List-price cost estimate for one row or group, keeping currencies separate.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CostSummary {
+    /// Known list-price totals per uppercase ISO currency code (exact decimal strings).
+    pub known_amounts: BTreeMap<String, Decimal>,
+    /// Known tokens that matched a rate.
+    pub priced_tokens: u64,
+    /// Known tokens without a matching rate; never treated as free.
+    pub unpriced_tokens: u64,
+    /// True when every request in this row/group was fully priced (with or without explicit
+    /// valuation defaults) and had no unpriced tokens or unknown usage.
+    pub complete: bool,
+}
+
+/// Document-level list-price estimate, pricing basis, staleness, and coverage (`uro-7nhm`,
+/// `uro-unf7`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PricingSummary {
+    /// Reviewed price table revision identifier.
+    pub table: String,
+    /// ISO calendar date when the bundled price table was last reviewed.
+    pub reviewed: String,
+    /// Whether the latest dated request in this query is more than 90 days newer than `reviewed`.
+    pub stale: bool,
+    /// Known list-price totals per uppercase ISO currency code (exact decimal strings).
+    pub known_amounts: BTreeMap<String, Decimal>,
+    /// Requests fully priced from recorded pricing context without defaults.
+    pub priced_requests: u64,
+    /// Requests fully priced after applying documented valuation defaults.
+    pub default_assumed_requests: u64,
+    /// Requests with some priced tokens and some unpriced tokens or unknown usage.
+    pub partially_priced_requests: u64,
+    /// Requests with no priced tokens.
+    pub unpriced_requests: u64,
+    /// Requests with unknown native usage quantities.
+    pub unknown_usage_requests: u64,
+    /// Known tokens to which a rate was applied.
+    pub priced_tokens: u64,
+    /// Known tokens without a matching rate; never treated as zero-cost.
+    pub unpriced_tokens: u64,
+    /// Counts of unmatched model components grouped by stable unpriced reason token.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unpriced_reasons: BTreeMap<String, u64>,
+}
+
+impl PricingSummary {
+    /// Whether any counted request or token in this summary lacked full pricing coverage.
+    pub const fn has_unpriced(&self) -> bool {
+        self.unpriced_requests > 0 || self.partially_priced_requests > 0 || self.unpriced_tokens > 0
+    }
+}
+
+/// Cache-request coverage and aggregate cache volume (`uro-381f`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CacheSummary {
+    /// Counted requests with at least one cache-read token.
+    pub requests_with_cache_read: u64,
+    /// Counted requests with at least one cache-write token.
+    pub requests_with_cache_write: u64,
+    /// Counted requests with known cache-read counts (denominator for cache-read rates).
+    pub requests_with_known_cache: u64,
+    /// Counted requests with unknown cache-read counts or missing usage.
+    pub requests_with_unknown_cache: u64,
+    /// Sum of cache-read tokens across requests with known cache counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    /// Sum of inclusive input tokens across requests with known cache counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inclusive_input_tokens: Option<u64>,
+}
+
 /// One grouped report row.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct GroupRow {
@@ -245,6 +548,8 @@ pub struct GroupRow {
     pub requests: RequestCounts,
     /// Counted tokens.
     pub tokens: TokenCounts,
+    /// List-price cost estimate for this group.
+    pub cost: CostSummary,
 }
 
 /// Exact input-size percentiles over counted usage-bearing requests.
@@ -275,6 +580,10 @@ pub struct ReportDocument {
     pub query: QueryMetadata,
     /// Coverage counters.
     pub coverage: CoverageSummary,
+    /// List-price cost estimate and pricing coverage.
+    pub pricing: PricingSummary,
+    /// Cache-request coverage and volume metrics.
+    pub cache: CacheSummary,
     /// One diagnostic row per code, in stable code order.
     pub diagnostics: Vec<DiagnosticSummary>,
     /// Counted and non-additive totals.
@@ -294,6 +603,8 @@ pub struct DailyRow {
     pub requests: RequestCounts,
     /// Counted tokens.
     pub tokens: TokenCounts,
+    /// List-price cost estimate for this calendar date.
+    pub cost: CostSummary,
 }
 
 /// One session row from `sessions`.
@@ -321,6 +632,12 @@ pub struct SessionRow {
     pub requests: RequestCounts,
     /// Counted tokens.
     pub tokens: TokenCounts,
+    /// List-price cost estimate for this session row.
+    pub cost: CostSummary,
+    /// Calendar date, in the report timezone, of the row's earliest dated counted request.
+    /// `None` when none is dated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_date: Option<String>,
     /// Calendar date, in the report timezone, of the row's latest dated counted request:
     /// the last date `daily` would show for these requests. `None` when none is dated.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -328,6 +645,9 @@ pub struct SessionRow {
     /// Counted requests in the row without a timestamp, which `daily` puts in its
     /// unknown-date bucket.
     pub undated_requests: u64,
+    /// Whether this row's own coverage is partial (missing usage, unresolved/possible
+    /// candidates, or a thread-scoped coverage gap).
+    pub partial: bool,
 }
 
 /// Complete `daily` command result.
@@ -337,6 +657,10 @@ pub struct DailyDocument {
     pub schema_version: u8,
     /// Normalized query.
     pub query: QueryMetadata,
+    /// Shared coverage counters, partial reasons, and gaps.
+    pub coverage: CoverageSummary,
+    /// List-price cost estimate and pricing coverage.
+    pub pricing: PricingSummary,
     /// Calendar rows in ascending date order, with the unknown bucket last.
     pub rows: Vec<DailyRow>,
     /// One diagnostic row per code relevant to the selection, in stable code order.
@@ -350,8 +674,12 @@ pub struct SessionsDocument {
     pub schema_version: u8,
     /// Normalized query.
     pub query: QueryMetadata,
+    /// Shared coverage counters, partial reasons, and gaps.
+    pub coverage: CoverageSummary,
+    /// List-price cost estimate and pricing coverage.
+    pub pricing: PricingSummary,
     /// One unowned row per agent that has unowned requests, in agent order, then thread
-    /// rows in analytical-ID order.
+    /// rows ordered newest-last by `(last_date, thread)`.
     pub rows: Vec<SessionRow>,
     /// One diagnostic row per code relevant to the selection, in stable code order.
     pub diagnostics: Vec<DiagnosticSummary>,
@@ -369,10 +697,37 @@ pub enum QueryError {
         #[source]
         source: jiff::Error,
     },
+    /// The `TZ` environment variable was not valid UTF-8.
+    #[error("invalid TZ environment value {name:?}: not valid UTF-8")]
+    InvalidTimeZoneEnv {
+        /// Lossy representation of the environment value.
+        name: String,
+    },
     /// A request or coverage counter overflowed.
     #[error("counter overflow in {0}")]
     CountOverflow(&'static str),
     /// Token aggregation overflowed.
     #[error(transparent)]
     Tokens(#[from] TokenOverflow),
+    /// Pricing arithmetic overflowed.
+    #[error(transparent)]
+    Pricing(#[from] PricingError),
+    /// A `--since` or `--until` bound could not be parsed.
+    #[error("invalid {flag} value {value:?}: {detail}")]
+    InvalidTimeBound {
+        /// CLI flag name (`--since` or `--until`).
+        flag: &'static str,
+        /// Invalid user input.
+        value: String,
+        /// Reason parsing failed.
+        detail: String,
+    },
+    /// `--since` was not strictly before `--until`.
+    #[error("invalid time range: --since {since:?} must be earlier than --until {until:?}")]
+    InvalidTimeRange {
+        /// User `--since` input.
+        since: String,
+        /// User `--until` input.
+        until: String,
+    },
 }

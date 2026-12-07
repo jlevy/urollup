@@ -347,11 +347,11 @@ memory.
 
 ### Process-Wide Admission (uro-6pi8)
 
-**Status:** design accepted (2026-10-09); slices 1 to 4 (budget source, ledger, model
-and harness, and readers and workers) implemented.
+**Status:** design accepted (2026-10-09); slices 1 to 6 (budget source, ledger, model
+and harness, readers and workers, Codex and Claude) implemented.
 The CLI passes one ledger that never refuses bytes, so only the row ceiling refuses; the
-permit, worker slots, the coordinating slot and source rows are charged, and the thread
-rows slices 5 and 6 own are not.
+permit, worker slots, the coordinating slot and source rows are charged for both agents,
+and both adapters charge their decode, construction, reconciliation and commit.
 `F` rests on CI’s Linux intercept and the query constants stay guesses until slice 8.
 [Implementation Notes](#implementation-notes) records choices the slices made where this
 design left room. The maintainer settled the policy [decisions](#decisions) on
@@ -460,13 +460,14 @@ for every count up to a few thousand:
 Claude builds a `quotaLimits` object with a counting visitor that charges each node at
 the costing rule before allocating it, and skips a value that is not an object without
 building anything. A document uses the slot’s 640 KiB allowance while its running cost
-fits it, and the allowance holds any document built from up to 4 KiB of text: the
-densest, one-entry objects nested in each other, costs one B-tree leaf (632 B, 656 B by
-the costing rule) per 5 bytes of text, about 131 ×. Past 640 KiB the visitor takes the
-permit. `quota_limits` then builds a sorted view of the object and re-serializes it as
-`native`; the view is charged first by the B-tree rule for its top-level entries, and
-the text at the length a counting serializer reports, written once into a buffer of
-exactly that capacity.
+fits it, and the allowance holds any 4 KiB object-tree or flat-array document: nested
+one-entry objects cost one B-tree leaf (632 B, 656 B by the costing rule) per 5 bytes of
+text (~131 ×), whereas pathological nested single-element arrays cost ~224 × and take
+the permit past 640 KiB. Past 640 KiB the visitor takes the permit.
+`quota_limits` then builds a sorted view of the object and re-serializes it as `native`;
+the view is charged first by the B-tree rule for its top-level entries, and the text at
+the length a counting serializer reports, written once into a buffer of exactly that
+capacity.
 
 #### Request Structure by Dialect
 
@@ -477,11 +478,11 @@ asserts it.
 
 | Phase | Per request-bearing record | Codex | Claude |
 | --- | --- | --- | --- |
-| Construction | the observation (232 B) at 3 × while `normalize` or `reconcile_input` appends it; for Codex, a parent-totals digest or an own-response entry, whichever is larger (two 16 B hash entries while `counter_totals` builds a parent root’s set); for Claude, owner state (owner and uuid map entries, the eligibility vector and the ambiguity map, 386 B) and the eligibility vector’s stable-sort scratch (16 B per record) | 816 B | 1,098 B |
+| Construction | the observation (232 B) at 3 × while `normalize` or `reconcile_input` appends it; for Codex, a parent-totals digest or an own-response entry, whichever is larger (two 16 B hash entries while `counter_totals` builds a parent root’s set); for Claude, owner state (owner and uuid map entries, the eligibility vector, the ambiguity map, and the `shared_request_ids` map and set) and the eligibility vector’s stable-sort scratch | 816 B | 1,204 B |
 | Grouping | the observation, at its length: Codex’s `normalize` and, from slice 6, Claude’s `reconcile_input` shrink the observation vector before grouping, within the construction charge; per key, a key-graph node (30 B in three vectors at 3 ×, 16 B of slots at 1.5 ×) and one alias; 12 B of grouping order; the request (224 B) × 33/32 as presized; one evidence reference | 670 B, key bound 1 | 996 B, key bound 3 |
 | Finalize | the request at 3 × (vector, sorted copy and shrink in `Requests::from_unsorted`) plus an 8 B permutation, and the canonical-ID map’s entry for each alias (106 B) | 680 B | 892 B |
 | Retained and query | the retained request (224 B and its references) plus the 48 B query reserve | 353 B | 451 B |
-| κ | the largest phase | 816 B | 1,098 B |
+| κ | the largest phase | 816 B | 1,204 B |
 
 The model closes two gaps in today’s admission, which retains but never charges Claude
 `<synthetic>` records without a request ID and Codex session-meta, turn-context,
@@ -1508,17 +1509,248 @@ Choices made while implementing, where this design left room:
     Every fixture ingests on one slot to the same ledger and threads as on eight
     unlimited workers.
 
-- **Left to later slices.** Slices 5 and 6: thread and relationship rows and the
-  session-index reserve (see Workers); the decode charges, which make the reported
-  ingest bound fail rather than report, on corpora where `E` is at least 10 × the slots’
-  Rust-heap term; the construction checkpoint, which first measures
-  `construction_estimate`; the grouping checkpoints before the key graph and at `Order`,
-  which return their refusal through the stage callback, and a check of thread
-  reconciliation’s precondition; and Claude’s thread graph, which uses `with_capacity`
-  and removes entries, so it is charged by capacity and by cumulative inserts.
-  Slice 7: the statistics line from `PhaseEstimate`. Slice 8: per-allocator `F` and `H`,
-  with `F` measured on Linux directly, and the query constants from the calibration
-  matrix.
+- **Codex (slice 5).** The Codex adapter charges every phase of its ingest on the
+  invocation’s ledger; with the CLI’s unlimited ledger, output is unchanged.
+  - **Interns.** `MemoryAdmission::scope(work)` makes the ledger the current thread’s
+    ledger for new process interns while `work` runs, and restores the previous one
+    after, unwinding included.
+    The ledger’s state moved into an `Arc` so that a thread-local can hold it.
+    `intern`, `intern_overflow` and `intern_pricing` charge a new entry until exit
+    through it, under their table’s lock and before they allocate; a refused intern
+    inserts nothing, caches nothing and returns a placeholder (the empty name, empty
+    measures or the default context).
+    Codex scopes each rollout’s decode on its worker and `normalize` on the coordinating
+    thread, which also covers reconciliation’s pricing merge.
+  - **Decode.** Before a record is pushed it is charged `decoded_record` and, when it
+    bears a request, κ; its payloads are the strings and counts it added to its
+    rollout’s tables (3 × each byte, and per new symbol its end offset, link and hash
+    entry), the session metadata it set, its settings snapshot, its turn state
+    (`CODEX_TURN_STATE`), a thread pricing entry, and a distinct rate-limit snapshot’s
+    allocation with one limit row per window.
+    A line’s strings and counts exist once the line is read, so they are charged just
+    after, within the line’s own need.
+    Each structure’s one-time base is charged at its first push
+    (`model::grown_vec_base`).
+  - **One decoding thread** (slice 4’s `sources::parallel`). With one thread,
+    `run_in_parallel` pushes each result into a vector that doubles as results arrive,
+    as a worker’s `done` vector does, instead of an exact-size `collect` that allocated
+    every source’s result slot before the first source was read and charged.
+    `join_copies`, charged per source as it finishes, covers the vector.
+    PROVENANCE.md records the change to this ported file.
+  - **Thread rows** (`normalized_rows`), charged to `Sources` before the worker returns
+    a rollout: its thread’s row as `normalize` builds it, sized from its strings without
+    building it (`thread_row_heap`, which a test checks against the built row’s deep
+    size), its relationship, the session-index reserve (the session entry, the thread’s
+    copy, this rollout’s and its evidence source’s paths, the relationship’s copy),
+    `normalize`’s per-thread map entries and the orphan diagnostic, and the rollout’s
+    share of the source table, the duplicate-location index and its snapshot’s
+    diagnostics and gap.
+    A thread several rollouts record is charged per rollout.
+  - **Observation.** A rollout observed on its worker charges its thread name, its own
+    observation vectors (`source_observations`) and `charges::OBSERVE_BASES`: the
+    per-rollout maps’ and vectors’ bases and one observation’s transient key derivation.
+    Observation then charges each diagnostic where it pushes it (the copied-history
+    diagnostic before its evidence is collected, at one reference per record), each new
+    limit stream’s entry with its key’s copy of the limit name, and any limit row beyond
+    those decode charged per snapshot: a snapshot shared across an owner change emits
+    rows again. A waiting rollout observed in `normalize` charges the same pushes there.
+  - **Construction.** After workers join, the construction checkpoint replaces decode’s
+    charges, its slots and the permit’s charge with `construction_estimate` over the
+    waiting rollouts’ records, request-bearing records, turn contexts, largest slot
+    count, limit rows and payloads, and the observed rollouts’ built state, plus what
+    those counts do not cover, held once: each rollout’s thread rows as charged, the
+    waiting rollouts’ pricing entries and settings snapshots, one waiting rollout’s
+    observation bases, the bases of `normalize`’s own maps and vectors
+    (`charges::NORMALIZE_BASES`), the manifest and the rollout vector.
+    It also replaces the charge for shared versions, since the source rows are built
+    only after reconciliation.
+    `ConstructionCounts::metadata` stays zero for Codex, whose own terms replace it:
+    `normalize` appends each worker-observed rollout’s diagnostics and gaps to its own
+    vectors, which double while the rollout’s are live, so they are held at 3 × their
+    rows (their heap moves with the rows).
+    `normalize` now frees its per-thread maps before reconciliation, which changes no
+    output, so only the input, the manifest and the dialect versions stay through it.
+  - **Reconciliation** runs through `Decoding::reconcile`, whose stage callback
+    checkpoints at `Start` (grouping, before the key graph), at `Order` (with the
+    largest linked set) and at `Released` (finalize, plus the source rows built after
+    it, each with its copies of its manifest entry and of its source ID’s version, so
+    sources sharing an ID are counted there: `source_rows_after`), each estimate plus
+    what the adapter holds beside the input.
+    A new `ReconcileStage::Pushed { component, bytes, kept }` reports what grouping and
+    finalize push that counts cannot predict: the diagnostics reconciliation raises, a
+    split key’s candidate structures, an ambiguous request’s owners, and the request
+    vector’s growth past its presized capacity.
+    The request vector’s growth past its presized capacity is reported before the part
+    that needs it is pushed, so it is charged before the vector reallocates.
+    A group’s other pushes, its diagnostics, candidate structures and ambiguous owners,
+    are reported once its requests are built, before the next group, so live heap can
+    pass their charge by at most one group’s pushes; `kept` pushes stay until the ledger
+    is finalized, so later checkpoints carry them.
+    A refusal returns the new `ReconcileError::Admission`, which `AdapterError` converts
+    to the capacity error.
+    `ReconcileCounts::of` moved from the harness into the model.
+    A debug assertion checks thread reconciliation’s precondition, each thread once and
+    without aliases.
+  - **Commit.** `Decoding::commit` holds `Retained::of(agent, ingested)`: the result’s
+    deep size, `QUERY_RESERVE` per request, and an index reserve bounding what
+    `SessionIndex::add` keeps: per thread its session entry and copy and, unless it is
+    an inline sidechain, each source its evidence cites at the costliest source’s paths;
+    per Codex rollout its own paths, which its locator thread matches; and each
+    relationship’s copy at 4 × its row plus its heap.
+    Slice 7’s session-index checkpoint replaces the reserve.
+  - **Harness.** `MemoryAdmission::with_heap_mirror` stores every new `E`, and the
+    phase, in a `HeapMirror` the counting allocator reads; both are hidden harness
+    hooks. The harness ingests every Codex fixture and generated home under an unlimited
+    ledger with `b` = 0 and the discovery held (`codex_rollout::discovery_heap`, which
+    includes the thread-ID map built from the locators), and fails when live heap above
+    the level before discovery passes `E` at any allocation, plus, while workers decode,
+    the slots’ Rust heap; 1 KiB covers the ledger’s own copy of its holds at each
+    transition. It reports each phase’s closest approach, the least `E` exceeded live
+    heap by. Round-1 review A of PR #40 found the fixtures and the homes of up to 9
+    rollouts too small for the bound to see a missing charge, and two real excesses (the
+    one-thread read and the destination copies above), so five generated homes now make
+    one family of charges dominant, each with a largest `E` of at least 10 × the slot
+    term at one worker (33–102 ×): 2,000 small rollouts with two token counts and with
+    none, 4 worker-observed rollouts with 2,000 estimate diagnostics each, 4 rollouts of
+    500 turns with 2,048 B model names and turn IDs, and 4 rollouts of 2,000 usage-free
+    snapshots. Everything passes at one and eight workers.
+    Restoring the presized one-thread `collect` fails the decode bound on the small
+    rollouts by 1,254,243 B, and dropping the destination copies fails the later bound
+    on the estimates by 103,211 B.
+  - **Mutations.** Each of the review’s single-family drops was rerun against the
+    harness and the admission tests.
+    The harness fails without decode’s payloads (by 4,449,913 B on the long strings) and
+    without the thread rows held at construction (2,550,639 B on the small rollouts).
+    The decode pins below fail without decode’s thread rows, its observation charge, its
+    limit rows, observation’s diagnostic charges or its extra limit rows; the
+    decode-dominance test also fails without the payloads, the thread rows, the
+    observation charge or the limit rows.
+    A unit test fails when `Decoding::reconcile` charges no push.
+    Two remain undetected, covered by slack: reconciliation’s `held` (the manifest and
+    versions beside the input; 2,288,016 B of manifest on the 2,000 small rollouts,
+    against a grouping closest approach of 7,036,624 B) and `after` (the source rows
+    built at finalize; 2,464,016 B against 10,187,104 B). Both phases’ estimates charge
+    threads, relationships and the source table at 3 × for thread reconciliation, which
+    these corpora never use in full.
+  - **Tests.** A committed Codex ingest holds exactly its `Retained` total with no
+    discovery hold or slot left.
+    At the threshold `T` computed from a successful run’s largest heap term the ledger
+    is the unlimited one’s, and `T` − 1 refuses while decoding with one identical error
+    at one and eight workers, in this process and in fresh processes of the test binary,
+    whose intern tables start cold.
+    A 4 KiB slot gives eight slots at both budgets, so eight threads decode, charge and
+    intern concurrently (`Decoding::threads`), on 16 rollouts of usage records whose
+    largest `E` falls in decode.
+    A budget of one real slot and the work order refuses while reading, with no
+    estimate. Decode pins: after an unlimited ingest of every Codex fixture and four
+    generated homes, `Records` equals each decoded record and its vector’s base, `Kappa`
+    covers κ per observation and, where workers observe every rollout, more, `Limits`
+    covers a row per limit observation, `Payloads` covers each estimate diagnostic, and
+    `Sources` covers the retained threads and relationships beyond the manifest and
+    source rows. Decode dominance: with no slot charge, plain homes refuse one byte below
+    their threshold while decoding.
+    In fresh processes, the bytes the name, overflow and pricing tables gain equal what
+    the ledger charges to `Interns`, at one and eight workers, so an unscoped intern
+    fails a test. The index reserve covers the session index built from each Codex
+    fixture and two generated homes.
+    A history with a new snapshot on every count and a model per turn refuses at the
+    budget its plain twin needs, whose row-shell count admits every request, and padding
+    skipped content changes no charge.
+    The CLI stays unlimited until slice 7, which moves the threshold tests to the
+    binary.
+
+- **Claude (slice 6).** The Claude adapter charges every phase of its ingest on the
+  invocation’s ledger; with the CLI’s unlimited ledger, output is unchanged.
+  - **Interns.** Each transcript’s decode is scoped to the ledger on its worker
+    (`MemoryAdmission::scope`), and the merge, observation building and reconciliation
+    on the coordinating thread, so new process interns are charged as for Codex.
+  - **Decode.** Before a usage line’s record is built it is charged `decoded_record`
+    (with the record vector’s base at the first) and, for a request record, κ; its
+    extras (`extras_cost`: the box, the advisors and their model names, a `quotaLimits`
+    object’s sorted view, native text and limit name, and a usage-limit message), its
+    tool uses at 3 × with the vector’s base at the first, its evidence in its thread’s
+    row, a fork relationship when it replays a record under another session, and one
+    limit row per limit it reports.
+    What a line adds to its transcript’s tables exists once the line is read, so it is
+    charged just after, within the line’s own need, for skipped lines too: each new
+    string’s shared text and its slots in this table, the merged table and the merge’s
+    remapping (`charges::SYMBOL`), the dialect version’s copy, and each run of sidechain
+    records. The transcript’s string table and its path’s strings are charged before the
+    read, and a subagent sidecar’s kept agent type after it.
+  - **`quotaLimits`.** The body pass builds the object through `line::QuotaCost`, a
+    counting visitor that charges each node before allocating it: an object’s B-tree
+    entry and first node, an array element at 3 × a value with the array’s base, and
+    each key and string at its allocation.
+    Within 640 KiB the worker slot holds the running cost; past it the visitor takes
+    `admission.large_record(cost)`, re-entrant with the line buffer’s share, and raises
+    it as the cost grows, until the line’s body is dropped.
+    A refusal fails the parse and stops the decode, so it is a capacity error rather
+    than a malformed line.
+    A value that is not an object is read as a document reads it and builds nothing.
+    A repeated key frees its earlier object before the next is built; the earlier cost
+    stays charged. `quota_limits` now writes the native text once into a buffer of the
+    length a counting serializer reports (`native_length`), which changes no output.
+  - **Thread rows** (`transcript_rows`), charged to `Sources` before the worker returns
+    a transcript: for each native thread it names (its own, each record’s, the main
+    thread of each session its records name, and each inline thread) the row
+    `thread_graph` builds (now `native_thread_row`, built on the worker to size it, with
+    the transcript’s longest project) and the session index’s copy, the entries
+    `thread_graph` and the index hold for it (`charges::THREAD_ENTRIES`) and the
+    transcript’s paths twice; two relationships per sidechain run and one spawn
+    relationship plus unspawned-fallback entries (`charges::UNSPAWNED_SUBAGENT`) per
+    distinct subagent thread the transcript names, with its sidecar’s entries
+    (`charges::SIDECAR`, including `corpus.subagent_meta` and sort scratch); and the
+    transcript’s evidence, version entry, source-table share, sort scratch, and the gap
+    and loss summary its snapshot can raise.
+    A thread several transcripts name is charged per transcript, so `thread_graph`’s
+    presized maps and the entries it removes are covered by cumulative inserts.
+    Round 1 review (PR #41) also tightened `QuotaValue::visit_seq` so empty arrays and
+    trailing `None` probes charge nothing, charged `charge_line` on body parse failure
+    after a valid head, and added Claude decode pins, decode-dominance, multi-session
+    subagent, 4 KiB array-allowance, and 8-worker combined-refusal tests.
+  - **Construction.** After workers join, the construction checkpoint replaces decode’s
+    charges, slots and permit with `construction_estimate` over the decoded records,
+    request records, limit rows and the payloads the transcripts own (string tables,
+    tool uses, facts, extras and sidecars), plus, held once, each transcript’s rows as
+    decode charged them, each advisor record’s per-model usage list, the merge’s vectors
+    and largest remapping, `charges::CONSTRUCTION_BASES`, one key derivation and the
+    manifest. The merge charges each record that reports a spawning tool use where it
+    pushes it; `reconcile_input` charges the cache-breakdown diagnostics and the
+    ambiguity diagnostics’ evidence and maps where it pushes them, and shrinks the
+    observation vector before grouping, which changes no output.
+  - **Reconciliation and commit** go through `Decoding::reconcile` and
+    `Decoding::commit` as for Codex, with the manifest and the dialect versions held
+    beside the input, the source rows built from them at finalize, and the diagnostics
+    sort’s scratch charged before it is allocated.
+  - **Harness.** The harness ingests every Claude fixture and generated project (up to 8
+    sessions of 600 records, with block records, progress copies that replay the session
+    before, two models and distinct quota snapshots, plain and padded) under the decode
+    bound at one and eight workers, and a generated Codex home and Claude project on one
+    ledger, Claude second.
+    All pass; on 8 sessions of 600 records the peak is 40% of the largest `E`.
+    `quotaLimits` documents measure 72–80% of the visitor’s cost, and the densest 4 KiB
+    document costs 292,608 B by the visitor, within the 640 KiB allowance.
+    Removing the decode charges for records and κ fails the decode bound, removing the
+    construction checkpoint’s held terms fails the later bound on three fixtures, and
+    halving the visitor’s cost fails the document check.
+    κ alone, at decode or in the construction estimate, is not necessary on these
+    corpora: decode’s κ covers the record, and construction frees records as it builds
+    observations.
+  - **Tests.** A committed Claude ingest holds exactly its `Retained` total, releases
+    its discovery hold and charges every component; thresholds are exact and identical
+    at one and eight workers, in process and in fresh processes; cold process interns
+    are charged exactly at one and eight workers; a dense project refuses at the budget
+    its plain twin needs, whose row-shell count admits every request, and padding
+    changes no charge; a Codex home and a Claude project that each fit a budget alone
+    refuse it together during the Claude ingest on one and eight threads; and a
+    `quotaLimits` object past the allowance takes the permit while an array of the same
+    size builds nothing.
+
+- **Left to later slices.** Slice 7: the statistics line from `PhaseEstimate`, the
+  discovery and coordinating holds (`COORDINATING_CACHES`, `uro-2hzh`), and the
+  session-index checkpoint, which replaces the index reserve.
+  Slice 8: per-allocator `F` and `H`, with `F` measured on Linux directly, and the query
+  constants from the calibration matrix.
 
 ### Parallelism and Determinism
 

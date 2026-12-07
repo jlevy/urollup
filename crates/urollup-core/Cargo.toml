@@ -22,8 +22,8 @@ path = "src/lib.rs"
 # (`make dependency-guard`) fails if one appears in this crate's tree.
 [dependencies]
 # Pure-Rust inflate (miniz_oxide) for `.jsonl.gz` sources; no C backend.
-flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
-jiff = { version = "0.2.35", default-features = false, features = [
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+jiff = { version = "1.0.2", default-features = false, features = [
   "std",
   "tz-fat",
   "tz-system",
@@ -31,11 +31,15 @@ jiff = { version = "0.2.35", default-features = false, features = [
   "tzdb-zoneinfo",
 ] }
 memchr = "2.8.3"
+# Bundled SQLite, compiled from C with `cc`, for read-only Gemini Antigravity
+# `conversation_summaries.db` workspace and subagent hierarchy enrichment
+# (SUPPLY-CHAIN-SECURITY.md, Antigravity Metadata Reader).
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 sha2 = "0.11.0"
-thiserror = "2.0.20"
-zstd = { version = "0.14.3", default-features = false }
+thiserror = "2.0.21"
+zstd = { version = "0.14.4", default-features = false }
 
 [lints]
 workspace = true
@@ -47,6 +51,6 @@ name = "memory_model"
 harness = false
 
 [dev-dependencies]
-insta = { version = "1.48.0", default-features = false, features = ["yaml"] }
+insta = { version = "1.49.0", default-features = false, features = ["yaml"] }
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"

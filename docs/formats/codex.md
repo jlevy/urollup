@@ -90,7 +90,8 @@ The pricing context of a turn is the provider and selected tier its thread had w
   ([`mod.rs:3533-3549`](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/core/src/session/mod.rs#L3533-L3549)),
   and leaves future thread settings unchanged on a turn-scoped update
   ([`step_activation.rs:338-343`](https://github.com/openai/codex/blob/6b9826e3aa83b1a5947db50f4332cb9c65f1b340/codex-rs/core/src/session/step_activation.rs#L338-L343)).
-  How a rate match treats that basis is decided under `uro-wuby`.
+  List-price valuation matches against that recorded tier while labeling
+  `TierBasis::ThreadSetting` requests as default-assumed (`service_tier`).
 
 Tier comes from recorded events, never the user’s configuration, and an unknown tier
 string is kept as recorded, never mapped to standard.
@@ -169,6 +170,13 @@ unkeyed copy.
 Legacy inference without an ordinal boundary uses foreign headers, settings
 and known turn identities; see
 [design §3.4](../urollup-design.md#34-dialect-reconciliation-rules).
+An unnamed `thread_settings_applied` event inside a copied prefix stays foreign when
+subsequent turns still belong to the copied parent, rather than ending the prefix early.
+When a legacy foreign prefix has no explicit ending boundary and later turns lack a
+verifiable `turn_id` or parent evidence, steps past the copied baseline are excluded
+with `codex-history-boundary-unverified` rather than silently dropped as copies.
+Repeated revisions of the same Codex response with differing usage keep the latest
+revision and emit `revision-disagreement`.
 
 | Native usage field | Normalized meaning |
 | --- | --- |

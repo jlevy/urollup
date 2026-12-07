@@ -5,6 +5,7 @@ path:
 env:
   CLAUDE_CONFIG_DIR: .
   CODEX_HOME: $GOLDEN_EMPTY_ROOT
+  ANTIGRAVITY_APP_DATA_DIR: $GOLDEN_EMPTY_ROOT
   PI_CODING_AGENT_SESSION_DIR: $GOLDEN_EMPTY_ROOT/sessions
 ---
 # Exact Selection over a Copied Subagent
@@ -26,9 +27,21 @@ $ urollup sessions --session 00000000-0000-4000-8000-001800000001 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-5j1sbk2y2typqdg54bfwx47x4z | claude | project | 2 | 3,202 | 110 | 3,312
-thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
+00000000…0001                claude  project  2026-09-06  2026-09-06         2   3,312  $0.0047
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (2)                                                                    4   5,192  $0.0063
+
+COST (list-price estimate)
+Estimate  $0.0063
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  4 default-assumed  0 partial  0 unpriced  (5,192 priced / 0 unpriced tokens)
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -42,9 +55,21 @@ $ urollup sessions --session 00000000-0000-4000-8000-001800000002 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-14m8m1hawwrznm6yx254p3ccja | claude | project | 1 | 609 | 33 | 642
-thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0002/a0000000…0002  claude  project  2026-09-06  2026-09-06         1     642  $0.0009
+00000000…0002                claude  project  2026-09-06  2026-09-06         2   4,160  $0.0038
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (2)                                                                    3   4,802  $0.0048
+
+COST (list-price estimate)
+Estimate  $0.0048
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (4,802 priced / 0 unpriced tokens)
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -58,8 +83,20 @@ $ urollup sessions --session projects/-Users-example-project/00000000-0000-4000-
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (1)                                                                    2   1,880  $0.0017
+
+COST (list-price estimate)
+Estimate  $0.0017
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (1,880 priced / 0 unpriced tokens)
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 

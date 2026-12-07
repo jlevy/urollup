@@ -24,6 +24,12 @@ use std::num::NonZeroU16;
 use std::sync::atomic::{self, AtomicU64};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+/// Maximum plausible token count for any single field of one request observation (2^53).
+///
+/// Values above this bound cannot arise from real model usage and would risk `u64`
+/// aggregation overflow (`uro-3vde`); adapters exclude them as inconsistent-usage gaps.
+pub const MAX_PLAUSIBLE_TOKENS: u64 = 1_u64 << 53;
+
 /// Disjoint token categories. `None` means the source does not report the category.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TokenMeasures {
@@ -74,6 +80,37 @@ impl TokenMeasures {
             reasoning: fields[6],
             provider_only: fields[7],
         }
+    }
+
+    /// Whether every present token count is within [`MAX_PLAUSIBLE_TOKENS`].
+    pub const fn is_plausible(&self) -> bool {
+        let fields = self.fields();
+        let mut index = 0;
+        while index < fields.len() {
+            if let Some(value) = fields[index]
+                && value > MAX_PLAUSIBLE_TOKENS
+            {
+                return false;
+            }
+            index = index.saturating_add(1);
+        }
+        true
+    }
+
+    /// Category-wise saturating sum for non-additive diagnostic/gap display magnitudes.
+    #[must_use]
+    pub fn saturating_add(&self, other: &Self) -> Self {
+        let mut out = [None; 8];
+        for (slot, (left, right)) in
+            out.iter_mut().zip(self.fields().into_iter().zip(other.fields()))
+        {
+            *slot = match (left, right) {
+                (None, None) => None,
+                (Some(value), None) | (None, Some(value)) => Some(value),
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+            };
+        }
+        Self::from_fields(out)
     }
 }
 
@@ -155,26 +192,29 @@ fn fields_from(values: [u64; 8], present: u16) -> [Option<u64>; 8] {
     fields
 }
 
-fn intern_overflow(row: OverflowRow) -> u32 {
+/// The index of `row`'s pattern, or `None` when admission refuses a new one, which is then
+/// not stored (`ledger::admission`).
+fn intern_overflow(row: OverflowRow) -> Option<u32> {
     let mut index = OVERFLOW
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(id) = index.get(&row) {
-        return *id;
+        return Some(*id);
     }
     let mut rows = OVERFLOW_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
     let id = u32::try_from(rows.len()).expect("fewer than 2^32 overflow measure patterns");
     // The first pattern also pays the tables' one-time base.
     let base =
         if rows.is_empty() { crate::ledger::admission::model::OVERFLOW_TABLE_BASE } else { 0 };
-    OVERFLOW_BYTES.fetch_add(
-        crate::ledger::admission::model::overflow_intern().saturating_add(base),
-        atomic::Ordering::Relaxed,
-    );
+    let charge = crate::ledger::admission::model::overflow_intern().saturating_add(base);
+    if !crate::ledger::admission::charge_intern(charge) {
+        return None;
+    }
+    OVERFLOW_BYTES.fetch_add(charge, atomic::Ordering::Relaxed);
     rows.push(row);
     index.insert(row, id);
-    id
+    Some(id)
 }
 
 impl Default for Measures {
@@ -198,7 +238,11 @@ impl From<TokenMeasures> for Measures {
             }
         }
         if overflow {
-            let id = intern_overflow(OverflowRow { values, present });
+            // A pattern admission refused is never stored; the empty measures stand in
+            // for it, and the stopped invocation never uses them.
+            let Some(id) = intern_overflow(OverflowRow { values, present }) else {
+                return Self::default();
+            };
             let mut compact = [0_u32; 8];
             compact[0] = id;
             return Self {

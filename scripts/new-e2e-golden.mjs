@@ -44,9 +44,16 @@ export function renderGolden(config, caseId, roots) {
   const env = [
     `  CLAUDE_CONFIG_DIR: ${roots.claude ? "." : "$GOLDEN_EMPTY_ROOT"}`,
     `  CODEX_HOME: ${roots.codex ? "." : "$GOLDEN_EMPTY_ROOT"}`,
+    `  ANTIGRAVITY_APP_DATA_DIR: ${roots.antigravity ? "." : "$GOLDEN_EMPTY_ROOT"}`,
     "  PI_CODING_AGENT_SESSION_DIR: $GOLDEN_EMPTY_ROOT/sessions",
   ];
-  const variable = [roots.claude && "`CLAUDE_CONFIG_DIR`", roots.codex && "`CODEX_HOME`"].filter(Boolean).join(" and ");
+  const variable = [
+    roots.claude && "`CLAUDE_CONFIG_DIR`",
+    roots.codex && "`CODEX_HOME`",
+    roots.antigravity && "`ANTIGRAVITY_APP_DATA_DIR`",
+  ]
+    .filter(Boolean)
+    .join(" and ");
   const blocks = VIEWS.flatMap(([title, args]) => [`## ${title}`, "", "```console", `$ urollup ${args}`, "???", "```", ""]);
   return [
     "---",
@@ -82,8 +89,8 @@ function main() {
     throw new Error(`${config.fixturesRoot}/${caseId} is not a fixture case (no expected.json)`);
   }
   const roots = inferRoots(caseDir);
-  if (!roots.claude && !roots.codex) {
-    throw new Error(`${config.fixturesRoot}/${caseId} has neither projects/ nor sessions/ or archived_sessions/`);
+  if (!roots.claude && !roots.codex && !roots.antigravity) {
+    throw new Error(`${config.fixturesRoot}/${caseId} has neither projects/, sessions/, archived_sessions/ nor brain/`);
   }
   const target = path.join(ROOT, ...goldenPath(config, caseId).split("/"));
   if (existsSync(target)) {

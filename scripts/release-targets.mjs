@@ -16,8 +16,8 @@ export const PRODUCT = "urollup";
  * them so they are genuine manylinux_2_17 builds rather than relabeled host binaries.
  */
 export const MANYLINUX_IMAGES = {
-  x86_64: "quay.io/pypa/manylinux2014_x86_64@sha256:6f74cabeac2432570aa4bfdb29f7c1f30313d4d6654d764c44e574b6ffdd4ed5",
-  aarch64: "quay.io/pypa/manylinux2014_aarch64@sha256:d36e257b4f7b1130a1442a5cd28022307645a92b8093ab65543205426354cfd2",
+  x86_64: "quay.io/pypa/manylinux2014_x86_64@sha256:8a79ff36ce155d8f242dc8013d73c5e8bbe937defb15de7d7afb342c1ab537f4",
+  aarch64: "quay.io/pypa/manylinux2014_aarch64@sha256:382236bfd11d86894d9792a6fa5286190b8dd3d075a7032284e123c288711e4f",
 };
 
 /**

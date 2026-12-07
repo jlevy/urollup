@@ -1,9 +1,8 @@
 //! The admission model-bound harness (scalable-ingestion plan, "Admission Tests"): a
 //! counting global allocator measures live Rust heap and compares it with the cost model
-//! of `ledger::admission::model`.
+//! of `ledger::admission::model`, and with the ledger of an ingest that charges it.
 //!
-//! Admission is not wired into ingestion yet, so this binary checks every term it can
-//! measure from outside ingestion, each against the structure it models:
+//! It checks every term against the structure it models:
 //!
 //! - **Primitives:** vectors, hash maps (inserted, presized and churned), B-trees
 //!   (inserted and collected), stable sorts and `Arc` text, at every count up to a few
@@ -14,13 +13,25 @@
 //!   and pricing tables' first nodes, a thread's name and pricing caches, and cold name,
 //!   overflow and pricing-context interning.
 //! - **Reconciliation:** tight synthetic inputs, one per term, measured between the
-//!   [`ReconcileStage`]s where slice 5's checkpoints run, and the whole run against the
+//!   [`ReconcileStage`]s where the adapters' checkpoints run, and the whole run against the
 //!   larger phase estimate by component. Live heap is tracked at every allocation against
 //!   each checkpoint's `E`: grouping without a group's scratch from the start, with the
-//!   largest linked set's from `Order`, then finalize.
+//!   largest linked set's from `Order`, then finalize; and the pushes reconciliation
+//!   reports cover what it pushed.
+//! - **Ingests:** each adapter ingests every fixture and generated corpora, and both agents
+//!   ingest generated corpora one after the other, at one and eight workers, under a ledger
+//!   whose `E` the allocator compares with live heap at every allocation, from before
+//!   discovery to the commit: live heap must stay within `E`, plus the Rust heap of the
+//!   slots in use while workers decode (read buffers, retained lines, join vectors, caches
+//!   and decoder state; thread stacks, zstd's C state and the unused line allowance are left
+//!   out). The largest generated corpora make `E` at least ten times that slot term on one
+//!   worker.
+//! - **`quotaLimits` documents:** Claude's counting visitor's cost covers the heap of each
+//!   document it builds, and the densest document of 4 KiB of text fits the slot's
+//!   allowance.
 //! - **Retained state:** each ingest's ledger, discovery and the session index against
-//!   their deep sizes, on every fixture and on generated corpora at one and eight workers,
-//!   and the caches a fresh thread that coordinates the ingest keeps afterwards.
+//!   their deep sizes, and the caches a fresh thread that coordinates the ingest keeps
+//!   afterwards.
 //! - **Query and slots:** query documents and their rendering, each decoder's heap, a long
 //!   line's scan, and zstd's context and stream.
 //! - **Readers:** lines of 3.9 MiB and 63 MiB parsed by `validate_record` and both
@@ -30,9 +41,7 @@
 //!
 //! Each check names its terms. A check fails when measured heap exceeds their sum, and the
 //! harness fails unless every term is necessary somewhere: dropping it would make some
-//! check fail. It also reports, without failing, each ingest's peak beside the forward
-//! estimate it can compute after the fact; that bound fails once slices 5 and 6 charge
-//! decode.
+//! check fail.
 //!
 //! It runs without the libtest harness, single-threaded apart from the workers it starts,
 //! so no other test's allocations reach the counters; it honors `--list`, name filters,
@@ -48,17 +57,17 @@ use std::mem::discriminant;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::json;
-use urollup_core::adapters::{Ingested, claude_project, codex_rollout};
-use urollup_core::ledger::admission::MemoryAdmission;
+use urollup_core::adapters::{Decoding, Ingested, claude_project, codex_rollout};
 use urollup_core::ledger::admission::deep_size::DeepSize;
 use urollup_core::ledger::admission::model::{
     self, PhaseEstimate, ReconcileCounts, allocation, btree_collected, btree_entry, btree_map,
     btree_node, grown_vec, hash_base, hash_churned, hash_entry, hash_table, hash_with_capacity,
-    sizes, sort_scratch,
+    sort_scratch,
 };
+use urollup_core::ledger::admission::{HeapMirror, Hold, MemoryAdmission};
 use urollup_core::ledger::capacity::ObservationCapacity;
 use urollup_core::ledger::diagnostics::{Diagnostic, DiagnosticCode, compact};
 use urollup_core::ledger::entities::{
@@ -86,7 +95,7 @@ use urollup_core::sources::manifest::Representation;
 use urollup_core::sources::reader::{
     LogicalSource, ReadOptions, RecordDisposition, SourceSpec, decode, read_source,
 };
-use urollup_core::sources::roots::discover;
+use urollup_core::sources::roots::{Discovery, discover};
 
 /// Live heap by the costing rule, and its peak since the last reset.
 static LIVE: AtomicU64 = AtomicU64::new(0);
@@ -112,6 +121,21 @@ fn cost(size: usize) -> u64 {
     allocation(size as u64)
 }
 
+/// The ledger of the ingest being tracked, mirrored at every change of `E`.
+static MIRROR: HeapMirror = HeapMirror::new();
+/// Whether an ingest is tracked: live heap above `LEDGER_BASE` is compared with the
+/// mirrored `E`, plus `SLOT_TERM` while its workers decode, at every allocation, and the
+/// most it passes them by is kept, apart for decode and for the phases after it.
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static LEDGER_BASE: AtomicU64 = AtomicU64::new(0);
+static SLOT_TERM: AtomicU64 = AtomicU64::new(0);
+static DECODE_EXCESS: AtomicU64 = AtomicU64::new(0);
+static LATER_EXCESS: AtomicU64 = AtomicU64::new(0);
+/// The least that `E` exceeded live heap by at any allocation of a tracked ingest, per
+/// phase the mirror reports (`HeapMirror::PHASES`): how much a charge that phase holds
+/// must exceed for dropping it to fail the bound.
+static PHASE_MARGIN: [AtomicU64; 8] = [const { AtomicU64::new(u64::MAX) }; 8];
+
 fn grow(size: usize) {
     REQUESTED.fetch_add(size as u64, Ordering::Relaxed);
     let live = LIVE.fetch_add(cost(size), Ordering::Relaxed) + cost(size);
@@ -119,6 +143,17 @@ fn grow(size: usize) {
     let limit = LIMIT.load(Ordering::Relaxed);
     if live > limit {
         EXCESS.fetch_max(live - limit, Ordering::Relaxed);
+    }
+    if TRACKING.load(Ordering::Relaxed) {
+        let decoding = MIRROR.decoding();
+        let slots = if decoding { SLOT_TERM.load(Ordering::Relaxed) } else { 0 };
+        let limit = LEDGER_BASE.load(Ordering::Relaxed) + MIRROR.heap() + slots;
+        if live > limit {
+            let excess = if decoding { &DECODE_EXCESS } else { &LATER_EXCESS };
+            excess.fetch_max(live - limit, Ordering::Relaxed);
+        } else if let Some(margin) = PHASE_MARGIN.get(MIRROR.phase()) {
+            margin.fetch_min(limit - live, Ordering::Relaxed);
+        }
     }
     if large(size) {
         let large = LARGE_LIVE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -343,6 +378,9 @@ fn workers(count: usize) -> NonZeroUsize {
 fn roots(agent: Agent, root: &Path) -> Vec<PathBuf> {
     match agent {
         Agent::Codex => codex_rollout::rollout_roots(&[root.to_owned()]),
+        Agent::Antigravity => {
+            urollup_core::adapters::antigravity::transcript_roots(&[root.to_owned()])
+        }
         Agent::Claude | Agent::Pi => vec![root.to_owned()],
     }
 }
@@ -356,9 +394,120 @@ fn ingest(agent: Agent, root: &Path, count: usize) -> Ingested {
         Agent::Codex => {
             codex_rollout::ingest_discovery_with_workers(discovery, true, workers(count))
         }
+        Agent::Antigravity => {
+            let discovery = urollup_core::adapters::antigravity::filter_discovery(discovery);
+            let admission = MemoryAdmission::unlimited();
+            let slot = urollup_core::adapters::worker_slot(&[&discovery]);
+            urollup_core::adapters::antigravity::ingest_discovery_with_admission(
+                discovery,
+                &[root.to_owned()],
+                true,
+                &Decoding { admission: &admission, workers: workers(count), slot },
+            )
+        }
         Agent::Pi => unreachable!("Pi has no adapter"),
     }
     .expect("the corpus ingests")
+}
+
+/// An ingest under a ledger the allocator tracks, and the most live heap passed `E`.
+struct Tracked {
+    ingested: Ingested,
+    /// While workers decode, above `E` plus the slots' Rust heap.
+    decode_excess: u64,
+    /// From the construction checkpoint to the commit, above `E`.
+    later_excess: u64,
+    /// The least `E` exceeded live heap by in each phase, by name.
+    margins: Vec<(&'static str, u64)>,
+    /// The largest `E`.
+    largest: u64,
+    /// The slots' Rust heap.
+    slot_term: u64,
+}
+
+/// The Rust heap of one worker slot (scalable-ingestion plan, "Admission Tests"): its
+/// read buffer and boxed reader, its retained line, its join `done` vector, its name and
+/// pricing caches, and gzip's state or zstd's input buffer when discovery found such a
+/// source. Thread stacks, zstd's C state and the unused line allowance are left out.
+fn slot_heap(discovery: &Discovery) -> u64 {
+    let has = |representation: Representation| {
+        discovery
+            .sources
+            .iter()
+            .any(|source| source.files.files().any(|(_, held)| held == representation))
+    };
+    allocation(model::READ_BUFFER)
+        + allocation(model::READER_STATE)
+        + allocation(ReadOptions::RETAINED_LINE_CAPACITY as u64)
+        + model::JOIN_DONE
+        + model::NAME_CACHE
+        + model::PRICING_CACHE
+        + if has(Representation::Gzip) { model::GZIP_DECODER } else { 0 }
+        + if has(Representation::Zstd) { allocation(model::ZSTD_INPUT_BUFFER) } else { 0 }
+}
+
+/// The ledger's own copy of its holds, which each transition makes: one B-tree node,
+/// part of the baseline rather than of `E`.
+const LEDGER_HOLDS: u64 = 1024;
+
+/// Discovers and ingests `roots` on `count` workers under a ledger whose `E` the
+/// allocator compares with live heap above the level before discovery, at every
+/// allocation: the discovery is held as its metadata, and while workers decode the
+/// slots' Rust heap is added. Slots charge nothing to this ledger (`b` is 0), so `E` is
+/// the modeled heap alone.
+fn ingest_tracked(agent: Agent, roots: &[PathBuf], count: usize) -> Tracked {
+    let start = live();
+    let raw = discover(roots);
+    let discovery = match agent {
+        Agent::Antigravity => urollup_core::adapters::antigravity::filter_discovery(raw),
+        Agent::Codex | Agent::Claude | Agent::Pi => raw,
+    };
+    let hold = match agent {
+        Agent::Codex => codex_rollout::discovery_heap(&discovery),
+        Agent::Claude | Agent::Antigravity | Agent::Pi => discovery.heap(),
+    };
+    let slot_term = slot_heap(&discovery) * count.min(discovery.sources.len()).max(1) as u64;
+    let admission = MemoryAdmission::unlimited().with_heap_mirror(&MIRROR);
+    admission.hold(&[(Hold::Discovery(agent), hold)]).expect("an unlimited ledger holds");
+    LEDGER_BASE.store(start + LEDGER_HOLDS, Ordering::Relaxed);
+    SLOT_TERM.store(slot_term, Ordering::Relaxed);
+    DECODE_EXCESS.store(0, Ordering::Relaxed);
+    LATER_EXCESS.store(0, Ordering::Relaxed);
+    for margin in &PHASE_MARGIN {
+        margin.store(u64::MAX, Ordering::Relaxed);
+    }
+    TRACKING.store(true, Ordering::Relaxed);
+    let decoding = Decoding { admission: &admission, workers: workers(count), slot: 0 };
+    let ingested = match agent {
+        Agent::Claude => {
+            claude_project::ingest_discovery_with_admission(discovery, true, &decoding)
+        }
+        Agent::Codex => codex_rollout::ingest_discovery_with_admission(discovery, true, &decoding),
+        Agent::Antigravity => urollup_core::adapters::antigravity::ingest_discovery_with_admission(
+            discovery, roots, true, &decoding,
+        ),
+        Agent::Pi => unreachable!("Pi has no adapter"),
+    }
+    .expect("the corpus ingests");
+    TRACKING.store(false, Ordering::Relaxed);
+    Tracked {
+        ingested,
+        decode_excess: DECODE_EXCESS.load(Ordering::Relaxed),
+        later_excess: LATER_EXCESS.load(Ordering::Relaxed),
+        margins: phase_margins(),
+        largest: admission.largest(),
+        slot_term,
+    }
+}
+
+/// The closest approach of live heap to `E` in each phase a tracked ingest reached.
+fn phase_margins() -> Vec<(&'static str, u64)> {
+    HeapMirror::PHASES
+        .iter()
+        .zip(&PHASE_MARGIN)
+        .map(|(name, margin)| (*name, margin.load(Ordering::Relaxed)))
+        .filter(|(_, margin)| *margin != u64::MAX)
+        .collect()
 }
 
 /// The model's charge for every process intern so far: names, overflow patterns and
@@ -1031,9 +1180,17 @@ fn synthetic_input(shape: Shape, observations: usize) -> ReconcileInput {
             }
             Shape::CodexKeyless => {}
             Shape::OneGroup => {
-                // Without owners, the group pushes no conflicting-owner diagnostic, so its
-                // scratch stands alone.
+                // Without owners or disagreeing usage, the group pushes no diagnostic, so
+                // its scratch stands alone.
                 observation.owner = OwnerEvidence::None;
+                observation.usage = Some(
+                    TokenMeasures {
+                        uncached_input: Some(100),
+                        output: Some(7),
+                        ..TokenMeasures::default()
+                    }
+                    .into(),
+                );
                 observation.keys.push(key(&SYNTHETIC_RESPONSE, "resp-all"));
             }
             Shape::OneGroupConflicts => {
@@ -1049,6 +1206,7 @@ fn synthetic_input(shape: Shape, observations: usize) -> ReconcileInput {
                 let name = |dimension: &str| Name::new(&format!("{dimension}-{index:024}"));
                 observation.pricing = Some(Pricing::new(PricingContext {
                     provider: Some(name("provider")),
+                    billing_channel: Some(name("channel")),
                     service_tier: Some(ServiceTier {
                         name: name("tier"),
                         basis: TierBasis::Request,
@@ -1129,69 +1287,6 @@ fn synthetic_input(shape: Shape, observations: usize) -> ReconcileInput {
     }
 }
 
-/// The counts a grouping checkpoint before `Order` would see in `input`: no group is built
-/// yet, so the largest linked set is 0.
-fn reconcile_counts(input: &ReconcileInput) -> ReconcileCounts {
-    let key_nodes: u64 = input
-        .requests
-        .iter()
-        .map(|observation| {
-            observation.keys.len().max(1) as u64 + u64::from(!observation.invariants.is_empty())
-        })
-        .sum::<u64>()
-        + 2 * input.links.len() as u64;
-    let models: BTreeSet<&str> = input
-        .requests
-        .iter()
-        .filter_map(|observation| observation.model.as_ref())
-        .filter(|model| model.basis == ModelBasis::Served)
-        .map(|model| model.name.as_str())
-        .collect();
-    // Each dimension's distinct names, as its conflict lists them.
-    let mut pricing: [BTreeSet<&str>; 4] = Default::default();
-    for context in input.requests.iter().filter_map(|observation| observation.pricing) {
-        let names = [
-            context.provider,
-            context.service_tier.map(|tier| tier.name),
-            context.speed,
-            context.inference_geo,
-        ];
-        for (dimension, name) in pricing.iter_mut().zip(names) {
-            dimension.extend(name.map(Name::as_str));
-        }
-    }
-    ReconcileCounts {
-        observations: input.requests.len() as u64,
-        observation_capacity: input.requests.capacity() as u64,
-        key_nodes,
-        observation_payload: input.requests.iter().map(DeepSize::heap).sum(),
-        largest_group: 0,
-        model_text: models.iter().map(|name| name.len() as u64).sum(),
-        pricing_text: pricing.iter().flatten().map(|name| name.len() as u64).sum(),
-        limit_rows: input.limit_observations.len() as u64,
-        threads: input.threads.len() as u64,
-        thread_heap: input.threads.iter().map(DeepSize::heap).sum(),
-        largest_thread_evidence: input
-            .threads
-            .iter()
-            .map(|thread| thread.evidence.len() as u64)
-            .max()
-            .unwrap_or(0),
-        links: input.links.len() as u64,
-        metadata: [
-            model::sized_vec(input.threads.capacity() as u64, sizes::THREAD),
-            input.relationships.heap(),
-            input.tool_actions.heap(),
-            input.links.heap(),
-            input.gaps.heap(),
-            input.diagnostics.heap(),
-            input.source_table.heap(),
-        ]
-        .into_iter()
-        .sum(),
-    }
-}
-
 /// The live heap and the peak since the previous stage, at each stage.
 struct Stages {
     entries: Vec<(ReconcileStage, u64, u64)>,
@@ -1224,7 +1319,7 @@ fn check_reconcile(report: &mut Report, shape: Shape, observations: usize) {
     let case = format!("{shape:?} × {observations}");
     let base = live();
     let input = synthetic_input(shape, observations);
-    let counts = reconcile_counts(&input);
+    let counts = ReconcileCounts::of(&input);
     let finalize = model::finalize_estimate(agent, &counts);
     let mut stages = Stages { entries: Vec::with_capacity(16) };
     let mut order = (0, 0);
@@ -1235,7 +1330,13 @@ fn check_reconcile(report: &mut Report, shape: Shape, observations: usize) {
     // then with the largest linked set's from `Order`, then finalize. Growth that grouping
     // pushes is only known afterwards, so live heap above `E` at any allocation is checked
     // against it below.
+    // What reconciliation reports pushing, which an admission ledger charges at each push.
+    let mut reported = 0;
     let ledger = reconcile_with_stages(input, &LatestRevision, &capacity, &mut |stage| {
+        if let ReconcileStage::Pushed { bytes, .. } = stage {
+            reported += bytes;
+            return Ok(());
+        }
         let now = live();
         let peak = PEAK.swap(now, Ordering::Relaxed);
         stages.entries.push((stage, now, peak));
@@ -1251,7 +1352,8 @@ fn check_reconcile(report: &mut Report, shape: Shape, observations: usize) {
             | ReconcileStage::KeyGraph
             | ReconcileStage::Requests
             | ReconcileStage::Sorted
-            | ReconcileStage::Finalized => None,
+            | ReconcileStage::Finalized
+            | ReconcileStage::Pushed { .. } => None,
         };
         if let Some(estimate) = estimate {
             LIMIT.store(base + estimate.total(), Ordering::Relaxed);
@@ -1298,6 +1400,8 @@ fn check_reconcile(report: &mut Report, shape: Shape, observations: usize) {
     let limits = ledger.limit_observations.len() as u64;
     let pushed = split + conflicting + ambiguous + diagnostics;
     report.bound_total("live above E", &case, excess, pushed);
+    // The pushes reconciliation reports cover what grouping pushed, read from the result.
+    report.bound_total("pushes reported", &case, pushed, reported);
     // Group scratch's pricing step is named apart: its share is what group scratch holds
     // above its lists and largest other step, which only the pricing group makes necessary.
     let scratch = model::group_scratch(agent, largest, counts.model_text, counts.pricing_text);
@@ -1460,26 +1564,77 @@ fn check_query_reserve(report: &mut Report) {
     );
 }
 
-/// Request-bearing records and decoded records of an ingest, read after the fact.
-struct IngestCounts {
-    decoded: u64,
-    observations: u64,
-    limit_rows: u64,
+/// Ingests a Codex home and then a Claude project under one ledger whose `E` the
+/// allocator compares with live heap at every allocation, as [`ingest_tracked`] does for
+/// one agent: the Codex ledger stays held, committed, while Claude decodes and reconciles.
+fn ingest_both_tracked(codex: &Path, claude: &Path, count: usize) -> (Tracked, Ingested) {
+    let start = live();
+    let codex_discovery = discover(&roots(Agent::Codex, codex));
+    let claude_discovery = discover(&roots(Agent::Claude, claude));
+    let holds = [
+        (Hold::Discovery(Agent::Codex), codex_rollout::discovery_heap(&codex_discovery)),
+        (Hold::Discovery(Agent::Claude), claude_discovery.heap()),
+    ];
+    let threads = count.min(codex_discovery.sources.len().max(claude_discovery.sources.len()));
+    let slot_term =
+        slot_heap(&codex_discovery).max(slot_heap(&claude_discovery)) * threads.max(1) as u64;
+    let admission = MemoryAdmission::unlimited().with_heap_mirror(&MIRROR);
+    admission.hold(&holds).expect("an unlimited ledger holds");
+    LEDGER_BASE.store(start + LEDGER_HOLDS, Ordering::Relaxed);
+    SLOT_TERM.store(slot_term, Ordering::Relaxed);
+    DECODE_EXCESS.store(0, Ordering::Relaxed);
+    LATER_EXCESS.store(0, Ordering::Relaxed);
+    for margin in &PHASE_MARGIN {
+        margin.store(u64::MAX, Ordering::Relaxed);
+    }
+    TRACKING.store(true, Ordering::Relaxed);
+    let decoding = Decoding { admission: &admission, workers: workers(count), slot: 0 };
+    let codex = codex_rollout::ingest_discovery_with_admission(codex_discovery, true, &decoding)
+        .expect("the Codex home ingests");
+    let claude = claude_project::ingest_discovery_with_admission(claude_discovery, true, &decoding)
+        .expect("the Claude project ingests");
+    TRACKING.store(false, Ordering::Relaxed);
+    let tracked = Tracked {
+        ingested: claude,
+        decode_excess: DECODE_EXCESS.load(Ordering::Relaxed),
+        later_excess: LATER_EXCESS.load(Ordering::Relaxed),
+        margins: phase_margins(),
+        largest: admission.largest(),
+        slot_term,
+    };
+    (tracked, codex)
 }
 
-fn counts(ingested: &Ingested) -> IngestCounts {
-    IngestCounts {
-        decoded: ingested.manifest.entries.iter().map(|entry| entry.counters.decoded).sum(),
-        observations: ingested.ledger.coverage.observations,
-        limit_rows: ingested.limit_observations.len() as u64,
+/// Both agents' generated corpora ingested under one ledger, at one and eight workers.
+fn check_both(report: &mut Report, case: &str, codex: &Path, claude: &Path) {
+    // Warm both corpora's interns and lazily initialized state first.
+    drop(ingest(Agent::Codex, codex, 1));
+    drop(ingest(Agent::Claude, claude, 1));
+    for count in [1, 8] {
+        let label = format!("both/{case} ({count}w)");
+        let (tracked, codex) = ingest_both_tracked(codex, claude, count);
+        report.bound_total("decode above E", &label, tracked.decode_excess, 0);
+        report.bound_total("later above E", &label, tracked.later_excess, 0);
+        report.note(
+            "ingest E",
+            &label,
+            format!("largest E {} and slot term {}", tracked.largest, tracked.slot_term),
+        );
+        drop((tracked, codex));
     }
 }
 
 /// Discovers and ingests `root`, checking discovery and the retained ledger against their
-/// deep heap, then reports the peak beside the forward estimate that can be computed
-/// after the fact, and checks what a fresh coordinating thread keeps once the result is
-/// dropped.
+/// deep heap and live heap against the ledger's `E` at every allocation, and checks what a
+/// fresh coordinating thread keeps once the result is dropped.
 fn check_ingest(report: &mut Report, agent: Agent, case: &str, root: &Path) {
+    check_ingest_with(report, agent, case, root, false);
+}
+
+/// [`check_ingest`], also requiring, when `sensitive`, that the largest `E` at one worker is
+/// at least 10 × the slot term, so that a missing charge of the family the corpus makes
+/// dominant passes live heap rather than hiding in the slots' allowance.
+fn check_ingest_with(report: &mut Report, agent: Agent, case: &str, root: &Path, sensitive: bool) {
     // The first run warms lazily initialized state: interned names, timezone data and
     // thread-local caches, which belong to the baseline or to process interns.
     drop(ingest(agent, root, 1));
@@ -1494,7 +1649,8 @@ fn check_ingest(report: &mut Report, agent: Agent, case: &str, root: &Path) {
     drop(discovery);
     for count in [1, 8] {
         let interns_before = interns();
-        let (ingested, measured) = measure(|| ingest(agent, root, count));
+        let (tracked, measured) = measure(|| ingest_tracked(agent, &roots, count));
+        let ingested = &tracked.ingested;
         let new_interns = interns() - interns_before;
         let label = format!("{}/{case} ({count}w)", agent.token());
         report.bound_total(
@@ -1503,33 +1659,48 @@ fn check_ingest(report: &mut Report, agent: Agent, case: &str, root: &Path) {
             measured.retained,
             ingested.heap() + new_interns,
         );
-        let counts = counts(&ingested);
-        // Metadata stays beside the request structure that κ covers.
-        let metadata = [
-            ingested.manifest.heap(),
-            ingested.sources.heap(),
-            ingested.threads.heap(),
-            ingested.relationships.heap(),
-            ingested.ledger.diagnostics.heap(),
-            ingested.ledger.gaps.heap(),
-            ingested.ledger.source_table.heap(),
-        ]
-        .into_iter()
-        .sum::<u64>();
-        let forward = counts.decoded * model::decoded_record(agent)
-            + counts.observations * model::kappa(agent)
-            + counts.limit_rows * model::limit_row()
-            + metadata
-            + new_interns;
+        // Live heap stays within `E` at every allocation, plus the slots' Rust heap
+        // while workers decode.
+        report.bound_total("decode above E", &label, tracked.decode_excess, 0);
+        report.bound_total("later above E", &label, tracked.later_excess, 0);
+        if sensitive && count == 1 {
+            let ratio = tracked.largest / tracked.slot_term.max(1);
+            report.note("E over slot term", &label, format!("{ratio}× (at least 10×)"));
+            // What the adapter holds beside reconciliation's input, for the margins.
+            report.note(
+                "beside reconcile",
+                &label,
+                format!(
+                    "manifest {}, source rows {}",
+                    ingested.manifest.entries.heap(),
+                    ingested.sources.heap()
+                ),
+            );
+            if tracked.largest < 10 * tracked.slot_term {
+                report.violations.push(format!(
+                    "E over slot term {label}: largest E {} is below 10 × the slot term {}",
+                    tracked.largest, tracked.slot_term
+                ));
+            }
+        }
         report.note(
-            "ingest peak",
+            "ingest E",
             &label,
             format!(
-                "peak {} vs forward estimate {forward} without payloads or worker slots ({} requested retained)",
-                measured.peak, measured.retained_requested
+                "peak {} with largest E {} and slot term {} ({} requested retained); closest approach {}",
+                measured.peak,
+                tracked.largest,
+                tracked.slot_term,
+                measured.retained_requested,
+                tracked
+                    .margins
+                    .iter()
+                    .map(|(phase, margin)| format!("{phase} {margin}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
             ),
         );
-        drop(ingested);
+        drop(tracked);
     }
     // A fresh thread coordinates the ingest, as the main thread does once the discovery
     // checkpoint releases the coordinating slot, and keeps its name and pricing caches
@@ -1560,6 +1731,71 @@ fn write_lines(path: &Path, lines: &[serde_json::Value]) {
         text.push('\n');
     }
     fs::write(path, text).expect("the corpus file is written");
+}
+
+/// A Gemini Antigravity corpus of `conversations` transcripts with `records` usage lines
+/// each (alternating `PLANNER_RESPONSE` and `CHECKPOINT`) and ignored payload padding.
+fn antigravity_corpus(conversations: usize, records: usize, padding: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temporary corpus root");
+    for conv in 0..conversations {
+        let id = format!("00000000-0000-4000-8000-{conv:012}");
+        let mut lines = Vec::new();
+        for record in 0..records {
+            if record % 10 == 9 {
+                lines.push(json!({
+                    "type": "CHECKPOINT",
+                    "step_index": record,
+                    "created_at": format!("2026-12-{:02}T10:{:02}:{:02}Z", conv % 28 + 1, record / 60 % 60, record % 60),
+                    "input_tokens": record + 1,
+                    "cache_read_tokens": 20,
+                    "output_tokens": record % 7 + 1,
+                    "content": "x".repeat(padding),
+                }));
+            } else {
+                lines.push(json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": record,
+                    "created_at": format!("2026-12-{:02}T10:{:02}:{:02}Z", conv % 28 + 1, record / 60 % 60, record % 60),
+                    "model": if record % 2 == 0 { "gemini-2.5-pro" } else { "gemini-2.5-flash" },
+                    "input_tokens": record + 1,
+                    "cache_read_tokens": 50,
+                    "output_tokens": record % 11 + 1,
+                    "thinking": "x".repeat(padding),
+                }));
+            }
+        }
+        write_lines(
+            &root.path().join(format!("brain/{id}/.system_generated/logs/transcript.jsonl")),
+            &lines,
+        );
+    }
+    // Also populate conversation_summaries.db so SQLite enrichment and its admission
+    // charges are exercised under the counting allocator.
+    let db = rusqlite::Connection::open(root.path().join("conversation_summaries.db"))
+        .expect("summary db");
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT
+        );",
+    )
+    .expect("summary schema");
+    for conv in 0..conversations {
+        let id = format!("00000000-0000-4000-8000-{conv:012}");
+        let parent = if conv > 0 && conv % 3 == 0 {
+            format!("00000000-0000-4000-8000-{:012}", conv - 1)
+        } else {
+            String::new()
+        };
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (&id, &parent, r#"["file:///Users/example/project-alpha"]"#, "antigravity-worker"),
+        )
+        .expect("insert summary");
+    }
+    root
 }
 
 /// A Claude project of `sessions` sessions with `records` assistant records each: block
@@ -1605,6 +1841,40 @@ fn claude_corpus(sessions: usize, records: usize, padding: usize) -> tempfile::T
     root
 }
 
+/// Sidecar-less Claude subagent transcripts whose records each name a distinct session,
+/// exercising the unspawned-subagent fallback and per-thread spawn relationship charges.
+fn claude_multi_session_subagents(transcripts: usize, sessions_per: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temporary corpus root");
+    for transcript in 0..transcripts {
+        let dir_session = format!("00000000-0000-4000-8000-{transcript:012}");
+        let mut lines = Vec::new();
+        for index in 0..sessions_per {
+            let recorded = format!("00000000-0000-4000-8100-{transcript:04}{index:08}");
+            lines.push(json!({
+                "type": "assistant",
+                "sessionId": recorded,
+                "cwd": "/home/example/project",
+                "version": "2.1.0",
+                "uuid": format!("sub-{transcript}-{index}"),
+                "requestId": format!("req_sub_{transcript}_{index}"),
+                "timestamp": format!("2026-09-01T10:{:02}:{:02}.000Z", index / 60 % 60, index % 60),
+                "message": {
+                    "id": format!("msg_sub_{transcript}_{index}"),
+                    "model": "claude-a",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            }));
+        }
+        write_lines(
+            &root.path().join(format!(
+                "projects/-home-example-project/{dir_session}/subagents/agent-a{transcript}.jsonl"
+            )),
+            &lines,
+        );
+    }
+    root
+}
+
 /// A Codex home of `rollouts` rollouts with `records` token counts each, whose rate limits
 /// change every `limit_period` records, plus one direct-usage rollout.
 fn codex_corpus(
@@ -1641,6 +1911,134 @@ fn codex_corpus(
                             "last_token_usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}},
                         "rate_limits": {"limit_id": "codex", "primary": {"used_percent": record / limit_period, "window_minutes": 300},
                             "secondary": {"used_percent": 1, "window_minutes": 10080}}}}));
+            }
+        }
+        let name = format!("sessions/2026/09/02/rollout-2026-09-02T17-00-00-{thread}.jsonl");
+        write_lines(&root.path().join(name), &lines);
+    }
+    root
+}
+
+/// Generated Codex homes in which one family of charges dominates `E` (review A4 on
+/// PR #40), so that dropping that family's charge lets live heap pass `E`.
+#[derive(Clone, Copy, Debug)]
+enum CodexShape {
+    /// Many small rollouts: session metadata, a turn and `counts` token counts each, so
+    /// per-rollout rows and the read's result slots dominate.
+    ManySmall { rollouts: usize, counts: usize },
+    /// Rollouts a worker observes, each with a direct usage record and a counted token
+    /// count, then `estimates` token counts with zero input and output and a positive
+    /// total, each of which raises an estimate diagnostic on the worker.
+    WorkerDiagnostics { rollouts: usize, estimates: usize },
+    /// Few requests and long strings: `turns` turns per rollout, each with its own model
+    /// name and turn ID of `length` bytes, and one token count at the end.
+    LongStrings { rollouts: usize, turns: usize, length: usize },
+    /// Rate limits without usage: `counts` token counts per rollout that report no usage
+    /// and a new snapshot each, and one counted token count at the end.
+    Snapshots { rollouts: usize, counts: usize },
+    /// Worker-observed rollouts with asymmetric rate-limit snapshot counts (review B1 on
+    /// PR #40), so `normalize`'s `limit_observations.append` doubles while the worker's
+    /// buffer is still live.
+    AsymmetricWorkerLimits { counts: [usize; 3] },
+}
+
+impl CodexShape {
+    fn label(self) -> String {
+        match self {
+            Self::ManySmall { rollouts, counts } => format!("{rollouts} small rollouts ×{counts}"),
+            Self::WorkerDiagnostics { rollouts, estimates } => {
+                format!("{rollouts} observed rollouts ×{estimates} estimates")
+            }
+            Self::LongStrings { rollouts, turns, length } => {
+                format!("{rollouts} rollouts ×{turns} turns of {length} B strings")
+            }
+            Self::Snapshots { rollouts, counts } => {
+                format!("{rollouts} rollouts ×{counts} snapshots")
+            }
+            Self::AsymmetricWorkerLimits { counts } => {
+                format!("observed rollouts ×{counts:?} limit snapshots")
+            }
+        }
+    }
+}
+
+/// A generated Codex home of `shape`.
+fn codex_shaped(shape: CodexShape) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temporary corpus root");
+    let usage = |input: usize, output: usize, total: usize| json!({"input_tokens": input, "output_tokens": output, "total_tokens": total});
+    let count = |total: serde_json::Value, last: serde_json::Value| {
+        json!({"timestamp": "2026-09-02T17:00:02.000Z", "type": "event_msg",
+            "payload": {"type": "token_count",
+                "info": {"total_token_usage": total, "last_token_usage": last}}})
+    };
+    let rollouts = match shape {
+        CodexShape::ManySmall { rollouts, .. }
+        | CodexShape::WorkerDiagnostics { rollouts, .. }
+        | CodexShape::LongStrings { rollouts, .. }
+        | CodexShape::Snapshots { rollouts, .. } => rollouts,
+        CodexShape::AsymmetricWorkerLimits { counts } => counts.len(),
+    };
+    for rollout in 0..rollouts {
+        let thread = format!("019f0000-0000-7000-8000-{rollout:012}");
+        let mut lines =
+            vec![json!({"timestamp": "2026-09-02T17:00:00.000Z", "type": "session_meta",
+            "payload": {"id": thread, "cwd": "/home/example/project", "cli_version": "0.150.0",
+                "source": "cli", "model_provider": "openai"}})];
+        match shape {
+            CodexShape::ManySmall { counts, .. } => {
+                lines.push(json!({"type": "turn_context",
+                    "payload": {"turn_id": format!("turn-{rollout}"), "model": "gpt-test"}}));
+                for step in 1..=counts {
+                    lines
+                        .push(count(usage(100 * step, 10 * step, 110 * step), usage(100, 10, 110)));
+                }
+            }
+            CodexShape::WorkerDiagnostics { estimates, .. } => {
+                lines.push(json!({"type": "token_usage_record",
+                    "payload": {"thread_id": thread, "response_id": format!("resp-{rollout}"),
+                        "usage": usage(100, 10, 110)}}));
+                lines.push(count(usage(300, 30, 330), usage(200, 20, 220)));
+                for estimate in 1..=estimates {
+                    lines.push(count(usage(300, 30, 330 + 5 * estimate), usage(0, 0, 5)));
+                }
+            }
+            CodexShape::LongStrings { turns, length, .. } => {
+                for turn in 0..turns {
+                    let text = |prefix: &str| {
+                        let head = format!("{prefix}-{rollout}-{turn}-");
+                        let pad = length.saturating_sub(head.len());
+                        head + &"x".repeat(pad)
+                    };
+                    lines.push(json!({"type": "turn_context",
+                        "payload": {"turn_id": text("turn"), "model": text("model")}}));
+                }
+                lines.push(count(usage(100, 10, 110), usage(100, 10, 110)));
+            }
+            CodexShape::Snapshots { counts, .. } => {
+                for step in 0..counts {
+                    lines.push(
+                        json!({"timestamp": "2026-09-02T17:00:02.000Z", "type": "event_msg",
+                        "payload": {"type": "token_count", "info": null,
+                            "rate_limits": {"limit_id": "codex",
+                                "primary": {"used_percent": step, "window_minutes": 300},
+                                "secondary": {"used_percent": rollout, "window_minutes": 10080}}}}),
+                    );
+                }
+                lines.push(count(usage(100, 10, 110), usage(100, 10, 110)));
+            }
+            CodexShape::AsymmetricWorkerLimits { counts } => {
+                lines.push(json!({"type": "token_usage_record",
+                    "payload": {"thread_id": thread, "response_id": format!("resp-{rollout}"),
+                        "usage": usage(100, 10, 110)}}));
+                for step in 0..counts[rollout] {
+                    lines.push(
+                        json!({"timestamp": "2026-09-02T17:00:02.000Z", "type": "event_msg",
+                        "payload": {"type": "token_count", "info": null,
+                            "rate_limits": {"limit_id": "codex",
+                                "primary": {"used_percent": step, "window_minutes": 300},
+                                "secondary": {"used_percent": rollout, "window_minutes": 10080}}}}),
+                    );
+                }
             }
         }
         let name = format!("sessions/2026/09/02/rollout-2026-09-02T17-00-00-{thread}.jsonl");
@@ -1693,7 +2091,7 @@ fn check_query(report: &mut Report, case: &str, sources: &[(Agent, &Ingested)]) 
     );
     drop((document, text));
     let (document, measured) = measure(|| {
-        query::daily(&query_sources, &selected, true, metadata(), &timezone).expect("daily")
+        query::daily(&query_sources, &index, &selected, true, metadata(), &timezone).expect("daily")
     });
     report.bound("query daily", case, measured.peak, &document_terms(document.rows.len()));
     drop(document);
@@ -2032,6 +2430,69 @@ fn check_join(report: &mut Report) {
     );
 }
 
+/// `quotaLimits` documents read by Claude's body pass: building each stays within the cost
+/// its counting visitor charges node by node, and a document of 4 KiB of the densest text,
+/// one-entry objects side by side, within the worker slot's allowance; a value that is not
+/// an object builds nothing.
+fn check_quota(report: &mut Report) {
+    let line = |quota: &str| {
+        format!(
+            r#"{{"type":"assistant","message":{{"usage":{{"output_tokens":1}}}},"quotaLimits":{quota}}}"#
+        )
+    };
+    // Each `"kNNNNN":{"a":1},` is 16 bytes of text and one B-tree node.
+    let dense = |text: usize| {
+        let entries: Vec<String> =
+            (0..text / 16).map(|index| format!(r#""k{index:05}":{{"a":1}}"#)).collect();
+        format!("{{{}}}", entries.join(","))
+    };
+    let nested = |depth: usize| format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+    let array = |items: usize| {
+        let values: Vec<String> = (0..items).map(|index| index.to_string()).collect();
+        format!(r#"{{"a":[{}],"b":"{}"}}"#, values.join(","), "x".repeat(items))
+    };
+    let not_object = |items: usize| {
+        let values: Vec<String> = (0..items).map(|_| r#"{"a":1}"#.to_owned()).collect();
+        format!("[{}]", values.join(","))
+    };
+    let empty_arrays = |text: usize| {
+        let count = text.saturating_sub(8) / 3;
+        let items: Vec<&str> = vec!["[]"; count];
+        format!(r#"{{"a":[{}]}}"#, items.join(","))
+    };
+    let single_arrays = |text: usize| {
+        let count = text.saturating_sub(8) / 4;
+        let items: Vec<&str> = vec!["[1]"; count];
+        format!(r#"{{"a":[{}]}}"#, items.join(","))
+    };
+    let cases = [
+        ("4 KiB densest", line(&dense(4 << 10))),
+        ("4 KiB empty arrays", line(&empty_arrays(4 << 10))),
+        ("4 KiB single arrays", line(&single_arrays(4 << 10))),
+        ("64 KiB densest", line(&dense(64 << 10))),
+        ("nested 100 deep", line(&nested(100))),
+        ("array of 10,000", line(&array(10_000))),
+        ("not an object", line(&not_object(10_000))),
+    ];
+    for (case, text) in cases {
+        let (cost, measured) = measure(|| claude_project::read_quota_cost(text.as_bytes()));
+        let cost = cost.expect("the line is a document");
+        if case == "not an object" {
+            report.bound_total("quota document", case, measured.peak + cost, 0);
+            continue;
+        }
+        report.bound("quota document", case, measured.peak, &[("quota visitor", cost)]);
+        if case.starts_with("4 KiB ") {
+            report.bound(
+                "quota allowance",
+                case,
+                cost,
+                &[("QUOTA_DOCUMENT_ALLOWANCE", model::QUOTA_DOCUMENT_ALLOWANCE)],
+            );
+        }
+    }
+}
+
 /// Eight workers read sources that each hold a 5 MiB line: the large-record permit lets
 /// one buffer past a slot's 4 MiB be live at a time.
 fn check_permit(report: &mut Report) {
@@ -2079,7 +2540,14 @@ fn main() {
     let started = std::time::Instant::now();
     check_cold_interns(&mut report);
     check_name_structures(&mut report);
-    for agent in [Agent::Codex, Agent::Claude] {
+    let (_, measured) = measure(urollup_core::accounting::pricing::builtin::builtin_price_table);
+    report.bound(
+        "intern cold",
+        "built-in price table",
+        measured.peak,
+        &[("BUILTIN_PRICE_TABLE", model::BUILTIN_PRICE_TABLE)],
+    );
+    for agent in [Agent::Codex, Agent::Claude, Agent::Antigravity] {
         let structure = model::request_structure(agent);
         report.note(
             "model",
@@ -2144,7 +2612,11 @@ fn main() {
         check_reconcile(&mut report, shape, 4_000);
     }
     report.note("time", "reconcile", format!("{} ms", started.elapsed().as_millis()));
-    for (agent, dialect) in [(Agent::Claude, "claude-project"), (Agent::Codex, "codex-rollout")] {
+    for (agent, dialect) in [
+        (Agent::Claude, "claude-project"),
+        (Agent::Codex, "codex-rollout"),
+        (Agent::Antigravity, "antigravity"),
+    ] {
         for case in fixtures(dialect) {
             let name = case
                 .file_name()
@@ -2153,17 +2625,70 @@ fn main() {
             check_ingest(&mut report, agent, &name, &case);
         }
     }
-    for (sessions, records, padding) in [(2, 200, 0), (4, 200, 0), (4, 200, 2048)] {
+    for (sessions, records, padding) in
+        [(2, 200, 0), (4, 200, 0), (4, 200, 2048), (8, 600, 0), (8, 600, 512)]
+    {
         let corpus = claude_corpus(sessions, records, padding);
         let case = format!("generated {sessions}×{records} pad {padding}");
         check_ingest(&mut report, Agent::Claude, &case, corpus.path());
     }
+    {
+        let corpus = claude_multi_session_subagents(4, 150);
+        check_ingest(&mut report, Agent::Claude, "multi-session subagents", corpus.path());
+    }
+    {
+        // Shared requestId across distinct message.id responses (`uro-pw9i`, `A4`).
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("projects/shared-req");
+        fs::create_dir_all(&dir).expect("dir");
+        let mut lines = Vec::with_capacity(600);
+        for index in 0..600_usize {
+            let shared_req = index / 2;
+            lines.push(serde_json::json!({
+                "type": "assistant",
+                "sessionId": "00000000-0000-4000-8000-000000000099",
+                "cwd": "/tmp/demo",
+                "version": "2.1.270",
+                "uuid": format!("u-{index}"),
+                "requestId": format!("req-{shared_req}"),
+                "timestamp": "2026-09-01T10:00:00.000Z",
+                "message": {
+                    "id": format!("msg-{index}"),
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 100, "output_tokens": 10}
+                }
+            }));
+        }
+        write_lines(&dir.join("00000000-0000-4000-8000-000000000099.jsonl"), &lines);
+        check_ingest(&mut report, Agent::Claude, "shared requestId 600", root.path());
+    }
     for (rollouts, records, period, padding) in
-        [(2, 200, 1, 0), (4, 200, 50, 0), (4, 200, 50, 2048)]
+        [(2, 200, 1, 0), (4, 200, 50, 0), (4, 200, 50, 2048), (8, 600, 1, 0), (8, 600, 50, 512)]
     {
         let corpus = codex_corpus(rollouts, records, period, padding);
         let case = format!("generated {rollouts}×{records} limits/{period} pad {padding}");
         check_ingest(&mut report, Agent::Codex, &case, corpus.path());
+    }
+    for shape in [
+        CodexShape::ManySmall { rollouts: 2_000, counts: 2 },
+        CodexShape::ManySmall { rollouts: 2_000, counts: 0 },
+        CodexShape::WorkerDiagnostics { rollouts: 4, estimates: 2_000 },
+        CodexShape::LongStrings { rollouts: 4, turns: 500, length: 2_048 },
+        CodexShape::Snapshots { rollouts: 4, counts: 2_000 },
+        CodexShape::AsymmetricWorkerLimits { counts: [2_049, 1, 2_049] },
+    ] {
+        let corpus = codex_shaped(shape);
+        check_ingest_with(&mut report, Agent::Codex, &shape.label(), corpus.path(), true);
+    }
+    for (conversations, records, padding) in [(2, 200, 0), (4, 200, 512), (8, 600, 0)] {
+        let corpus = antigravity_corpus(conversations, records, padding);
+        let case = format!("generated {conversations}×{records} pad {padding}");
+        check_ingest(&mut report, Agent::Antigravity, &case, corpus.path());
+    }
+    {
+        let claude = claude_corpus(8, 600, 0);
+        let codex = codex_corpus(8, 600, 50, 0);
+        check_both(&mut report, "generated 8×600", codex.path(), claude.path());
     }
     report.note("time", "ingest", format!("{} ms", started.elapsed().as_millis()));
     {
@@ -2182,6 +2707,7 @@ fn main() {
     check_decoders(&mut report);
     check_long_lines(&mut report);
     check_sidecar(&mut report);
+    check_quota(&mut report);
     check_permit(&mut report);
     check_join(&mut report);
     report.require_necessary_terms();

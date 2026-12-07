@@ -27,11 +27,15 @@ target/release/urollup daily --all --format json --timezone America/Los_Angeles
 target/release/urollup sessions --all --format json --timezone America/Los_Angeles
 ```
 
-Each `sessions` JSON row also has `last_date`, the date in the chosen timezone of its
-latest counted request with a timestamp, and `undated_requests`, its counted requests
-without one. `daily` buckets requests by the same rule.
-A row with no dated request omits `last_date`. A session with a `last_date` before today
-and no undated requests had no counted owned usage today.
+Each `sessions` JSON row also has `first_date` and `last_date`, the earliest and latest
+dates in the chosen timezone of its counted requests with timestamps, and
+`undated_requests`, its counted requests without one.
+`daily` buckets requests by the same rule.
+Use `--since` and `--until` (inclusive local `YYYY-MM-DD` dates in the report timezone,
+or half-open RFC 3339 timestamps) to restrict `report`, `daily` and `sessions` to a time
+window, and `--agent claude|codex|antigravity` to filter by agent.
+A row with no dated request omits `first_date` and `last_date`. A session with a
+`last_date` before today and no undated requests had no counted owned usage today.
 A request that two sessions both prove they own is ambiguous: it is counted on its
 agent’s unowned row (`thread: null`) and dates neither session, so a whole-history row
 can differ from a `--session` run, which reads only the selected session’s file family.
@@ -88,11 +92,11 @@ diagnostic detail; keep it local unless you have reviewed it for the intended re
 | Token totals and model breakdown | Available in `report` | Joint dimensions and metric coverage |
 | Daily totals | Available in the selected timezone | Group by day together with agent/provider/model |
 | Weeks and months | No native command yet; daily token sums can be rebucketed externally | Native calendar queries and explicit week start |
-| Claude versus Codex | Session rows identify agent; explicit roots can isolate one agent | First-class agent filter/grouping |
+| Claude, Codex and Antigravity | Session rows identify agent; `--agent` filters discovery and reports | First-class agent grouping across joint dimensions |
 | Provider and account | Provider grouping absent; `report --group-by account` is accepted, but every row is `unknown` because no adapter records an account | Recorded or explicitly mapped provider basis; unknown account retained |
-| Cache-read and cache-write tokens | Available; JSON output also splits writes by recorded lifetime | Request hit counts/rates and field-availability coverage |
+| Cache-read and cache-write tokens | Available; `report` also exposes cache-read/write request counts and known/unknown cache coverage (`cache`) | Per-dimension cache breakdowns |
 | Tool calls and usage durations | Not exposed by current reports | Native evidence, tool counts and separate time measures |
-| API list-price estimate | Not implemented | Reviewed rates, request-level matching and coverage |
+| API list-price estimate | Available offline in `report`, `daily` and `sessions` with exact decimal money, pricing coverage, staleness and `--require-priced` | Custom `--prices` override files and counterfactual price dates |
 | Requery without original logs | Not implemented | Existing summary/bundle and export design |
 
 ## Cache Tokens and Cache Hits
@@ -112,8 +116,10 @@ JSON output uses these token fields and omits a field that no counted request re
 | `provider_only` | Provider-specific additive tokens; the Claude and Codex adapters report none |
 | `total` | Sum of the disjoint categories: uncached input, cache reads, the three write lifetimes, output and `provider_only`; `cache_write` and `reasoning` are already inside it |
 
-Tables show at most one cache-write total, and the `sessions` table folds every input
-category into one column; the write lifetimes appear only in JSON.
+Tables show at most one cache-write total: `report` breakdowns fold input categories
+into an `INPUT` column, `daily` breaks out `UNCACHED`, `CACHE READ`, `CACHE WRITE` and
+`OUTPUT`, and `sessions` shows `FIRST`, `LAST`, `REQUESTS`, `TOKENS`, `COST` and
+`STATUS`; the write lifetimes appear only in JSON.
 
 Claude input counters exclude cache reads and writes.
 Codex input counters are read as including cache reads and cache writes, an inference
@@ -145,11 +151,12 @@ Two useful rates answer different questions:
   with observed cache-read status.
   Requests whose status is unknown need a separate count.
 
-The current CLI exposes token sums, not the second rate’s request populations.
-Those counts cannot be recovered from token totals alone.
-An absent field is not zero; current aggregate sums also do not say how many requests
-lacked each field. `coverage.complete` describes the implemented request-accounting
-policy, not complete observation of every cache, tool, timing or pricing dimension.
+`report` exposes both rates’ underlying populations in its `cache` block
+(`requests_with_cache_read`, `requests_with_cache_write`, `requests_with_known_cache`,
+`requests_with_unknown_cache`, `cache_read_tokens`, `inclusive_input_tokens`). An absent
+field is not zero; `coverage.complete` describes the implemented request-accounting
+policy, while `pricing` reports priced, default-assumed, partial, and unpriced request
+and token populations separately.
 
 ## List-Price Valuation
 
@@ -182,13 +189,12 @@ cross a pricing threshold.
 Multi-model requests also need their usage components priced separately; a model
 breakdown’s request counts are not necessarily additive across models.
 
-The planned workflow distinguishes historical rates at each request date from a chosen
-price-table date applied to the entire history.
-It records the table version, currency, aliases and overrides, and reports priced,
-default-assumed and unpriced coverage.
+The built-in offline price table (`urollup-2026.12`) matches historical effective dates
+for each request, records the table version, review date, currency and staleness, and
+reports priced, default-assumed, partial and unpriced coverage separately.
 Unknown usage has unknown cost; it is never silently valued at zero.
-See [the pricing design](urollup-design.md#45-price-table) and `uro-wuby`, `uro-neii`
-and `uro-381f`. No current dollar rates or cost totals are claimed by this guide.
+External override tables and custom price-table dates remain planned follow-up work; see
+[the pricing design](urollup-design.md#45-price-table).
 
 ## Planned Reusable Workflow
 

@@ -238,7 +238,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 
 test("uv registry artifacts require hashes and upload times", () => {
   const lock = `version = 1
-revision = 3
+revision = 5
 
 [[package]]
 name = "example"

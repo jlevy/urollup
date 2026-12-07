@@ -65,6 +65,14 @@ pub struct Discovery {
 
 /// Walks `roots` and groups the `.jsonl`, `.jsonl.zst` and `.jsonl.gz` files under them.
 pub fn discover(roots: &[PathBuf]) -> Discovery {
+    discover_pruning(roots, |_| false)
+}
+
+/// Walks `roots`, skipping any subdirectory whose filename satisfies `skip_dir`.
+pub fn discover_pruning(
+    roots: &[PathBuf],
+    skip_dir: impl Fn(&std::ffi::OsStr) -> bool,
+) -> Discovery {
     let mut discovery = Discovery::default();
     let mut canonical_roots = Vec::new();
     let mut declared = Vec::new();
@@ -94,6 +102,7 @@ pub fn discover(roots: &[PathBuf]) -> Discovery {
             found: &mut found,
             seen_files: &mut seen_files,
             seen_dirs: &mut seen_dirs,
+            skip_dir: &skip_dir,
         };
         if canonical_root.is_file() {
             if Representation::of_path(root).is_some() {
@@ -120,6 +129,7 @@ struct Walk<'a> {
     found: &'a mut BTreeMap<String, LogicalSource>,
     seen_files: &'a mut BTreeSet<PathBuf>,
     seen_dirs: &'a mut BTreeSet<PathBuf>,
+    skip_dir: &'a dyn Fn(&std::ffi::OsStr) -> bool,
 }
 
 /// Walks one root: every real path first, then the symlinks it holds, so a file reached
@@ -134,6 +144,9 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
             for path in read_sorted(&directory, state) {
                 let file_type = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata.file_type(),
+                    // A file or directory removed between `read_dir` and `symlink_metadata`
+                    // is a benign race (`uro-57db`), not an unreadable path.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => {
                         state
                             .discovery
@@ -145,12 +158,16 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
                 if file_type.is_symlink() {
                     links.push(path);
                 } else if file_type.is_dir() {
+                    if path.file_name().is_some_and(state.skip_dir) {
+                        continue;
+                    }
                     match fs::canonicalize(&path) {
                         Ok(canonical) => {
                             if state.seen_dirs.insert(canonical) {
                                 stack.push(path);
                             }
                         }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => {
                             state
                                 .discovery
@@ -159,8 +176,14 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
                         }
                     }
                 } else if file_type.is_file() {
+                    // Only canonicalize files that could be sources so racing or unrelated
+                    // files do not cause spurious discovery errors (`uro-57db`).
+                    if Representation::of_path(&path).is_none() {
+                        continue;
+                    }
                     match fs::canonicalize(&path) {
                         Ok(canonical) => record_file(&path, &canonical, root, state),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => {
                             state
                                 .discovery
@@ -178,7 +201,15 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
         deferred.sort();
         for path in deferred {
             let Some(target) = resolve_link(&path, canonical_roots, state) else { continue };
-            if target.is_dir() {
+            let target_meta = match fs::metadata(&target) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    state.discovery.unreadable.push(UnreadableEntry { path, kind: error.kind() });
+                    continue;
+                }
+            };
+            if target_meta.is_dir() {
                 if state.seen_dirs.insert(target) {
                     stack.push(path);
                 } else {
@@ -187,7 +218,9 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
                         .skipped_links
                         .push(SkippedLink { path, reason: SkippedLinkReason::AlreadyVisited });
                 }
-            } else {
+            } else if target_meta.is_file() {
+                // Only regular files are recorded (`uro-zd3m`); symlinks to FIFOs, sockets,
+                // or devices are never opened.
                 record_file(&path, &target, root, state);
             }
         }
@@ -198,6 +231,7 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
 fn read_sorted(directory: &Path, state: &mut Walk<'_>) -> Vec<PathBuf> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => {
             state
                 .discovery

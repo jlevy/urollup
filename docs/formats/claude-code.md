@@ -63,6 +63,9 @@ One response can appear in several block records.
 Select one complete usage revision: largest output count, then highest block index, then
 last in file order, then lowest source ID. Do not sum the blocks or take a field-wise
 maximum. Input/cache disagreements produce diagnostics.
+When distinct `message.id` responses share a `requestId`, the shared `requestId` is not
+used to merge them into a single request, and copy records carrying a `message.id` do
+not join by `requestId`.
 
 Nested progress is always a copy.
 A record is a copy when another thread owns its `uuid`. A subagent record is a copy when
@@ -94,8 +97,9 @@ Missing categories remain unknown.
 
 Advisor iterations are separate per-model usage components of the request, each kept
 under its own model; the request’s combined total is never counted again beside them.
-Pricing each component under its own model is follow-up work (`uro-neii`); no cost path
-exists yet.
+Each component is priced under its own model in the built-in list-price estimator so
+multi-model requests conserve exact totals across report, model breakdown, daily and
+session views.
 
 ## Failure and Coverage Behavior
 

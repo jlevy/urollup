@@ -17,7 +17,7 @@ use clap::builder::styling::{AnsiColor, Style as AnsiStyle, Styles};
 use clap::{Args, ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use urollup_core::adapters::discovery::DiscoveryEnvironment;
 use urollup_core::adapters::{
-    self, AdapterError, Decoding, Ingested, claude_project, codex_rollout,
+    self, AdapterError, Decoding, Ingested, antigravity, claude_project, codex_rollout,
 };
 use urollup_core::ledger::admission::{Hold, MemoryAdmission};
 use urollup_core::ledger::capacity::{
@@ -25,7 +25,7 @@ use urollup_core::ledger::capacity::{
 };
 use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::query::{
-    GroupBy, QueryMetadata, QuerySource, ResolvedTimeZone, daily, report, sessions,
+    GroupBy, QueryMetadata, QuerySource, ResolvedTimeZone, TimeWindow, daily, report, sessions,
 };
 use urollup_core::selection::{
     Agent, CurrentEnvironment, Scope, SelectionError, SelectionQuery, SessionIndex,
@@ -86,9 +86,9 @@ impl ColorEnvironment {
 
 /// The process exit classes milestone 0.1 can produce.
 ///
-/// The full contract in design §6.5 also defines 3 (unmet coverage), 4 (exceeded
-/// threshold) and 130 (interrupted); those variants are added with the features that
-/// produce them, so no variant exists that nothing returns.
+/// The full contract in design §6.5 also defines 4 (exceeded threshold) and 130
+/// (interrupted); those variants are added with the features that produce them, so no
+/// variant exists that nothing returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     /// Complete success.
@@ -97,6 +97,8 @@ pub enum Exit {
     Runtime,
     /// Invalid invocation or request.
     Usage,
+    /// A required coverage condition was unmet (such as `--require-priced`).
+    CoverageUnmet,
 }
 
 impl Exit {
@@ -106,6 +108,7 @@ impl Exit {
             Self::Success => 0,
             Self::Runtime => 1,
             Self::Usage => 2,
+            Self::CoverageUnmet => 3,
         }
     }
 }
@@ -141,11 +144,11 @@ enum ColorWhen {
 
 #[derive(Clone, Debug, Subcommand)]
 enum Command {
-    /// Session report: totals, coverage, request sizes, separate breakdowns and diagnostics
+    /// Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
     Report(ReportArgs),
-    /// Calendar rollup by day
+    /// Calendar rollup by day (default: --all)
     Daily(SelectionArgs),
-    /// One row per session
+    /// One row per session (default: --all)
     Sessions(SelectionArgs),
 }
 
@@ -197,6 +200,18 @@ struct SelectionArgs {
     #[arg(long, value_name = "ZONE")]
     timezone: Option<String>,
 
+    /// Restrict selection to one or more agents; repeatable and comma-delimited
+    #[arg(long = "agent", value_enum, value_delimiter = ',', value_name = "AGENT")]
+    agents: Vec<AgentArg>,
+
+    /// Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
+    #[arg(long, value_name = "DATE_OR_INSTANT")]
+    since: Option<String>,
+
+    /// Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
+    #[arg(long, value_name = "DATE_OR_INSTANT")]
+    until: Option<String>,
+
     /// Add a source root or JSONL artifact; repeatable
     #[arg(long = "source", value_name = "PATH")]
     sources: Vec<PathBuf>,
@@ -205,13 +220,23 @@ struct SelectionArgs {
     #[arg(long)]
     no_default_sources: bool,
 
-    /// Ingest budget as a byte size (512M, 8G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
+    /// Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
     #[arg(long, value_name = "SIZE")]
     max_ram: Option<String>,
 
-    /// Exact per-agent observation ceiling. When set with --max-ram, the stricter (smaller) ceiling wins
+    /// Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
     #[arg(long, value_name = "N")]
     max_rows: Option<u64>,
+
+    #[command(flatten)]
+    pricing: PricingArgs,
+}
+
+#[derive(Clone, Debug, Default, Args)]
+struct PricingArgs {
+    /// Exit with status 3 if any counted request or token lacks a matching list-price rate
+    #[arg(long)]
+    require_priced: bool,
 }
 
 /// `report` arguments: the shared selection plus the breakdowns only `report` prints.
@@ -226,11 +251,27 @@ struct ReportArgs {
 
     /// One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension
     // Help lists options by display order, then by long name. Clap numbers the flattened
-    // selection from 0, so 6 is `--source`'s slot: `--group-by` follows `--timezone` and
-    // precedes `--source`, where it sat before it left the selection. The CLI-surface
-    // golden pins the order.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 6)]
+    // selection from 0, so 9 is `--source`'s slot: `--group-by` follows `--timezone`,
+    // `--agent`, `--since`, and `--until` and precedes `--source`.
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 9)]
     group_by: Vec<GroupByArg>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum AgentArg {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl From<AgentArg> for Agent {
+    fn from(value: AgentArg) -> Self {
+        match value {
+            AgentArg::Claude => Self::Claude,
+            AgentArg::Codex => Self::Codex,
+            AgentArg::Antigravity => Self::Antigravity,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -357,11 +398,25 @@ where
         let _ = stderr.write_all(stats.render(total).as_bytes()).and_then(|()| stderr.flush());
     }
     match result {
-        Ok(output) => finish_stdout(
-            stdout.write_all(output.as_bytes()).and_then(|()| stdout.flush()),
-            stderr,
-            stderr_color,
-        ),
+        Ok(output) => {
+            let write_exit = finish_stdout(
+                stdout.write_all(output.text.as_bytes()).and_then(|()| stdout.flush()),
+                stderr,
+                stderr_color,
+            );
+            if write_exit != Exit::Success {
+                return write_exit;
+            }
+            if let Some(message) = output.coverage_unmet {
+                report_failure(
+                    stderr,
+                    &Failure { exit: Exit::CoverageUnmet, message },
+                    stderr_color,
+                )
+            } else {
+                Exit::Success
+            }
+        }
         Err(failure) => report_failure(stderr, &failure, stderr_color),
     }
 }
@@ -376,6 +431,8 @@ fn report_failure(stderr: &mut dyn Write, failure: &Failure, color: bool) -> Exi
 struct Corpus {
     claude: Ingested,
     codex: Ingested,
+    antigravity: Ingested,
+    included_agents: BTreeSet<Agent>,
     index: SessionIndex,
 }
 
@@ -383,8 +440,10 @@ impl Corpus {
     fn discover(
         args: &SelectionArgs,
         query: &SelectionQuery,
+        allowed_agents: &BTreeSet<Agent>,
         stats: &mut Stats,
     ) -> Result<Self, Failure> {
+        let include = |agent: Agent| allowed_agents.is_empty() || allowed_agents.contains(&agent);
         let started = Instant::now();
         let workers = decoding_workers(std::env::var_os(JOBS_VARIABLE).as_deref())?;
         let capacity = ingest_capacity(
@@ -403,46 +462,75 @@ impl Corpus {
             .raise_hold(Hold::Coordinating, adapters::worker_slot(&[]))
             .map_err(|error| Failure::adapter(&error.into()))?;
         let environment = DiscoveryEnvironment::from_process();
-        let (mut claude_roots, claude_missing_is_error) = if args.no_default_sources {
-            (Vec::new(), false)
-        } else {
-            let selected = environment.claude_project_roots();
-            let missing_is_error = selected.missing_is_error();
-            (selected.roots, missing_is_error)
-        };
-        let (mut codex_roots, codex_missing_is_error) = if args.no_default_sources {
-            (Vec::new(), false)
-        } else {
-            let selected = environment.codex_homes();
-            let missing_is_error = selected.missing_is_error();
-            (selected.roots, missing_is_error)
-        };
+        let (mut claude_roots, claude_missing_is_error) =
+            if args.no_default_sources || !include(Agent::Claude) {
+                (Vec::new(), false)
+            } else {
+                let selected = environment.claude_project_roots();
+                let missing_is_error = selected.missing_is_error();
+                (selected.roots, missing_is_error)
+            };
+        let (mut codex_roots, codex_missing_is_error) =
+            if args.no_default_sources || !include(Agent::Codex) {
+                (Vec::new(), false)
+            } else {
+                let selected = environment.codex_homes();
+                let missing_is_error = selected.missing_is_error();
+                (selected.roots, missing_is_error)
+            };
+        let (mut antigravity_roots, antigravity_missing_is_error) =
+            if args.no_default_sources || !include(Agent::Antigravity) {
+                (Vec::new(), false)
+            } else {
+                let selected = environment.antigravity_dirs();
+                let missing_is_error = selected.missing_is_error();
+                (selected.roots, missing_is_error)
+            };
         for source in &args.sources {
             for explicit in classify_explicit_source(source, &admission)? {
                 match explicit {
-                    ExplicitDialect::Claude(root) => claude_roots.push(root),
-                    ExplicitDialect::Codex(root) => codex_roots.push(root),
+                    ExplicitDialect::Claude(root) if include(Agent::Claude) => {
+                        claude_roots.push(root);
+                    }
+                    ExplicitDialect::Codex(root) if include(Agent::Codex) => {
+                        codex_roots.push(root);
+                    }
+                    ExplicitDialect::Antigravity(root) if include(Agent::Antigravity) => {
+                        antigravity_roots.push(root);
+                    }
+                    ExplicitDialect::Claude(_)
+                    | ExplicitDialect::Codex(_)
+                    | ExplicitDialect::Antigravity(_) => {}
                 }
             }
         }
         let mut claude_discovery = roots::discover(&claude_roots);
         let codex_roots = codex_rollout::rollout_roots(&codex_roots);
         let mut codex_discovery = roots::discover(&codex_roots);
+        let mut antigravity_discovery = antigravity::discover_roots(&antigravity_roots);
         // Every worker slot, the coordinating one included, carries the decoders of the
         // compressed sources discovery found.
-        let slot = adapters::worker_slot(&[&claude_discovery, &codex_discovery]);
+        let slot =
+            adapters::worker_slot(&[&claude_discovery, &codex_discovery, &antigravity_discovery]);
         admission
             .raise_hold(Hold::Coordinating, slot)
             .map_err(|error| Failure::adapter(&error.into()))?;
-        narrow_discoveries(&mut claude_discovery, &mut codex_discovery, query, &admission)?;
+        narrow_discoveries(
+            &mut claude_discovery,
+            &mut codex_discovery,
+            &mut antigravity_discovery,
+            &antigravity_roots,
+            query,
+            &admission,
+        )?;
         stats.phase("discovery", started);
         let decoding = Decoding { admission: &admission, workers, slot };
         // The threads decode runs on, which a budget can make fewer than the workers asked
         // for; with this ledger's unlimited budget, the same count.
         stats.workers = Some(decoding.threads());
 
-        // Codex is the larger corpus. Index and drop its discovery tables before Claude
-        // starts, so the peak is one ingest working set plus the other's compact ledger.
+        // Codex is the larger corpus. Index and drop each dialect's discovery tables before
+        // the next starts, so the peak is one ingest working set plus compact ledgers.
         let mut index = SessionIndex::default();
         let mut index_elapsed = Duration::ZERO;
 
@@ -474,15 +562,42 @@ impl Corpus {
         claude.release_discovery();
         index_elapsed += started.elapsed();
 
+        let started = Instant::now();
+        let mut antigravity = antigravity::ingest_discovery_with_admission(
+            antigravity_discovery,
+            &antigravity_roots,
+            antigravity_missing_is_error,
+            &decoding,
+        )
+        .map_err(|error| Failure::adapter(&error))?;
+        stats.phase("antigravity_ingest", started);
+        stats.agent("antigravity", &antigravity);
+        let started = Instant::now();
+        index.add(Agent::Antigravity, &antigravity).map_err(|error| Failure::selection(&error))?;
+        antigravity.release_discovery();
+        index_elapsed += started.elapsed();
+
+        let included_agents = if allowed_agents.is_empty() {
+            BTreeSet::from([Agent::Claude, Agent::Codex, Agent::Antigravity])
+        } else {
+            allowed_agents.clone()
+        };
         stats.record("session_index", index_elapsed);
-        Ok(Self { claude, codex, index })
+        Ok(Self { claude, codex, antigravity, included_agents, index })
     }
 
-    fn sources(&self) -> [QuerySource<'_>; 2] {
-        [
-            QuerySource { agent: Agent::Claude, ingested: &self.claude },
-            QuerySource { agent: Agent::Codex, ingested: &self.codex },
-        ]
+    fn sources(&self) -> Vec<QuerySource<'_>> {
+        let mut sources = Vec::with_capacity(self.included_agents.len());
+        if self.included_agents.contains(&Agent::Claude) {
+            sources.push(QuerySource { agent: Agent::Claude, ingested: &self.claude });
+        }
+        if self.included_agents.contains(&Agent::Codex) {
+            sources.push(QuerySource { agent: Agent::Codex, ingested: &self.codex });
+        }
+        if self.included_agents.contains(&Agent::Antigravity) {
+            sources.push(QuerySource { agent: Agent::Antigravity, ingested: &self.antigravity });
+        }
+        sources
     }
 }
 
@@ -636,6 +751,7 @@ impl Stats {
 enum SourceFamily {
     Claude(PathBuf),
     Codex(String),
+    Antigravity(String),
 }
 
 #[derive(Clone, Debug)]
@@ -693,6 +809,8 @@ impl CatalogSource {
 fn narrow_discoveries(
     claude: &mut Discovery,
     codex: &mut Discovery,
+    antigravity: &mut Discovery,
+    antigravity_roots: &[PathBuf],
     query: &SelectionQuery,
     admission: &MemoryAdmission,
 ) -> Result<bool, Failure> {
@@ -709,6 +827,8 @@ fn narrow_discoveries(
         selectors.iter().any(|(agent, _)| agent.is_none_or(|agent| agent == Agent::Claude));
     let needs_codex =
         selectors.iter().any(|(agent, _)| agent.is_none_or(|agent| agent == Agent::Codex));
+    let needs_antigravity =
+        selectors.iter().any(|(agent, _)| agent.is_none_or(|agent| agent == Agent::Antigravity));
     let claude_catalog: Vec<_> = if needs_claude {
         claude
             .sources
@@ -720,11 +840,17 @@ fn narrow_discoveries(
     };
     let codex_catalog: Vec<_> =
         if needs_codex { codex_catalog_sources(codex, admission)? } else { Vec::new() };
+    let antigravity_catalog: Vec<_> = if needs_antigravity {
+        antigravity_catalog_sources(antigravity, antigravity_roots)?
+    } else {
+        Vec::new()
+    };
     let mut selected_families = BTreeSet::new();
     for (agent, selector) in selectors {
         let matching: Vec<_> = claude_catalog
             .iter()
             .chain(&codex_catalog)
+            .chain(&antigravity_catalog)
             .filter(|source| source.matches(selector, agent))
             .flat_map(|source| source.families.iter().cloned())
             .collect();
@@ -745,6 +871,11 @@ fn narrow_discoveries(
         retain_catalog_families(codex, codex_catalog, &selected_families);
     } else {
         codex.sources.clear();
+    }
+    if needs_antigravity {
+        retain_catalog_families(antigravity, antigravity_catalog, &selected_families);
+    } else {
+        antigravity.sources.clear();
     }
     Ok(true)
 }
@@ -942,6 +1073,60 @@ fn codex_catalog_sources(
         .collect()
 }
 
+fn antigravity_catalog_sources(
+    discovery: &Discovery,
+    app_data_roots: &[PathBuf],
+) -> Result<Vec<CatalogSource>, Failure> {
+    let parent_links = antigravity::summary_parent_links(app_data_roots, discovery);
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut conv_ids = Vec::with_capacity(discovery.sources.len());
+    for source in &discovery.sources {
+        let conv_id = antigravity::conversation_id_for_source(source);
+        adjacency.entry(conv_id.clone()).or_default();
+        if let Some(parent) = parent_links.get(&conv_id) {
+            adjacency.entry(conv_id.clone()).or_default().insert(parent.clone());
+            adjacency.entry(parent.clone()).or_default().insert(conv_id.clone());
+        }
+        conv_ids.push((conv_id, source));
+    }
+
+    let mut component_by_conv = BTreeMap::new();
+    let mut remaining: BTreeSet<_> = adjacency.keys().cloned().collect();
+    while let Some(start) = remaining.first().cloned() {
+        let mut members = BTreeSet::new();
+        let mut queue = VecDeque::from([start]);
+        while let Some(conv) = queue.pop_front() {
+            if !members.insert(conv.clone()) {
+                continue;
+            }
+            remaining.remove(&conv);
+            queue.extend(adjacency.get(&conv).into_iter().flatten().cloned());
+        }
+        let family = members.first().expect("a component has its starting conversation").clone();
+        component_by_conv.extend(members.into_iter().map(|conv| (conv, family.clone())));
+    }
+
+    conv_ids
+        .into_iter()
+        .map(|(conv_id, source)| {
+            let analytical_selector = derive_agent_thread_id(Agent::Antigravity, &conv_id)
+                .map_err(|error| Failure::runtime(error.to_string()))?
+                .to_string();
+            Ok(CatalogSource {
+                agent: Agent::Antigravity,
+                families: vec![SourceFamily::Antigravity(
+                    component_by_conv.get(&conv_id).cloned().unwrap_or_else(|| conv_id.clone()),
+                )],
+                native_selector: OsString::from(conv_id),
+                analytical_selector,
+                session_selectors: None,
+                paths: source_paths(source),
+                unread: false,
+            })
+        })
+        .collect()
+}
+
 fn source_paths(source: &DiscoveredSource) -> Vec<PathBuf> {
     source.files.files().map(|(path, _)| path.to_owned()).collect()
 }
@@ -999,6 +1184,7 @@ fn session_links(line: &[u8]) -> BTreeSet<String> {
 enum ExplicitDialect {
     Claude(PathBuf),
     Codex(PathBuf),
+    Antigravity(PathBuf),
 }
 
 fn classify_explicit_source(
@@ -1009,8 +1195,23 @@ fn classify_explicit_source(
     if source.join("projects").is_dir() {
         standard_roots.push(ExplicitDialect::Claude(source.join("projects")));
     }
-    if source.join("sessions").is_dir() || source.join("archived_sessions").is_dir() {
+    let has_codex_subdir = |name: &str| {
+        let candidate = source.join(name);
+        candidate.is_dir()
+            || std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    if has_codex_subdir("sessions") || has_codex_subdir("archived_sessions") {
         standard_roots.push(ExplicitDialect::Codex(source.to_owned()));
+    }
+    let is_brain_dir = source.is_dir()
+        && (source.file_name().is_some_and(|name| name == "brain")
+            || std::fs::canonicalize(source)
+                .is_ok_and(|path| path.file_name().is_some_and(|name| name == "brain")));
+    if source.join("brain").is_dir()
+        || source.join(".system_generated").join("logs").is_dir()
+        || is_brain_dir
+    {
+        standard_roots.push(ExplicitDialect::Antigravity(source.to_owned()));
     }
     if !standard_roots.is_empty() {
         return Ok(standard_roots);
@@ -1020,7 +1221,11 @@ fn classify_explicit_source(
     if let Some(missing) = discovery.missing_roots.first() {
         return Err(Failure::runtime(format!("source root does not exist: {}", missing.display())));
     }
-    if let Some(unreadable) = discovery.unreadable.first() {
+    // Only fail on an unreadable explicit root itself when no readable sources exist under
+    // it; unreadable subdirectories inside a readable root degrade to coverage gaps (`uro-57db`).
+    if discovery.sources.is_empty()
+        && let Some(unreadable) = discovery.unreadable.first()
+    {
         return Err(Failure::runtime(format!(
             "cannot inspect source path {}: {:?}",
             unreadable.path.display(),
@@ -1051,9 +1256,10 @@ fn classify_explicit_source(
     match dialect {
         Some(Agent::Claude) => Ok(vec![ExplicitDialect::Claude(source.to_owned())]),
         Some(Agent::Codex) => Ok(vec![ExplicitDialect::Codex(source.to_owned())]),
+        Some(Agent::Antigravity) => Ok(vec![ExplicitDialect::Antigravity(source.to_owned())]),
         Some(Agent::Pi) => Err(Failure::usage("Pi source input is not supported yet")),
         None => Err(Failure::runtime(format!(
-            "source {} contains no readable Claude Code or Codex JSONL records",
+            "source {} contains no readable Claude Code, Codex or Antigravity JSONL records",
             source.display()
         ))),
     }
@@ -1107,6 +1313,19 @@ fn classify_records(lines: &mut PeekLines<'_>, max_line_bytes: u64) -> Option<Ag
         ) {
             return Some(Agent::Claude);
         }
+        if matches!(
+            kind,
+            Some(
+                "PLANNER_RESPONSE"
+                    | "USER_INPUT"
+                    | "SYSTEM_MESSAGE"
+                    | "GENERIC"
+                    | "ERROR_MESSAGE"
+                    | "CHECKPOINT"
+            )
+        ) {
+            return Some(Agent::Antigravity);
+        }
     }
     None
 }
@@ -1129,7 +1348,7 @@ impl Failure {
     fn adapter(error: &AdapterError) -> Self {
         if matches!(error, AdapterError::Reconcile(ReconcileError::CapacityExceeded { .. })) {
             return Self::runtime(format!(
-                "{error}; pass narrower --source roots with --no-default-sources"
+                "{error}; raise --max-ram / --max-rows or pass narrower --source roots with --no-default-sources"
             ));
         }
         Self::runtime(error.to_string())
@@ -1153,19 +1372,51 @@ impl Failure {
     }
 }
 
-fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<String, Failure> {
+#[derive(Debug)]
+struct CommandOutput {
+    text: String,
+    coverage_unmet: Option<String>,
+}
+
+fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandOutput, Failure> {
     let args = command.args();
     let timezone = ResolvedTimeZone::resolve(args.timezone.as_deref())
         .map_err(|error| Failure::usage(error.to_string()))?;
+    let window = TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), &timezone)
+        .map_err(|error| Failure::usage(error.to_string()))?;
+    let allowed_agents: BTreeSet<Agent> = args.agents.iter().copied().map(Agent::from).collect();
     let explicit_selection = args.current || !args.sessions.is_empty() || args.all;
     let wants_current = args.current
         || (!explicit_selection && args.sources.is_empty() && !command.defaults_to_all());
     let wants_all = args.all
         || (!explicit_selection && (command.defaults_to_all() || !args.sources.is_empty()));
-    let current = wants_current
-        .then(|| CurrentEnvironment::from_process().detect(&BTreeSet::new()))
-        .transpose()
-        .map_err(|error| Failure::selection(&error))?;
+    let current = if wants_current {
+        let env = CurrentEnvironment::from_process();
+        match env.detect(&allowed_agents) {
+            Ok(detected) => Some(detected),
+            Err(SelectionError::CurrentNotDetected) if !allowed_agents.is_empty() => {
+                match env.detect(&BTreeSet::new()) {
+                    Ok(detected) => {
+                        return Err(Failure::usage(format!(
+                            "current session is from {}, which is excluded by --agent",
+                            detected.agent.token()
+                        )));
+                    }
+                    Err(SelectionError::AmbiguousCurrent(agents)) => {
+                        let names: Vec<_> = agents.iter().map(|agent| agent.token()).collect();
+                        return Err(Failure::usage(format!(
+                            "current session signals are from {}, which are excluded by --agent",
+                            names.join(", ")
+                        )));
+                    }
+                    Err(other) => return Err(Failure::selection(&other)),
+                }
+            }
+            Err(error) => return Err(Failure::selection(&error)),
+        }
+    } else {
+        None
+    };
     let scope = args.scope.map_or_else(
         || {
             if wants_current || !args.sessions.is_empty() {
@@ -1184,48 +1435,63 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<String, 
         ..SelectionQuery::default()
     };
     let selection_name = selection_name(&query);
-    let corpus = Corpus::discover(args, &query, stats)?;
+    let corpus = Corpus::discover(args, &query, &allowed_agents, stats)?;
     let started = Instant::now();
     let selected = corpus.index.select(&query).map_err(|error| Failure::selection(&error))?;
     let all = query.all && query.current.is_none() && query.sessions.is_empty();
     let sources = corpus.sources();
-    let metadata = QueryMetadata::new(command.name(), selection_name, scope, &timezone);
+    let agent_tokens: Vec<String> =
+        allowed_agents.iter().map(|agent| agent.token().to_owned()).collect();
+    let metadata = QueryMetadata::new(command.name(), selection_name, scope, &timezone)
+        .with_agents(agent_tokens)
+        .with_time_window(args.since.clone(), args.until.clone(), window);
 
-    let mut output = match command {
+    let (mut output, pricing) = match command {
         Command::Report(report_args) => {
             let groups = report_args.group_by.iter().copied().map(GroupBy::from).collect();
             let document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            match args.format {
+            let text = match args.format {
                 OutputFormat::Table => crate::render::report(&document, color),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
-            }
+            };
+            (text, document.pricing)
         }
         Command::Daily(_) => {
-            let document = daily(&sources, &selected, all, metadata, &timezone)
+            let document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            match args.format {
+            let text = match args.format {
                 OutputFormat::Table => crate::render::daily(&document, color),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
-            }
+            };
+            (text, document.pricing)
         }
         Command::Sessions(_) => {
             let document = sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            match args.format {
+            let text = match args.format {
                 OutputFormat::Table => crate::render::sessions(&document, color),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
-            }
+            };
+            (text, document.pricing)
         }
     };
     if !output.ends_with('\n') {
         output.push('\n');
     }
+    let coverage_unmet = if args.pricing.require_priced && pricing.has_unpriced() {
+        Some(format!(
+            "pricing coverage unmet (--require-priced): {} unpriced request(s), {} partially priced request(s), {} unpriced token(s)",
+            pricing.unpriced_requests, pricing.partially_priced_requests, pricing.unpriced_tokens
+        ))
+    } else {
+        None
+    };
     stats.phase("query_render", started);
-    Ok(output)
+    Ok(CommandOutput { text: output, coverage_unmet })
 }
 
 fn selection_name(query: &SelectionQuery) -> String {
@@ -1469,6 +1735,7 @@ mod tests {
         assert_eq!(Exit::Success.code(), 0);
         assert_eq!(Exit::Runtime.code(), 1);
         assert_eq!(Exit::Usage.code(), 2);
+        assert_eq!(Exit::CoverageUnmet.code(), 3);
     }
 
     #[test]
@@ -1854,10 +2121,13 @@ mod tests {
             scope: Some(Scope::Descendants),
             ..SelectionQuery::default()
         };
+        let mut analytical_ag = roots::Discovery::default();
         assert!(
             narrow_discoveries(
                 &mut analytical_claude,
                 &mut analytical_codex,
+                &mut analytical_ag,
+                &[],
                 &analytical_query,
                 &unlimited()
             )
@@ -1867,6 +2137,7 @@ mod tests {
 
         let mut claude = original;
         let mut codex = roots::Discovery::default();
+        let mut ag = roots::Discovery::default();
         let query = SelectionQuery {
             current: Some(CurrentSession {
                 agent: Agent::Claude,
@@ -1876,7 +2147,10 @@ mod tests {
             ..SelectionQuery::default()
         };
 
-        assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+        assert!(
+            narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                .unwrap()
+        );
         assert_eq!(claude.sources.len(), 2);
 
         let ingested = claude_project::ingest_discovery(claude, false).unwrap();
@@ -1967,8 +2241,10 @@ mod tests {
             };
             let mut claude = discovery;
             let mut codex = roots::Discovery::default();
+            let mut ag = roots::Discovery::default();
             assert!(
-                narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap(),
+                narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                    .unwrap(),
                 "{selector} narrows discovery"
             );
             let mut files: Vec<_> = claude
@@ -2138,7 +2414,11 @@ mod tests {
                 scope: Some(Scope::Descendants),
                 ..SelectionQuery::default()
             };
-            assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+            let mut ag = roots::Discovery::default();
+            assert!(
+                narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                    .unwrap()
+            );
             assert_eq!(codex.sources.len(), 2);
             let ingested = codex_rollout::ingest_discovery(codex, true).unwrap();
             let mut index = SessionIndex::default();
@@ -2162,7 +2442,11 @@ mod tests {
             ..SelectionQuery::default()
         };
 
-        assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+        let mut ag = roots::Discovery::default();
+        assert!(
+            narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                .unwrap()
+        );
         assert_eq!(codex.sources.len(), 1);
         codex_rollout::ingest_discovery(codex, true).unwrap();
     }
@@ -2219,7 +2503,11 @@ mod tests {
             ..SelectionQuery::default()
         };
 
-        assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+        let mut ag = roots::Discovery::default();
+        assert!(
+            narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                .unwrap()
+        );
         assert_eq!(codex.sources.len(), 3, "spawn and fork links form one support family");
         let ingested = codex_rollout::ingest_discovery(codex, true).unwrap();
         let mut index = SessionIndex::default();
@@ -2356,7 +2644,11 @@ mod tests {
             scope: Some(Scope::Descendants),
             ..SelectionQuery::default()
         };
-        assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+        let mut ag = roots::Discovery::default();
+        assert!(
+            narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                .unwrap()
+        );
         let kept: Vec<String> =
             codex.sources.iter().map(|source| codex_thread_from_locator(&source.locator)).collect();
         assert_eq!(
@@ -2450,16 +2742,28 @@ mod tests {
         let phases: Vec<_> = stats.phases.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             phases,
-            ["discovery", "codex_ingest", "claude_ingest", "session_index", "query_render"]
+            [
+                "discovery",
+                "codex_ingest",
+                "claude_ingest",
+                "antigravity_ingest",
+                "session_index",
+                "query_render",
+            ]
         );
-        let [codex, claude] = stats.agents.as_slice() else {
+        let [codex, claude, antigravity] = stats.agents.as_slice() else {
             panic!("expected one row per agent: {:?}", stats.agents);
         };
-        assert_eq!((claude.agent, codex.agent), ("claude", "codex"));
+        assert_eq!(
+            (claude.agent, codex.agent, antigravity.agent),
+            ("claude", "codex", "antigravity")
+        );
         assert!(claude.sources > 0 && claude.requests > 0, "{claude:?}");
         assert!(claude.observations >= u64::try_from(claude.requests).unwrap(), "{claude:?}");
         assert_eq!(codex.sources, 0);
         assert_eq!(codex.observations, 0);
+        assert_eq!(antigravity.sources, 0);
+        assert_eq!(antigravity.observations, 0);
     }
 
     #[test]
@@ -2535,7 +2839,7 @@ mod tests {
         assert_eq!(
             failure.message,
             "9000001 request observations exceed the reconciliation capacity of 9000000 compact \
-             rows (8 GiB); pass narrower --source roots with --no-default-sources"
+             rows (8 GiB); raise --max-ram / --max-rows or pass narrower --source roots with --no-default-sources"
         );
     }
 
@@ -2556,6 +2860,49 @@ mod tests {
         assert_eq!(exit, Exit::Runtime);
         let diagnostic = String::from_utf8(stderr).expect("stderr is UTF-8");
         assert!(diagnostic.starts_with("error: failed to write output"), "{diagnostic}");
+    }
+
+    #[test]
+    fn explicit_antigravity_brain_and_conversation_dirs_ignore_scratch_jsonl() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let conv = root.path().join("brain/conv-direct-test");
+        let logs = conv.join(".system_generated/logs");
+        let scratch = conv.join("scratch");
+        fs::create_dir_all(&logs).expect("logs dir");
+        fs::create_dir_all(&scratch).expect("scratch dir");
+        fs::write(
+            logs.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-01T10:00:00Z","#,
+                r#""model":"gemini-2.5-pro","input_tokens":100,"cache_read_tokens":20,"output_tokens":30}"#,
+                "\n"
+            ),
+        )
+        .expect("write transcript");
+        // A stray Claude-shaped JSONL inside scratch/ must not confuse dialect detection.
+        fs::write(
+            scratch.join("notes.jsonl"),
+            r#"{"type":"assistant","sessionId":"stray","message":{"id":"m1","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        )
+        .expect("write stray scratch");
+
+        for explicit in [root.path().join("brain"), conv.clone()] {
+            let cli = Cli::try_parse_from([
+                "urollup",
+                "report",
+                "--no-default-sources",
+                "--source",
+                explicit.to_str().expect("utf8 path"),
+                "--format",
+                "json",
+            ])
+            .expect("parse args");
+            let output = execute(&cli.command, false, &mut Stats::default())
+                .expect("direct brain/ or conversation dir ingests cleanly");
+            let json: serde_json::Value = serde_json::from_str(&output.text).expect("valid json");
+            assert_eq!(json["totals"]["requests"]["owned"], 1, "for {explicit:?}: {}", output.text);
+            assert_eq!(json["totals"]["tokens"]["total"], 150, "for {explicit:?}: {}", output.text);
+        }
     }
 
     #[test]

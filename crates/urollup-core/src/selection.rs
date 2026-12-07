@@ -19,6 +19,8 @@ pub enum Agent {
     Claude,
     /// Codex.
     Codex,
+    /// Gemini Antigravity.
+    Antigravity,
     /// Pi, recognized for current-session diagnostics but not yet supported.
     Pi,
 }
@@ -29,6 +31,7 @@ impl Agent {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
             Self::Pi => "pi",
         }
     }
@@ -95,6 +98,7 @@ impl IndexedSession {
                 })
             }
             Agent::Codex => key.get("thread_id").cloned(),
+            Agent::Antigravity => key.get("conversation_id").cloned(),
             Agent::Pi => None,
         }
     }
@@ -351,6 +355,9 @@ impl SessionIndex {
                 let expected = hook.agent_id.as_ref().unwrap_or(&hook.session_id);
                 session.thread.native_key.get("thread_id") == Some(expected)
             }
+            Agent::Antigravity => {
+                session.thread.native_key.get("conversation_id") == Some(&hook.session_id)
+            }
             Agent::Pi => false,
         };
         if !matches {
@@ -365,7 +372,7 @@ impl SessionIndex {
 fn codex_locator_thread(agent: Agent, thread: &Thread) -> Option<&str> {
     match agent {
         Agent::Codex => thread.native_key.get("thread_id").map(String::as_str),
-        Agent::Claude | Agent::Pi => None,
+        Agent::Claude | Agent::Antigravity | Agent::Pi => None,
     }
 }
 
@@ -382,6 +389,11 @@ fn native_selectors(session: &IndexedSession) -> BTreeSet<&str> {
         Agent::Codex => {
             if let Some(thread) = session.thread.native_key.get("thread_id") {
                 selectors.insert(thread.as_str());
+            }
+        }
+        Agent::Antigravity => {
+            if let Some(conv) = session.thread.native_key.get("conversation_id") {
+                selectors.insert(conv.as_str());
             }
         }
         Agent::Pi => {}
@@ -411,6 +423,7 @@ impl CurrentEnvironment {
             "CLAUDE_CODE_SESSION_ID",
             "CODEX_THREAD_ID",
             "CODEX_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
             "PI_SESSION_ID",
             "PI_SESSION_FILE",
         ]
@@ -434,15 +447,20 @@ impl CurrentEnvironment {
         let admits = |agent| allowed.is_empty() || allowed.contains(&agent);
         let value = |name: &str| self.variables.get(name).filter(|value| !value.is_empty());
         let mut candidates = Vec::new();
-        if admits(Agent::Claude) {
-            if let Some(id) = value("CLAUDE_CODE_SESSION_ID") {
-                candidates.push(CurrentSession { agent: Agent::Claude, selector: id.clone() });
-            }
+        if admits(Agent::Claude)
+            && let Some(id) = value("CLAUDE_CODE_SESSION_ID")
+        {
+            candidates.push(CurrentSession { agent: Agent::Claude, selector: id.clone() });
         }
-        if admits(Agent::Codex) {
-            if let Some(id) = value("CODEX_THREAD_ID") {
-                candidates.push(CurrentSession { agent: Agent::Codex, selector: id.clone() });
-            }
+        if admits(Agent::Codex)
+            && let Some(id) = value("CODEX_THREAD_ID")
+        {
+            candidates.push(CurrentSession { agent: Agent::Codex, selector: id.clone() });
+        }
+        if admits(Agent::Antigravity)
+            && let Some(id) = value("ANTIGRAVITY_CONVERSATION_ID")
+        {
+            candidates.push(CurrentSession { agent: Agent::Antigravity, selector: id.clone() });
         }
         if admits(Agent::Pi) {
             let file = value("PI_SESSION_FILE");
@@ -815,6 +833,7 @@ mod tests {
                 let ingested = match agent {
                     Agent::Claude => claude_project::ingest_root(&case),
                     Agent::Codex | Agent::Pi => codex_rollout::ingest_root(&case),
+                    Agent::Antigravity => crate::adapters::antigravity::ingest_root(&case),
                 };
                 let Ok(ingested) = ingested else { continue };
                 let mut index = SessionIndex::default();

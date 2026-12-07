@@ -25,7 +25,8 @@ use self::line::{
     DecodedLimits, EventType, HistoryBoundary, Line, Payload, RecordType, UsageFields,
 };
 use super::{AdapterError, Decoding, Ingested};
-use crate::ledger::admission::MemoryAdmission;
+use crate::ledger::admission::deep_size::DeepSize;
+use crate::ledger::admission::{Component, MemoryAdmission, model};
 use crate::ledger::capacity::ObservationCapacity;
 use crate::ledger::counters::{CounterEvent, RunningTotal};
 use crate::ledger::coverage::{CoverageGap, UnobservedReason};
@@ -39,7 +40,6 @@ use crate::ledger::identity::{AnalyticalId, IdPrefix, KeyComponent, StoredIdenti
 use crate::ledger::names::Name;
 use crate::ledger::reconcile::{
     LatestRevision, ObservationRole, OwnerEvidence, ReconcileInput, RequestObservation,
-    reconcile_with_capacity,
 };
 use crate::ledger::scope::{ComponentRole, ComponentSlot, IdScope, IdentityBasis, KeySpec};
 use crate::ledger::tokens::{
@@ -127,6 +127,135 @@ pub(crate) const TURN_STATE_PER_CONTEXT: u64 = {
 pub(crate) const JOIN_PAIR_BYTES: u64 =
     size_of::<(usize, Option<Result<(ManifestEntry, DecodedRollout), AdapterError>>)>() as u64;
 
+/// What decoding and observing a rollout charge beside its records and κ, by the costing
+/// rule (scalable-ingestion plan, "Reservation Model"): the one-time bases of the
+/// structures a rollout grows, charged at its first push into each, and the per-entry
+/// shares of those it pushes into.
+mod charges {
+    use std::mem::size_of;
+
+    use super::{
+        Diagnostic, ParsedRecord, PricingContext, ProviderLimitObservation, RateLimits,
+        SettingsSnapshot, Sym, TurnContext, TurnDigest,
+    };
+    use crate::ledger::admission::model::{grown_vec_base, hash_base, hash_entry};
+    use crate::ledger::coverage::CoverageGap;
+
+    const fn size<T>() -> u64 {
+        size_of::<T>() as u64
+    }
+
+    /// Per new symbol of a rollout's string table: its end offset and its index's link to
+    /// the previous symbol with its hash, each in a vector that grows by doubling, and its
+    /// hash entry. Its text adds 3 × its bytes, as the text grows by doubling too.
+    pub(super) const SYMBOL: u64 =
+        3 * size::<usize>() + 3 * size::<Option<Sym>>() + hash_entry(size::<(u64, Sym)>());
+
+    /// A rollout's string table before its first symbol: its text, end offsets, links and
+    /// hash index.
+    pub(super) const STRING_TABLE: u64 = grown_vec_base(1)
+        + grown_vec_base(size::<usize>())
+        + grown_vec_base(size::<Option<Sym>>())
+        + hash_base(size::<(u64, Sym)>());
+
+    /// A rollout's record vector before its first record.
+    pub(super) const RECORDS: u64 = grown_vec_base(size::<ParsedRecord>());
+
+    /// A rollout's packed usage counts before their first byte; each byte adds 3, as the
+    /// buffer grows by doubling.
+    pub(super) const COUNTS: u64 = grown_vec_base(1);
+
+    /// A `thread_settings_applied` record's boxed snapshot.
+    pub(super) const SETTINGS: u64 =
+        crate::ledger::admission::model::allocation(size::<SettingsSnapshot>());
+
+    /// A thread's pricing context in observation's per-thread map, per `session_meta` or
+    /// settings record that sets one.
+    pub(super) const PRICING_ENTRY: u64 = hash_entry(size::<(Sym, PricingContext)>());
+
+    /// The per-rollout maps and vectors observation builds before their first entry: the
+    /// turn contexts, the thread pricing contexts, each thread's latest response and the
+    /// rollout's own responses (whose entries κ's construction share covers), the limit
+    /// streams' first node, and the vectors of limit rows, diagnostics and gaps; and the
+    /// transient scratch of one observation at a time, its key's derivation
+    /// ([`KEY_DERIVATION`]) and the text of its counter signature and limit stream.
+    ///
+    /// [`KEY_DERIVATION`]: crate::ledger::admission::model::KEY_DERIVATION
+    pub(super) const OBSERVE_BASES: u64 = crate::ledger::admission::model::KEY_DERIVATION
+        + hash_base(size::<(Sym, TurnContext)>())
+        + hash_base(size::<(Sym, PricingContext)>())
+        + hash_base(size::<(&str, Sym)>())
+        + hash_base(size::<Sym>())
+        + super::STREAM_NODE
+        + grown_vec_base(size::<ProviderLimitObservation>())
+        + grown_vec_base(size::<Diagnostic>())
+        + GAPS;
+
+    /// A rollout's coverage gaps: at most two, one for unverified usage and one for
+    /// inconsistent usage, each citing at most [`SAMPLE_EVIDENCE_LIMIT`] records.
+    ///
+    /// [`SAMPLE_EVIDENCE_LIMIT`]: crate::ledger::diagnostics::SAMPLE_EVIDENCE_LIMIT
+    pub(super) const GAPS: u64 =
+        crate::ledger::admission::model::grown_vec(2, size::<CoverageGap>())
+            + 2 * crate::ledger::admission::model::grown_vec(
+                crate::ledger::diagnostics::SAMPLE_EVIDENCE_LIMIT as u64,
+                size::<crate::sources::evidence::EvidenceRef>(),
+            );
+
+    /// A distinct rate-limit snapshot's shared allocation, beside its text and windows.
+    pub(super) const SNAPSHOT: u64 = crate::ledger::admission::model::arc(size::<RateLimits>());
+
+    /// A root rollout's turn digests before the first, collected and shrunk.
+    pub(super) const ROOT_TURNS: u64 = grown_vec_base(size::<TurnDigest>());
+
+    /// What `normalize` builds before its first entry, beside the per-rollout rows
+    /// decoding charged ([`super::normalized_rows`]): the source table's collected
+    /// vector and its sort's minimum scratch; the first nodes of the version, native
+    /// thread, metadata and thread maps; the bases of its relationship, observation, limit,
+    /// diagnostic and gap vectors; the duplicate-location index's and the loss summary's
+    /// first nodes, its cited evidence and its detail's first buffer; and the bases of its
+    /// turn, lineage, complete, inferring and total maps.
+    pub(super) const NORMALIZE_BASES: u64 = {
+        use crate::ledger::admission::model::{allocation, btree_node, sized_vec, sizes};
+        let string = size::<String>();
+        grown_vec_base(sizes::ID)
+            + sized_vec(48, sizes::ID)
+            + btree_node(sizes::ID, string)
+            + btree_node(string, 0)
+            + btree_node(
+                string,
+                size::<(super::SessionMeta, crate::sources::evidence::EvidenceRef)>(),
+            )
+            + btree_node(sizes::ID, sizes::THREAD)
+            + grown_vec_base(size::<crate::ledger::entities::Relationship>())
+            + grown_vec_base(sizes::OBSERVATION)
+            + grown_vec_base(size::<ProviderLimitObservation>())
+            + grown_vec_base(size::<Diagnostic>())
+            + grown_vec_base(size::<CoverageGap>())
+            + btree_node(sizes::STR, sizes::LIST)
+            + btree_node(sizes::STR, size::<u64>())
+            + grown_vec_base(size::<crate::sources::evidence::EvidenceRef>())
+            + allocation(super::LOSS_DETAIL)
+            + 2 * hash_base(string + size::<std::collections::HashSet<TurnDigest>>())
+            + hash_base(string)
+            + 2 * hash_base(sizes::STR)
+    };
+}
+
+/// The node of the per-rollout map from limit stream to its latest snapshot, which
+/// observation charges at its first stream.
+const STREAM_NODE: u64 = crate::ledger::admission::model::btree_node(
+    size_of::<LimitStream>() as u64,
+    size_of::<Arc<RateLimits>>() as u64,
+);
+
+/// Each new limit stream's entry in that map, with the copy of its limit name its key
+/// holds.
+const STREAM_ENTRY: u64 = crate::ledger::admission::model::btree_entry(
+    size_of::<LimitStream>() as u64,
+    size_of::<Arc<RateLimits>>() as u64,
+);
+
 /// Everything one rollout contributes before normalization.
 struct ParsedSource {
     /// The source ID every record of the rollout shares; `None` only without records.
@@ -152,6 +281,12 @@ struct ParsedSource {
     /// Turn-ID digests from this rollout when it is a root, collected while decoding so
     /// normalization does not walk every record again to build [`KnownTurns`].
     root_turns: Vec<TurnDigest>,
+    /// The limit rows decoding charged: one per window of each distinct rate-limit
+    /// snapshot. Observation charges any row past these where it pushes it.
+    limit_rows: u64,
+    /// The rows decoding charged for this rollout's thread and for normalization's
+    /// per-thread and per-source state ([`normalized_rows`]), which construction holds.
+    rows: u64,
 }
 
 /// One rollout after decode: usage-bearing files are observed on the worker so their
@@ -164,6 +299,8 @@ enum DecodedRollout {
 /// A rollout whose records were observed and dropped on the decoding worker.
 struct ObservedSource {
     id: Option<AnalyticalId>,
+    /// The rows decoding charged for its thread and normalization ([`ParsedSource::rows`]).
+    rows: u64,
     file_thread: String,
     metas: SourceMetas,
     root_turns: Vec<TurnDigest>,
@@ -307,6 +444,38 @@ impl SessionMeta {
     }
 }
 
+impl DeepSize for SessionMeta {
+    fn heap(&self) -> u64 {
+        let Self {
+            source,
+            thread_source,
+            project,
+            parent_thread_id,
+            forked_from_id,
+            subagent_history_start_ordinal: _,
+            paginated: _,
+            history_base: _,
+            subagent_source: _,
+        } = self;
+        [source, thread_source, project, parent_thread_id, forked_from_id]
+            .into_iter()
+            .fold(0, |total, text| total.saturating_add(text.heap()))
+    }
+}
+
+impl DeepSize for SourceMetas {
+    fn heap(&self) -> u64 {
+        let Self { cli_version, root: _, own, foreign: _, lineage: _, spawn_parent: _ } = self;
+        let own = own.as_ref().map_or(0, |own| {
+            crate::ledger::admission::model::allocation(count(
+                size_of::<(SessionMeta, EvidenceRef)>(),
+            ))
+            .saturating_add(own.0.heap())
+        });
+        cli_version.heap().saturating_add(own)
+    }
+}
+
 /// What normalization reads from a rollout's `session_meta` records, summarized while
 /// the rollout decodes.
 #[derive(Default)]
@@ -400,6 +569,7 @@ fn pack_usage(counts: &mut Vec<u8>, mask: &mut UsageMask, slot: u32, usage: Opti
 }
 
 /// Reads a rollout's packed counts back, record by record in record order.
+#[derive(Clone)]
 struct CountReader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -459,6 +629,13 @@ struct RateLimits {
     limit_name: Option<String>,
     windows: Vec<&'static str>,
     native: String,
+}
+
+impl DeepSize for RateLimits {
+    fn heap(&self) -> u64 {
+        let Self { limit_name, windows, native } = self;
+        limit_name.heap().saturating_add(windows.heap()).saturating_add(native.heap())
+    }
 }
 
 /// A turn's model, reasoning effort and pricing context.
@@ -583,6 +760,13 @@ struct Strings {
     ends: Vec<usize>,
 }
 
+impl DeepSize for Strings {
+    fn heap(&self) -> u64 {
+        let Self { text, ends } = self;
+        text.heap().saturating_add(ends.heap())
+    }
+}
+
 impl Strings {
     fn resolve(&self, sym: Sym) -> &str {
         let index = sym.index();
@@ -701,27 +885,43 @@ pub fn ingest_discovery_with_capacity(
     )
 }
 
+/// Newest tested Codex CLI version for format-drift warnings (`uro-4z5o`).
+const NEWEST_TESTED_CODEX_VERSION: (u64, u64, u64) = (0, 160, 0);
+const NEWEST_TESTED_CODEX_LABEL: &str = "0.160.0";
+
 /// Reads discovered Codex rollouts under the invocation's admission ledger.
 ///
 /// The decode checkpoint charges the worker slots and releases the coordinating slot;
-/// rollouts then decode on `min(workers, slots)` threads, each read under the ledger, and
-/// each rollout's source rows are charged before its worker returns it
-/// ([`Decoding`]). A refusal returns [`AdapterError::Capacity`], or, for the row
-/// ceiling, [`crate::ledger::reconcile::ReconcileError::CapacityExceeded`].
+/// rollouts then decode on `min(workers, slots)` threads, each read under the ledger.
+/// Each retained record is charged before it is pushed: the record, κ when it bears a
+/// request, its payloads and limit rows; each rollout's source rows and the rows its
+/// thread adds to later phases are charged before its worker returns it, and a rollout
+/// observed on its worker charges what observing it builds. New process interns are
+/// charged to the ledger on every thread that decodes or normalizes. The construction
+/// checkpoint then replaces decode's charges with an estimate from exact counts,
+/// reconciliation checkpoints before the key graph, at `Order` and once observations are
+/// released, and the commit holds what the ledger retains ([`super::Retained`]).
+///
+/// A refusal returns [`AdapterError::Capacity`], or, for the row ceiling,
+/// [`crate::ledger::reconcile::ReconcileError::CapacityExceeded`].
 pub fn ingest_discovery_with_admission(
     discovery: Discovery,
     missing_is_error: bool,
     decoding: &Decoding<'_>,
 ) -> Result<Ingested, AdapterError> {
-    if let (true, Some(root)) = (missing_is_error, discovery.missing_roots.first()) {
-        return Err(AdapterError::MissingRoot(root.clone()));
+    let mut dangling_roots: u64 = 0;
+    for root in &discovery.missing_roots {
+        // A dangling symlink (e.g., `archived_sessions` pointing at an unmounted volume)
+        // degrades to a coverage gap and diagnostic (`uro-a1tn`) instead of aborting,
+        // while a truly nonexistent explicit root still errors.
+        if std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            dangling_roots = dangling_roots.saturating_add(1);
+        } else if missing_is_error {
+            return Err(AdapterError::MissingRoot(root.clone()));
+        }
     }
-    if let Some(unreadable) = discovery.unreadable.first() {
-        return Err(AdapterError::UnreadablePath {
-            path: unreadable.path.clone(),
-            kind: unreadable.kind,
-        });
-    }
+    let (unreadable_diag, unreadable_gaps) =
+        super::unreadable_path_losses(&discovery.unreadable, "Codex");
 
     let threads = decoding.begin(Agent::Codex, discovery.sources.len())?;
     let thread_ids = Arc::new(thread_ids_from_locators(
@@ -755,10 +955,23 @@ pub fn ingest_discovery_with_admission(
     }
     let manifest = SnapshotManifest { entries, skipped_links: discovery.skipped_links };
 
-    normalize(rollouts, manifest, Arc::unwrap_or_clone(thread_ids), &decoding.row_ceiling())
+    // The coordinating thread interns as it observes waiting rollouts and reconciles.
+    let thread_ids = Arc::unwrap_or_clone(thread_ids);
+    decoding.admission.scope(|| {
+        normalize(
+            rollouts,
+            manifest,
+            thread_ids,
+            decoding,
+            dangling_roots,
+            unreadable_diag,
+            unreadable_gaps,
+        )
+    })
 }
 
-/// Reads one rollout, independently of every other source, and charges its source rows.
+/// Reads one rollout, independently of every other source, and charges its source rows
+/// and the rows its thread adds to normalization and every later phase.
 fn decode_source(
     source: &DiscoveredSource,
     decoding: &Decoding<'_>,
@@ -776,6 +989,7 @@ fn decode_source(
         .files
         .primary()
         .map_or_else(|| source.root.join(&source.locator), |(path, _)| path.to_owned());
+    decoding.charge(Component::Payloads, SourceDecoder::charge_new(&rollout.thread_id), &path)?;
     let mut decoder = SourceDecoder::new(&rollout.thread_id);
     let entry = read_source(&spec, &source.files, &ReadOptions::default(), admission, |raw| {
         decoder.decode_with_admission(raw, Some(admission))
@@ -783,8 +997,12 @@ fn decode_source(
     .map_err(|source| AdapterError::Read { path: path.clone(), source })?;
     let mut parsed = decoder.finish();
     parsed.id = entry.source.as_ref().map(|source| source.id.clone());
+    // The locator diagnostics name.
+    decoding.charge(Component::Payloads, model::allocation(count(source.locator.len())), &path)?;
     parsed.locator.clone_from(&source.locator);
     decoding.charge_source_rows(&entry, parsed.metas.cli_version.as_deref(), &path)?;
+    parsed.rows = normalized_rows(&parsed, &entry)?;
+    decoding.charge(Component::Sources, parsed.rows, &path)?;
     Ok((entry, parsed))
 }
 
@@ -817,6 +1035,19 @@ struct SourceDecoder {
     skipped: u64,
     last_limits: Option<Arc<RateLimits>>,
     observation_slots: usize,
+    /// The limit rows charged so far: one per window of each distinct snapshot.
+    limit_rows: u64,
+    /// The `turn_context` records decoded so far.
+    turn_contexts: u64,
+}
+
+/// What a rollout's decoder held before a line, so the line is charged what it added.
+struct Footprint {
+    text: usize,
+    symbols: usize,
+    counts: usize,
+    metas: u64,
+    limits: Option<Arc<RateLimits>>,
 }
 
 impl SourceDecoder {
@@ -833,7 +1064,15 @@ impl SourceDecoder {
             skipped: 0,
             last_limits: None,
             observation_slots: 0,
+            limit_rows: 0,
+            turn_contexts: 0,
         }
+    }
+
+    /// What a decoder for a rollout of `file_thread` holds before its first line: its
+    /// string table, with the thread's symbol.
+    fn charge_new(file_thread: &str) -> u64 {
+        charges::STRING_TABLE + 3 * count(file_thread.len()) + charges::SYMBOL
     }
 
     fn finish(self) -> ParsedSource {
@@ -846,6 +1085,7 @@ impl SourceDecoder {
             metas,
             skipped,
             observation_slots,
+            limit_rows,
             ..
         } = self;
         // Decoding grows the buffers by doubling; release the unused tails before the
@@ -868,6 +1108,8 @@ impl SourceDecoder {
             counter_scope,
             observation_slots,
             root_turns,
+            limit_rows,
+            rows: 0,
         }
     }
 
@@ -901,9 +1143,14 @@ impl SourceDecoder {
         let Ok(line) = Line::read(raw.bytes) else {
             return RecordDisposition::Malformed;
         };
+        let before = self.footprint();
         let Some(kind) = self.record_kind(line.record_type, line.payload, raw.evidence) else {
             return self.skip();
         };
+        // A new process intern the record named stops the invocation when it is refused.
+        if admission.is_some_and(MemoryAdmission::stopped) {
+            return RecordDisposition::Stop;
+        }
         let request_bearing = match &kind {
             RecordKind::UsageRecord(_) => true,
             RecordKind::Compacted(latest) => latest.is_some(),
@@ -913,6 +1160,11 @@ impl SourceDecoder {
             | RecordKind::ThreadSettingsApplied { .. } => false,
         };
         if request_bearing && admission.is_some_and(|budget| !budget.reserve_row(Agent::Codex)) {
+            return RecordDisposition::Stop;
+        }
+        if let Some(admission) = admission
+            && !self.charge(admission, &kind, request_bearing, &before)
+        {
             return RecordDisposition::Stop;
         }
         // The `src-` ID lives on the manifest entry; evidence carries a local index.
@@ -933,6 +1185,82 @@ impl SourceDecoder {
             kind,
         });
         RecordDisposition::Decoded
+    }
+
+    fn footprint(&self) -> Footprint {
+        Footprint {
+            text: self.interner.strings.text.len(),
+            symbols: self.interner.strings.ends.len(),
+            counts: self.counts.len(),
+            metas: self.metas.heap(),
+            limits: self.last_limits.clone(),
+        }
+    }
+
+    /// Charges a decoded record before it is retained (scalable-ingestion plan, "Phases and
+    /// Checkpoints"): the record, κ when it bears a request, and its payloads, which are the
+    /// strings and counts it added to its rollout's tables, the session metadata it set, its
+    /// settings snapshot, its turn state, a thread pricing entry, and a distinct rate-limit
+    /// snapshot with its limit rows. The strings and counts were added while the line was
+    /// read, so they are charged just after, within the line's own need. `false` when
+    /// admission refuses.
+    fn charge(
+        &mut self,
+        admission: &MemoryAdmission,
+        kind: &RecordKind,
+        request_bearing: bool,
+        before: &Footprint,
+    ) -> bool {
+        let records = model::decoded_record(Agent::Codex)
+            + if self.records.is_empty() { charges::RECORDS } else { 0 };
+        let kappa = if request_bearing { model::kappa(Agent::Codex) } else { 0 };
+        let strings = &self.interner.strings;
+        let counts_base =
+            if before.counts == 0 && !self.counts.is_empty() { charges::COUNTS } else { 0 };
+        let mut payloads = 3 * count(strings.text.len().saturating_sub(before.text))
+            + charges::SYMBOL * count(strings.ends.len().saturating_sub(before.symbols))
+            + 3 * count(self.counts.len().saturating_sub(before.counts))
+            + counts_base
+            + self.metas.heap().saturating_sub(before.metas);
+        let mut limits = 0;
+        match kind {
+            RecordKind::TurnContext { .. } => {
+                payloads += model::CODEX_TURN_STATE
+                    + if self.turn_contexts == 0 { charges::ROOT_TURNS } else { 0 };
+                self.turn_contexts += 1;
+            }
+            RecordKind::SessionMeta { provider, .. } => {
+                if provider.is_some() {
+                    payloads += charges::PRICING_ENTRY;
+                }
+            }
+            RecordKind::ThreadSettingsApplied { settings, .. } => {
+                if settings.is_some() {
+                    payloads += charges::SETTINGS + charges::PRICING_ENTRY;
+                }
+            }
+            RecordKind::TokenCount { limits: Some(snapshot), .. } => {
+                let shared =
+                    before.limits.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, snapshot));
+                if !shared {
+                    let rows = count(snapshot.windows.len());
+                    payloads += charges::SNAPSHOT + snapshot.heap();
+                    limits += rows * model::limit_row();
+                    self.limit_rows += rows;
+                }
+            }
+            RecordKind::TokenCount { limits: None, .. }
+            | RecordKind::UsageRecord(_)
+            | RecordKind::Compacted(_) => {}
+        }
+        [
+            (Component::Records, records),
+            (Component::Kappa, kappa),
+            (Component::Payloads, payloads),
+            (Component::Limits, limits),
+        ]
+        .into_iter()
+        .all(|(component, bytes)| bytes == 0 || admission.charge(component, bytes))
     }
 
     /// The accounting fields of a relevant record, or `None` for a record the adapter skips.
@@ -1021,8 +1349,8 @@ impl SourceDecoder {
                 project: payload
                     .cwd
                     .as_deref()
-                    .and_then(|cwd| Path::new(cwd).file_name())
-                    .map(|name| name.to_string_lossy().into_owned()),
+                    .and_then(super::project_name_from_cwd)
+                    .map(str::to_owned),
                 parent_thread_id: payload.parent_thread_id.map(Cow::into_owned),
                 forked_from_id: payload.forked_from_id.map(Cow::into_owned),
                 subagent_history_start_ordinal: payload.subagent_history_start_ordinal,
@@ -1074,7 +1402,13 @@ pub fn rollout_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         let candidates = [root.join("sessions"), root.join("archived_sessions")];
         let mut found_layout = false;
         for candidate in candidates {
-            if candidate.is_dir() {
+            // Keep dangling symlinks (e.g., an unmounted archive volume) so discovery
+            // reports them as a gap instead of silently dropping them (`uro-a1tn`), without
+            // misclassifying stray regular files named `sessions`/`archived_sessions`.
+            if candidate.is_dir()
+                || std::fs::symlink_metadata(&candidate)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
                 expanded.push(candidate);
                 found_layout = true;
             }
@@ -1084,6 +1418,26 @@ pub fn rollout_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     expanded
+}
+
+/// The discovery metadata a Codex ingest of `discovery` holds until it commits
+/// (scalable-ingestion plan, "Reservation Model"): the discovery itself and the map of each
+/// rollout's thread ID to its analytical ID, built from the locators before decode, an
+/// entry per rollout as an upper bound.
+pub fn discovery_heap(discovery: &Discovery) -> u64 {
+    use model::{allocation, arc, btree_entry, btree_node, sizes};
+    let string = count(size_of::<String>());
+    let entries = discovery.sources.iter().fold(0, |total: u64, source| {
+        let thread = rollout_name(&source.locator).thread_id;
+        total
+            .saturating_add(btree_entry(string, sizes::ID))
+            .saturating_add(allocation(count(thread.len())))
+    });
+    discovery
+        .heap()
+        .saturating_add(arc(count(size_of::<BTreeMap<String, AnalyticalId>>())))
+        .saturating_add(btree_node(string, sizes::ID))
+        .saturating_add(entries)
 }
 
 fn thread_ids_from_locators<'a>(
@@ -1279,26 +1633,41 @@ fn classify_counters(records: &mut [ParsedRecord], counts: &[u8], root: bool) ->
     if counted { CounterScope::Mixed } else { CounterScope::Direct }
 }
 
+/// Decodes one rollout on its worker, with the worker's new process interns charged to the
+/// invocation's ledger, and observes it there unless it waits for every rollout.
 fn decode_rollout(
     source: &DiscoveredSource,
     thread_ids: &BTreeMap<String, AnalyticalId>,
     decoding: &Decoding<'_>,
 ) -> Result<(ManifestEntry, DecodedRollout), AdapterError> {
-    let (entry, parsed) = decode_source(source, decoding)?;
-    // Only a rollout without usage records may infer where a legacy copied prefix ends
-    // from other rollouts' turn IDs, so only it waits for every rollout to decode.
-    if parsed.counter_scope == CounterScope::All {
-        Ok((entry, DecodedRollout::Pending(parsed)))
-    } else {
-        Ok((
-            entry,
-            DecodedRollout::Observed(observe_to_observed(
-                parsed,
-                thread_ids,
-                &ParentEvidence::default(),
-            )?),
-        ))
-    }
+    decoding.admission.scope(|| {
+        let (entry, parsed) = decode_source(source, decoding)?;
+        // Only a rollout without usage records may infer where a legacy copied prefix ends
+        // from other rollouts' turn IDs, so only it waits for every rollout to decode.
+        if parsed.counter_scope == CounterScope::All {
+            return Ok((entry, DecodedRollout::Pending(parsed)));
+        }
+        // What observing it holds beside what its records charged: its thread's name, its
+        // own observation vector and the tail a contradicted inference splits off, and the
+        // bases and transient scratch of the per-rollout state observation builds.
+        let thread = parsed.strings.resolve(parsed.file_thread);
+        let observing = model::allocation(count(thread.len()))
+            + model::source_observations(count(parsed.observation_slots))
+            + charges::OBSERVE_BASES;
+        if !decoding.admission.charge(Component::Kappa, observing) {
+            return Err(AdapterError::Read {
+                path: source.root.join(&source.locator),
+                source: crate::sources::reader::SourceReadError::Stopped,
+            });
+        }
+        let observed = observe_to_observed(
+            parsed,
+            thread_ids,
+            &ParentEvidence::default(),
+            decoding.admission,
+        )?;
+        Ok((entry, DecodedRollout::Observed(observed)))
+    })
 }
 
 /// Where a rollout's own records start, from its own `subagent_history_start_ordinal`, or,
@@ -1486,32 +1855,40 @@ fn exceeds(total: &TokenMeasures, accounted: &TokenMeasures) -> bool {
 }
 
 /// Explains a [`DiagnosticCode::CodexHistoryBoundaryUnverified`] without naming a path or
-/// any value from the rollout.
+/// any value from the rollout (`uro-akgu`).
 const UNVERIFIED_BOUNDARY_DETAIL: &str = concat!(
     "Codex fork-boundary evidence could not prove which usage is this thread's own, so that ",
-    "usage is excluded as a coverage gap; inspect the rollout's ",
-    "subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's ",
-    "and its token_count totals",
+    "usage is excluded as a coverage gap; check partial rows in `urollup sessions` and ",
+    "inspect the rollout's fork boundary metadata (when present), turn IDs against its ",
+    "parent's, and token_count totals",
 );
 
 /// Explains an unseeded child counter that starts a new epoch above its inherited total.
 const UNSEEDED_COUNTER_DETAIL: &str =
     "Codex cumulative usage did not continue the inherited total and opened a new counter epoch";
 
-/// Usage objects whose input is below their cache categories, which the rollout excludes.
+/// Why a Codex usage object could not be normalized.
+#[derive(Clone, Copy, Debug)]
+enum CodexUsageError {
+    InputBelowCache(InputBelowCache),
+    ImplausibleCount,
+}
+
+/// Usage objects whose input is below their cache categories or exceed plausibility bounds,
+/// which the rollout excludes.
 #[derive(Default)]
 struct InconsistentUsage {
     /// The first few records, as diagnostic and gap samples.
     evidence: Vec<EvidenceRef>,
     occurrences: u64,
-    /// The first excluded line, with its counts when its own usage was inconsistent, which
+    /// The first excluded line, with its cause when its own usage was inconsistent, which
     /// the diagnostic names.
-    first: Option<(u64, Option<InputBelowCache>)>,
+    first: Option<(u64, Option<CodexUsageError>)>,
 }
 
 impl InconsistentUsage {
     /// Excludes a record or step whose own usage is inconsistent.
-    fn add(&mut self, evidence: EvidenceRef, line: u64, error: InputBelowCache) {
+    fn add(&mut self, evidence: EvidenceRef, line: u64, error: CodexUsageError) {
         self.count(evidence);
         self.first.get_or_insert((line, Some(error)));
     }
@@ -1552,14 +1929,29 @@ struct UnverifiedUsage {
     /// The first few records, as diagnostic and gap samples.
     evidence: Vec<EvidenceRef>,
     occurrences: u64,
+    /// Excluded token measures known for the unverified steps (`uro-x0rm`).
+    excluded_tokens: TokenMeasures,
 }
 
 impl UnverifiedUsage {
-    fn add(&mut self, evidence: EvidenceRef) {
+    fn add(&mut self, evidence: EvidenceRef, excluded: Option<TokenMeasures>) {
         if self.evidence.len() < SAMPLE_EVIDENCE_LIMIT {
             self.evidence.push(evidence);
         }
         self.occurrences = self.occurrences.saturating_add(1);
+        if let Some(tokens) = excluded {
+            self.excluded_tokens = self.excluded_tokens.saturating_add(&tokens);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for ev in other.evidence {
+            if self.evidence.len() < SAMPLE_EVIDENCE_LIMIT {
+                self.evidence.push(ev);
+            }
+        }
+        self.occurrences = self.occurrences.saturating_add(other.occurrences);
+        self.excluded_tokens = self.excluded_tokens.saturating_add(&other.excluded_tokens);
     }
 }
 
@@ -1633,11 +2025,24 @@ fn same_usage(left: &TokenMeasures, right: &TokenMeasures) -> bool {
         .all(|((_, left), (_, right))| left.unwrap_or(0) == right.unwrap_or(0))
 }
 
+/// Builds a rollout's observations, limit rows, diagnostics and gaps.
+///
+/// Its own observation vector and the per-rollout bases are charged by its caller, and
+/// each record's share by decoding; what only observation knows is charged where it is
+/// pushed, before it is held: each diagnostic, each limit stream's first entry, and limit
+/// rows past those decoding charged for the rollout's distinct snapshots.
 fn observe_parsed_source(
     source: &ParsedSource,
     thread_ids: &BTreeMap<String, AnalyticalId>,
     parents: &ParentEvidence,
+    admission: &MemoryAdmission,
 ) -> Result<SourceObserve, AdapterError> {
+    let push = |diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic| {
+        admission.try_charge(Component::Payloads, model::diagnostic_of(&diagnostic))?;
+        diagnostics.push(diagnostic);
+        Ok::<(), AdapterError>(())
+    };
+    let mut limit_charges = LimitCharges { admission, rows: source.limit_rows };
     let mut observations = Vec::with_capacity(source.observation_slots);
     let mut limit_observations = Vec::new();
     let mut diagnostics = Vec::new();
@@ -1707,13 +2112,19 @@ fn observe_parsed_source(
     {
         copied_regions = copied_regions.saturating_add(1);
         if scope == CounterScope::All && !native_boundary.is_declared() {
-            let copied = legacy_copied_evidence(source, &parents.turns);
+            // Its evidence grows with the copied records, so it is charged before it is
+            // collected, at most one reference per record.
+            admission.try_charge(
+                Component::Payloads,
+                model::diagnostic(count(COPIED_DETAIL.len()), count(source.records.len())),
+            )?;
+            let copied = legacy_copied_evidence(source, parents);
             diagnostics.push(
                 Diagnostic::new(
                     DiagnosticCode::CodexCopiedHistoryInferred,
                     thread_ids.get(file_thread_text).cloned(),
                     copied.evidence,
-                    "Codex copied-history boundary was inferred from legacy rollout records",
+                    COPIED_DETAIL,
                 )
                 .with_occurrences(copied.occurrences),
             );
@@ -1753,6 +2164,7 @@ fn observe_parsed_source(
     let mut inherited_total = None;
     let mut counter = None;
     let mut unverified = UnverifiedUsage::default();
+    let mut pending_unended = UnverifiedUsage::default();
     // Usage objects whose input is below their cache categories, and whether the next own
     // counter step must be checked as a first step because such a step broke the epoch.
     let mut inconsistent = InconsistentUsage::default();
@@ -1765,7 +2177,10 @@ fn observe_parsed_source(
     let restarts = parent_thread.is_none() && !native_boundary.is_declared() && !has_foreign_meta;
     let mut previous_limits = BTreeMap::new();
     let mut counts = CountReader::new(&source.counts);
-    for record in &source.records {
+    let mut unended_foreign_turn = false;
+    let mut foreign_counter_seen = false;
+    let mut stays_foreign_cache: Option<(Sym, usize, bool)> = None;
+    for (record_index, record) in source.records.iter().enumerate() {
         let [first_usage, second_usage] = counts.record(&record.kind);
         let view = RecordView { evidence: record.evidence(0), timestamp: record.timestamp };
         let line = u64::from(record.line);
@@ -1783,10 +2198,10 @@ fn observe_parsed_source(
             RecordKind::TokenCount { role, .. } if scope == CounterScope::All
                 || (scope == CounterScope::Mixed && role == CounterRole::Counted)
         );
-        if let NativeBoundary::At(boundary) = native_boundary {
-            if record.ordinal.is_some_and(|ordinal| ordinal >= boundary) {
-                active_thread = file_thread;
-            }
+        if let NativeBoundary::At(boundary) = native_boundary
+            && record.ordinal.is_some_and(|ordinal| ordinal >= boundary)
+        {
+            active_thread = file_thread;
         }
         // A paginated prefix need not contain a foreign session header: an explicit
         // ordinal boundary alone assigns the unnamed lines before it to the parent, unless
@@ -1853,7 +2268,8 @@ fn observe_parsed_source(
                 // Every own step counted since the start becomes undecided usage.
                 for observation in observations.split_off(start.observations) {
                     if observation.role == ObservationRole::Original {
-                        unverified.add(observation.evidence);
+                        unverified
+                            .add(observation.evidence, observation.usage.map(TokenMeasures::from));
                     } else {
                         observations.push(observation);
                     }
@@ -1875,10 +2291,16 @@ fn observe_parsed_source(
         // undecided where the region shows migrated content: a turn the parent's turns
         // cannot place, or a boundary no line reaches. Where a line reaches the boundary
         // and no turn precedes, it stays inherited, as in a native prefix.
-        // A counter whose cumulative total the parent root's own counters report is that
-        // counter's copy, whatever turn it sits in.
+        // A counter whose cumulative total the copied parent root's own counters report is
+        // that counter's copy, whatever turn it sits in. Look up totals by `active_thread`
+        // when inside a foreign prefix, or `complete_parent` for an inherited prefix (`A2`).
+        let effective_totals = if active_thread == file_thread {
+            parent_totals
+        } else {
+            parents.totals.get(strings.resolve(active_thread))
+        };
         let copied_total = matches!(record.kind, RecordKind::TokenCount { .. })
-            && parent_totals
+            && effective_totals
                 .zip(first_usage.as_ref())
                 .is_some_and(|(totals, total)| totals.contains(&total_digest(total)));
         let undecided = inherited
@@ -1914,7 +2336,19 @@ fn observe_parsed_source(
                 | RecordKind::ThreadSettingsApplied { .. } => false,
             };
         if unplaced {
-            unverified.add(view.evidence);
+            let excluded = match &record.kind {
+                RecordKind::UsageRecord(_) => {
+                    first_usage.as_ref().and_then(|u| codex_measures(u).ok())
+                }
+                RecordKind::TokenCount { .. } => {
+                    second_usage.as_ref().and_then(|u| codex_measures(u).ok())
+                }
+                RecordKind::SessionMeta { .. }
+                | RecordKind::TurnContext { .. }
+                | RecordKind::Compacted(_)
+                | RecordKind::ThreadSettingsApplied { .. } => None,
+            };
+            unverified.add(view.evidence, excluded);
         }
         let usage_owner = if unplaced { None } else { owner };
         // A usage-bearing line the boundary leaves to another thread, or to none, is part of
@@ -1941,6 +2375,11 @@ fn observe_parsed_source(
             RecordKind::SessionMeta { id, provider } => {
                 if let Some(thread_id) = *id {
                     active_thread = thread_id;
+                    if active_thread == file_thread {
+                        pending_unended = UnverifiedUsage::default();
+                        unended_foreign_turn = false;
+                        foreign_counter_seen = false;
+                    }
                     named_own = false;
                     inferred = None;
                     if let Some(provider) = provider {
@@ -1949,13 +2388,31 @@ fn observe_parsed_source(
                 }
             }
             RecordKind::TurnContext { turn_id, model, effort } => {
-                if scope == CounterScope::All
-                    && active_thread != file_thread
-                    && turn_id.is_some_and(|turn| {
-                        is_unknown_turn(&parents.turns, strings, active_thread, turn)
-                    })
-                {
-                    active_thread = file_thread;
+                if scope == CounterScope::All && active_thread != file_thread {
+                    match *turn_id {
+                        Some(turn)
+                            if is_unknown_turn(&parents.turns, strings, active_thread, turn) =>
+                        {
+                            active_thread = file_thread;
+                            pending_unended = UnverifiedUsage::default();
+                            unended_foreign_turn = false;
+                            foreign_counter_seen = false;
+                        }
+                        None => {
+                            // Pre-0.100 turn without `turn_id` inside a foreign prefix cannot
+                            // prove whether subsequent counters belong to parent or child (`uro-v65i`).
+                            unended_foreign_turn = true;
+                        }
+                        Some(_) => {
+                            if parents.turns.contains_key(strings.resolve(active_thread)) {
+                                // A turn proven to belong to the copied parent clears any
+                                // earlier unended-prefix candidates.
+                                pending_unended = UnverifiedUsage::default();
+                            } else {
+                                unended_foreign_turn = true;
+                            }
+                        }
+                    }
                 }
                 if infers_turns
                     && !contradicted
@@ -2003,7 +2460,27 @@ fn observe_parsed_source(
                 current_turn = *turn_id;
             }
             RecordKind::ThreadSettingsApplied { thread_id, settings } => {
-                active_thread = thread_id.unwrap_or(file_thread);
+                // An unnamed `thread_settings_applied` event inside a foreign copied prefix
+                // names no owner (`uro-lk0l`): keep `active_thread` foreign if any later
+                // record before an unrecorded child turn matches a parent turn or total.
+                let stays_foreign = thread_id.is_none()
+                    && active_thread != file_thread
+                    && unnamed_settings_stays_foreign_cached(
+                        source,
+                        record_index.saturating_add(1),
+                        counts.clone(),
+                        active_thread,
+                        parents,
+                        &mut stays_foreign_cache,
+                    );
+                if !stays_foreign {
+                    active_thread = thread_id.unwrap_or(file_thread);
+                    if active_thread == file_thread {
+                        pending_unended = UnverifiedUsage::default();
+                        unended_foreign_turn = false;
+                        foreign_counter_seen = false;
+                    }
+                }
                 // A settings event without a thread ID (before 0.152) names no owner, so
                 // while a turn-inferred start is open the lines after it stay the child's,
                 // as the start's evidence says; only a line naming a thread ends the window.
@@ -2017,15 +2494,17 @@ fn observe_parsed_source(
                 // wherever it sits, as a usage record's name decides its owner: a migrated
                 // child's own settings precede its boundary. One that names no thread sets
                 // this rollout's own: anywhere in a rollout without a boundary, and otherwise
-                // only at or after the boundary. Before it, the setting may be the parent's
-                // copied history, and a turn-inferred start can still be voided; a line
-                // without an ordinal, or any line under an invalid boundary, cannot be
-                // placed. Every line of an unmarked (migrated user) fork, like every line of
-                // a migrated child whose boundary lies past its end, precedes its boundary,
-                // so such a snapshot never sets that fork's tier.
+                // only at or after the boundary. Before it, or when proved part of a foreign
+                // copied prefix (`stays_foreign`), the setting is the parent's copied history
+                // and must not overwrite this rollout's tier.
                 let settings_thread = match *thread_id {
                     Some(thread) => Some(thread),
-                    None if before_boundary || native_boundary.cannot_place(record.ordinal) => None,
+                    None if stays_foreign
+                        || before_boundary
+                        || native_boundary.cannot_place(record.ordinal) =>
+                    {
+                        None
+                    }
                     None => Some(file_thread),
                 };
                 if let (Some(thread), Some(settings)) = (settings_thread, settings) {
@@ -2069,10 +2548,10 @@ fn observe_parsed_source(
                             thread_ids,
                             &turns,
                         )?;
-                        if observation.role == ObservationRole::Original {
-                            if let Some(usage) = &payload.usage {
-                                accounted = accounted.checked_add(&codex_usage(usage)?)?;
-                            }
+                        if observation.role == ObservationRole::Original
+                            && let Some(usage) = &payload.usage
+                        {
+                            accounted = accounted.checked_add(&codex_usage(usage)?)?;
                         }
                         observations.push(observation);
                     }
@@ -2163,7 +2642,7 @@ fn observe_parsed_source(
                     check_dropped = false;
                     // A total that cannot be read cannot show that nothing was dropped.
                     if codex_measures(total).map_or(true, |total| exceeds(&total, &accounted)) {
-                        unverified.add(view.evidence);
+                        unverified.add(view.evidence, None);
                     }
                 }
                 if let Some(limits) = limits {
@@ -2174,7 +2653,8 @@ fn observe_parsed_source(
                         thread_ids,
                         &mut previous_limits,
                         &mut limit_observations,
-                    );
+                        &mut limit_charges,
+                    )?;
                 }
                 if !cumulative && owner != Some(file_thread_text) {
                     if let Some(usage) = &last {
@@ -2250,15 +2730,17 @@ fn observe_parsed_source(
                     last_total = Some(total_usage);
                     // Without an inherited total, a decrease after an inconsistent step is
                     // the counter rules' own reset, which counts the step's last usage.
-                    if check_next && restarts && copy_owner.is_none() && counter.is_none() {
-                        if let Some(baseline) = inherited_total {
-                            let tracker = RunningTotal::inheriting(baseline);
-                            if tracker.clone().observe(&total_usage, None)?.event
-                                == CounterEvent::Reset
-                            {
-                                counter = Some(tracker);
-                                check_next = false;
-                            }
+                    if check_next
+                        && restarts
+                        && copy_owner.is_none()
+                        && counter.is_none()
+                        && let Some(baseline) = inherited_total
+                    {
+                        let tracker = RunningTotal::inheriting(baseline);
+                        if tracker.clone().observe(&total_usage, None)?.event == CounterEvent::Reset
+                        {
+                            counter = Some(tracker);
+                            check_next = false;
                         }
                     }
                     // An unmarked fork's first own step is checked as a declared boundary's
@@ -2280,22 +2762,28 @@ fn observe_parsed_source(
                             }
                             FirstStep::Repeated => continue,
                             FirstStep::Unseeded => {
-                                diagnostics.push(Diagnostic::new(
-                                    DiagnosticCode::CodexCounterEpochReset,
-                                    thread_ids.get(file_thread_text).cloned(),
-                                    [view.evidence],
-                                    UNSEEDED_COUNTER_DETAIL,
-                                ));
+                                push(
+                                    &mut diagnostics,
+                                    Diagnostic::new(
+                                        DiagnosticCode::CodexCounterEpochReset,
+                                        thread_ids.get(file_thread_text).cloned(),
+                                        [view.evidence],
+                                        UNSEEDED_COUNTER_DETAIL,
+                                    ),
+                                )?;
                                 counter = Some(RunningTotal::new());
                                 check_next = false;
                             }
                             FirstStep::Lowered => {
-                                diagnostics.push(Diagnostic::new(
-                                    DiagnosticCode::CodexCounterEpochReset,
-                                    thread_ids.get(file_thread_text).cloned(),
-                                    [view.evidence],
-                                    "Codex cumulative usage decreased and opened a new counter epoch",
-                                ));
+                                push(
+                                    &mut diagnostics,
+                                    Diagnostic::new(
+                                        DiagnosticCode::CodexCounterEpochReset,
+                                        thread_ids.get(file_thread_text).cloned(),
+                                        [view.evidence],
+                                        "Codex cumulative usage decreased and opened a new counter epoch",
+                                    ),
+                                )?;
                                 inherited_total = Some(total_usage);
                                 continue;
                             }
@@ -2305,13 +2793,42 @@ fn observe_parsed_source(
                                 if check_next {
                                     inconsistent.exclude(view.evidence, line);
                                 } else {
-                                    unverified.add(view.evidence);
+                                    unverified.add(view.evidence, last_usage);
                                 }
                                 copy_owner = Some(None);
                             }
                         }
                     }
                     if let Some(copy_owner) = copy_owner {
+                        // A verified parent cumulative total proves the foreign prefix up to
+                        // this line belongs to the copied parent.
+                        if copied_total {
+                            pending_unended = UnverifiedUsage::default();
+                        }
+                        // In a legacy foreign prefix with no evidence ending it (absent parent
+                        // or pre-0.100 turns without `turn_id`), counter steps past the first
+                        // copied baseline that are not verified parent totals cannot be proven
+                        // copies (`uro-v65i`). Buffer them in `pending_unended` and flush to
+                        // `unverified` at EOF only if the foreign prefix never ended (`A1`).
+                        let unended_legacy_step = scope == CounterScope::All
+                            && !native_boundary.is_declared()
+                            && active_thread != file_thread
+                            && !copied_total
+                            && !unplaced
+                            && !silent
+                            && (unended_foreign_turn
+                                || !parents.turns.contains_key(strings.resolve(active_thread)))
+                            && foreign_counter_seen
+                            && inherited_total.as_ref().is_some_and(|prev| total_usage != *prev);
+                        if unended_legacy_step {
+                            let last_usage = last
+                                .filter(|_| !estimated)
+                                .and_then(|last| codex_measures(last).ok());
+                            pending_unended.add(view.evidence, last_usage);
+                        }
+                        if active_thread != file_thread {
+                            foreign_counter_seen = true;
+                        }
                         inherited_total = Some(total_usage);
                         if let Some(last) = last {
                             observations.push(counter_observation(
@@ -2335,28 +2852,34 @@ fn observe_parsed_source(
                     });
                     let step = tracker.observe(&total_usage, None)?;
                     if step.event == CounterEvent::Reset {
-                        diagnostics.push(Diagnostic::new(
-                            DiagnosticCode::CodexCounterEpochReset,
-                            thread_ids.get(file_thread_text).cloned(),
-                            [view.evidence],
-                            "Codex cumulative usage decreased and opened a new counter epoch",
-                        ));
+                        push(
+                            &mut diagnostics,
+                            Diagnostic::new(
+                                DiagnosticCode::CodexCounterEpochReset,
+                                thread_ids.get(file_thread_text).cloned(),
+                                [view.evidence],
+                                "Codex cumulative usage decreased and opened a new counter epoch",
+                            ),
+                        )?;
                     }
                     let Some(last) = last else { continue };
                     if estimated {
                         let context_fill = total.input.unwrap_or(0) == 0
                             && total.output.unwrap_or(0) == 0
                             && total.total.unwrap_or(0) > 0;
-                        diagnostics.push(Diagnostic::new(
-                            if context_fill {
-                                DiagnosticCode::CodexEstimateContextWindowFill
-                            } else {
-                                DiagnosticCode::CodexEstimateCompaction
-                            },
-                            thread_ids.get(file_thread_text).cloned(),
-                            [view.evidence],
-                            "Codex emitted an estimate with zero input and output tokens",
-                        ));
+                        push(
+                            &mut diagnostics,
+                            Diagnostic::new(
+                                if context_fill {
+                                    DiagnosticCode::CodexEstimateContextWindowFill
+                                } else {
+                                    DiagnosticCode::CodexEstimateCompaction
+                                },
+                                thread_ids.get(file_thread_text).cloned(),
+                                [view.evidence],
+                                "Codex emitted an estimate with zero input and output tokens",
+                            ),
+                        )?;
                         continue;
                     }
                     // Codex lowers its running total at compaction rather than restarting
@@ -2409,13 +2932,17 @@ fn observe_parsed_source(
             }
         }
     }
+    if active_thread != file_thread && pending_unended.occurrences > 0 {
+        unverified.merge(pending_unended);
+    }
     if parent_thread.is_some() && !has_foreign_meta && copied_prefix {
         copied_regions = copied_regions.saturating_add(1);
     }
     if unverified.occurrences > 0 {
         let subject = thread_ids.get(file_thread_text).cloned();
         let evidence = unverified.evidence;
-        diagnostics.push(
+        push(
+            &mut diagnostics,
             Diagnostic::new(
                 DiagnosticCode::CodexHistoryBoundaryUnverified,
                 subject.clone(),
@@ -2423,12 +2950,11 @@ fn observe_parsed_source(
                 UNVERIFIED_BOUNDARY_DETAIL,
             )
             .with_occurrences(unverified.occurrences),
+        )?;
+        gaps.push(
+            CoverageGap::new(UnobservedReason::UnverifiedHistoryBoundary, subject, evidence)
+                .with_excluded(unverified.occurrences, unverified.excluded_tokens),
         );
-        gaps.push(CoverageGap {
-            reason: UnobservedReason::UnverifiedHistoryBoundary,
-            thread: subject,
-            evidence,
-        });
     }
     if let Some((first_line, error)) = inconsistent.first {
         let subject = thread_ids.get(file_thread_text).cloned();
@@ -2436,18 +2962,29 @@ fn observe_parsed_source(
             0 | 1 => String::new(),
             steps => format!("; {steps} records or counter steps of this rollout are excluded"),
         };
-        let what = match error {
-            Some(error) => format!(
-                "Codex input_tokens {} is below its {} cached and {} cache-write tokens",
-                error.input, error.cache_read, error.cache_write
-            ),
-            None => "Codex cumulative usage cannot be checked against an inconsistent total \
-                     before it"
-                .to_owned(),
-        };
-        diagnostics.push(
-            Diagnostic::new(
+        let (code, what) = match error {
+            Some(CodexUsageError::InputBelowCache(error)) => (
                 DiagnosticCode::CodexInclusiveInputUnderflow,
+                format!(
+                    "Codex input_tokens {} is below its {} cached and {} cache-write tokens",
+                    error.input, error.cache_read, error.cache_write
+                ),
+            ),
+            Some(CodexUsageError::ImplausibleCount) => (
+                DiagnosticCode::UsageInconsistency,
+                "Codex token count exceeds plausibility bound".to_owned(),
+            ),
+            None => (
+                DiagnosticCode::CodexInclusiveInputUnderflow,
+                "Codex cumulative usage cannot be checked against an inconsistent total \
+                 before it"
+                    .to_owned(),
+            ),
+        };
+        push(
+            &mut diagnostics,
+            Diagnostic::new(
+                code,
                 subject.clone(),
                 inconsistent.evidence.iter().copied(),
                 format!(
@@ -2456,12 +2993,11 @@ fn observe_parsed_source(
                 ),
             )
             .with_occurrences(inconsistent.occurrences),
+        )?;
+        gaps.push(
+            CoverageGap::new(UnobservedReason::InconsistentUsage, subject, inconsistent.evidence)
+                .with_excluded(inconsistent.occurrences, TokenMeasures::default()),
         );
-        gaps.push(CoverageGap {
-            reason: UnobservedReason::InconsistentUsage,
-            thread: subject,
-            evidence: inconsistent.evidence,
-        });
     }
     Ok(SourceObserve { observations, limit_observations, diagnostics, gaps, copied_regions })
 }
@@ -2470,11 +3006,13 @@ fn observe_to_observed(
     source: ParsedSource,
     thread_ids: &BTreeMap<String, AnalyticalId>,
     parents: &ParentEvidence,
+    admission: &MemoryAdmission,
 ) -> Result<ObservedSource, AdapterError> {
     let file_thread = source.strings.resolve(source.file_thread).to_owned();
-    let observed = observe_parsed_source(&source, thread_ids, parents)?;
+    let observed = observe_parsed_source(&source, thread_ids, parents, admission)?;
     Ok(ObservedSource {
         id: source.id,
+        rows: source.rows,
         file_thread,
         metas: source.metas,
         root_turns: source.root_turns,
@@ -2522,12 +3060,258 @@ fn stamp_refs(
     }
 }
 
+/// The detail of an inferred legacy copied-history boundary.
+const COPIED_DETAIL: &str =
+    "Codex copied-history boundary was inferred from legacy rollout records";
+
+/// The diagnostic details `normalize` gives a rollout's own snapshot.
+const MALFORMED_DETAIL: &str = "a complete Codex rollout line is malformed";
+const PENDING_DETAIL: &str = "the incomplete final Codex rollout line is pending";
+const DUPLICATE_DETAIL: &str = "the same Codex thread and rollout were found at multiple locations";
+const ORPHAN_DETAIL: &str = "Codex thread names a parent whose rollout was not discovered";
+
+/// The detail `snapshot_losses` writes, beside the loss kinds it lists: at most its
+/// literal text and a count, and per loss kind its token and count.
+const LOSS_DETAIL: u64 = 64;
+const LOSS_ITEM: u64 = 48;
+
+/// The rows one rollout adds to normalization and to every later phase through the session
+/// index, beside its source rows ([`model::source_rows`]), charged before its worker
+/// returns it (scalable-ingestion plan, "Reservation Model", source and thread rows).
+///
+/// - **Thread and relationship rows:** its thread's row as `normalize` builds it, sized
+///   from its strings without building it ([`thread_row_heap`]), with its entry in the
+///   thread map and its slot in the reconciliation input, and its relationship row when
+///   its session metadata names a parent.
+/// - **The session index's reserve:** the thread's session entry and copy, the paths of
+///   this rollout and of the source its evidence cites, and the relationship's copy.
+/// - **`normalize`'s per-thread entries:** the thread's name in its set of native threads,
+///   its ID map, its metadata map with a copy of the metadata, its turn and total maps and
+///   their sets' bases, and the sets of complete, lineage and inferring threads; its
+///   dialect version; and an orphan diagnostic when it names a parent.
+/// - **Per-source state:** its share of the source table and of the duplicate-location
+///   index, and the diagnostics and gap its snapshot can raise.
+///
+/// A thread several rollouts record is charged once per rollout, an upper bound.
+fn normalized_rows(source: &ParsedSource, entry: &ManifestEntry) -> Result<u64, AdapterError> {
+    use model::{allocation, btree_entry, diagnostic, grown_vec, hash_base, hash_entry, sizes};
+    let size = |bytes: usize| count(bytes);
+    let thread = source.strings.resolve(source.file_thread);
+    let text = allocation(size(thread.len()));
+    let own = source.metas.own.as_deref();
+    let parent = own.is_some_and(|(meta, _)| meta.parent().is_some());
+    let row = thread_row_heap(thread, &thread_identity(thread)?, own);
+    let relationship = size(size_of::<Relationship>());
+    let evidence = allocation(size(size_of::<EvidenceRef>()));
+    let link = if parent { 3 * relationship + evidence } else { 0 };
+    let rows = btree_entry(sizes::ID, sizes::THREAD) + allocation(sizes::THREAD) + row + link;
+
+    let paths = std::iter::once(&entry.file).chain(&entry.twins).fold(0, |total, file| {
+        total
+            + grown_vec(1, size(size_of::<PathBuf>()))
+            + allocation(size(file.path.as_os_str().len()))
+    });
+    let index = btree_entry(sizes::ID, size(size_of::<crate::selection::IndexedSession>()))
+        + row
+        + 2 * paths
+        + if parent { relationship + link } else { 0 };
+
+    let string = size(size_of::<String>());
+    let digest_set = size(size_of::<HashSet<TurnDigest>>());
+    let maps = btree_entry(string, 0)
+        + btree_entry(string, sizes::ID)
+        + own.map_or(0, |(meta, _)| {
+            btree_entry(string, size(size_of::<(SessionMeta, EvidenceRef)>())) + text + meta.heap()
+        })
+        + source
+            .metas
+            .cli_version
+            .as_ref()
+            .map_or(0, |version| btree_entry(sizes::ID, string) + allocation(size(version.len())))
+        + 2 * (hash_entry(string + digest_set) + text + hash_base(size(size_of::<TurnDigest>())))
+        + hash_entry(string)
+        + 2 * hash_entry(sizes::STR)
+        + 4 * text
+        + if parent { diagnostic(size(ORPHAN_DETAIL.len()), 1) } else { 0 };
+
+    let losses = size(entry.failures.len() + entry.changes.len());
+    let snapshot = 8 * sizes::ID
+        + btree_entry(sizes::STR, sizes::LIST)
+        + grown_vec(1, sizes::POINTER)
+        + diagnostic(size(DUPLICATE_DETAIL.len()), 1)
+        + if entry.first_malformed.is_some() {
+            diagnostic(size(MALFORMED_DETAIL.len()), 1)
+        } else {
+            0
+        }
+        + if entry.cutoff.pending_tail.is_some() {
+            diagnostic(size(PENDING_DETAIL.len()), 1)
+        } else {
+            0
+        }
+        + if losses > 0 {
+            3 * size(size_of::<CoverageGap>())
+                + evidence
+                + losses * btree_entry(sizes::STR, size(size_of::<u64>()))
+                + diagnostic(LOSS_DETAIL + losses * LOSS_ITEM, 1)
+        } else {
+            0
+        };
+    Ok(rows + index + maps + snapshot)
+}
+
+/// The thread row `normalize` builds for the native thread `native`, from its own session
+/// metadata and the evidence that cites it, when its rollouts record one.
+fn thread_row(
+    native: &str,
+    identity: StoredIdentity,
+    meta: Option<&(SessionMeta, EvidenceRef)>,
+) -> Thread {
+    let (meta, evidence) = meta.map(|(meta, evidence)| (meta, *evidence)).unzip();
+    let mut native_key = BTreeMap::new();
+    native_key.insert("thread_id".to_owned(), native.to_owned());
+    Thread {
+        identity,
+        basis: IdentityBasis::Native,
+        aliases: Vec::new(),
+        native_key,
+        source: meta.and_then(|meta| meta.source.clone()).map_or(Basis::Unknown, Basis::Observed),
+        initiator: meta
+            .and_then(|meta| meta.thread_source.clone())
+            .map_or(Basis::Unknown, Basis::Observed),
+        purpose: Basis::Unknown,
+        execution_environment: Basis::Observed("local".to_owned()),
+        project: meta.and_then(|meta| meta.project.clone()).map_or(Basis::Unknown, Basis::Inferred),
+        account: Basis::Unknown,
+        evidence: evidence.map(|evidence| vec![evidence]).unwrap_or_default(),
+    }
+}
+
+/// The deep size of the row [`thread_row`] builds for `native` with `identity` and `meta`,
+/// from the lengths of the strings it copies, without building it: the identity, the
+/// native key's one entry, the copied metadata strings, the execution environment and the
+/// one-element evidence vector.
+fn thread_row_heap(
+    native: &str,
+    identity: &StoredIdentity,
+    meta: Option<&(SessionMeta, EvidenceRef)>,
+) -> u64 {
+    use model::{allocation, btree_map, sized_vec};
+    let text = |text: &str| allocation(count(text.len()));
+    let copied = |field: Option<&String>| field.map_or(0, |value| text(value));
+    let string = count(size_of::<String>());
+    let meta = meta.map(|(meta, _)| meta);
+    identity.heap()
+        + btree_map(1, string, string)
+        + text("thread_id")
+        + text(native)
+        + copied(meta.and_then(|meta| meta.source.as_ref()))
+        + copied(meta.and_then(|meta| meta.thread_source.as_ref()))
+        + text("local")
+        + copied(meta.and_then(|meta| meta.project.as_ref()))
+        + if meta.is_some() { sized_vec(1, count(size_of::<EvidenceRef>())) } else { 0 }
+}
+
+/// The modeled heap of building the rollouts' observations (scalable-ingestion plan,
+/// "Phases and Checkpoints"), from exact counts once every worker has joined: the
+/// construction estimate of the model ([`model::construction_estimate`]) over the waiting
+/// rollouts' records and payloads and the observed rollouts' built state; plus, held once,
+/// the rows decoding charged for each rollout's thread and normalization
+/// ([`normalized_rows`]), 3 × each row of a worker-observed rollout's diagnostics and gaps
+/// for `normalize`'s doubling vectors, the per-thread pricing entries and settings
+/// snapshots waiting rollouts will observe, one waiting rollout's observation bases at a
+/// time, the bases of `normalize`'s own maps and vectors, the manifest and the vector of
+/// rollouts. [`model::ConstructionCounts::metadata`] stays zero: these terms replace it.
+fn construction_estimate(rollouts: &[DecodedRollout], manifest: &SnapshotManifest) -> u64 {
+    let mut counts = model::ConstructionCounts::default();
+    let mut held = manifest.entries.heap()
+        + model::sized_vec(count(rollouts.len()), count(size_of::<DecodedRollout>()))
+        + charges::NORMALIZE_BASES;
+    let mut waiting = false;
+    for rollout in rollouts {
+        match rollout {
+            DecodedRollout::Pending(source) => {
+                waiting = true;
+                held += source.rows;
+                counts.decoded_records += count(source.records.len());
+                counts.largest_source_slots =
+                    counts.largest_source_slots.max(count(source.observation_slots));
+                counts.limit_rows += source.limit_rows;
+                let mut payload = source.strings.heap()
+                    + source.counts.heap()
+                    + source.metas.heap()
+                    + source.root_turns.heap()
+                    + source.locator.heap();
+                let mut snapshot: Option<&Arc<RateLimits>> = None;
+                for record in &source.records {
+                    match &record.kind {
+                        RecordKind::TurnContext { .. } => counts.turn_contexts += 1,
+                        RecordKind::UsageRecord(_) | RecordKind::Compacted(Some(_)) => {
+                            counts.request_records += 1;
+                        }
+                        RecordKind::Compacted(None) => {}
+                        RecordKind::TokenCount { usage, limits, .. } => {
+                            counts.request_records += u64::from(usage.0 != 0);
+                            if let Some(limits) = limits {
+                                if snapshot.is_none_or(|previous| !Arc::ptr_eq(previous, limits)) {
+                                    payload += charges::SNAPSHOT + limits.heap();
+                                }
+                                snapshot = Some(limits);
+                            }
+                        }
+                        RecordKind::SessionMeta { provider, .. } => {
+                            if provider.is_some() {
+                                held += charges::PRICING_ENTRY;
+                            }
+                        }
+                        RecordKind::ThreadSettingsApplied { settings, .. } => {
+                            if settings.is_some() {
+                                held += charges::SETTINGS + charges::PRICING_ENTRY;
+                            }
+                        }
+                    }
+                }
+                counts.decoded_payload += payload;
+            }
+            DecodedRollout::Observed(observed) => {
+                held += observed.rows;
+                counts.request_records += count(observed.observations.len());
+                counts.turn_contexts += count(observed.root_turns.len());
+                counts.limit_rows += count(observed.limit_observations.len());
+                counts.built_observations += observed.observations.heap()
+                    + observed.limit_observations.heap()
+                    + observed.diagnostics.heap()
+                    + observed.gaps.heap();
+                // `normalize` appends the rollout's diagnostics and gaps to its own vectors,
+                // which double while this rollout's are live: 3 × each row. Their heap moves
+                // with the rows.
+                held += 3
+                    * (count(observed.diagnostics.len()) * model::sizes::DIAGNOSTIC
+                        + count(observed.gaps.len()) * count(size_of::<CoverageGap>()));
+                counts.decoded_payload += observed.metas.heap()
+                    + observed.root_turns.heap()
+                    + observed.file_thread.heap();
+            }
+        }
+    }
+    if waiting {
+        held += charges::OBSERVE_BASES;
+    }
+    model::construction_estimate(Agent::Codex, &counts).total() + held
+}
+
+/// Builds the rollouts' observations and threads, reconciles them and commits the ledger,
+/// each phase under its admission checkpoint.
 fn normalize(
     rollouts: Vec<DecodedRollout>,
     mut manifest: SnapshotManifest,
     mut thread_ids: BTreeMap<String, AnalyticalId>,
-    capacity: &ObservationCapacity,
+    decoding: &Decoding<'_>,
+    dangling_roots: u64,
+    unreadable_diag: Option<Diagnostic>,
+    unreadable_gaps: Vec<CoverageGap>,
 ) -> Result<Ingested, AdapterError> {
+    decoding.construct(Agent::Codex, construction_estimate(&rollouts, &manifest))?;
     let source_table = SourceTable::from_ids(
         rollouts.iter().filter_map(rollout_id).cloned().chain(
             manifest
@@ -2578,34 +3362,8 @@ fn normalize(
     for native in native_threads {
         let identity = thread_identity(&native)?;
         thread_ids.insert(native.clone(), identity.id.clone());
-        let meta = meta_by_thread.get(&native).map(|(meta, _)| meta);
-        let mut native_key = BTreeMap::new();
-        native_key.insert("thread_id".to_owned(), native.clone());
-        threads.insert(
-            identity.id.clone(),
-            Thread {
-                identity,
-                basis: IdentityBasis::Native,
-                aliases: Vec::new(),
-                native_key,
-                source: meta
-                    .and_then(|meta| meta.source.clone())
-                    .map_or(Basis::Unknown, Basis::Observed),
-                initiator: meta
-                    .and_then(|meta| meta.thread_source.clone())
-                    .map_or(Basis::Unknown, Basis::Observed),
-                purpose: Basis::Unknown,
-                execution_environment: Basis::Observed("local".to_owned()),
-                project: meta
-                    .and_then(|meta| meta.project.clone())
-                    .map_or(Basis::Unknown, Basis::Inferred),
-                account: Basis::Unknown,
-                evidence: meta_by_thread
-                    .get(&native)
-                    .map(|(_, evidence)| vec![*evidence])
-                    .unwrap_or_default(),
-            },
-        );
+        let thread = thread_row(&native, identity, meta_by_thread.get(&native));
+        threads.insert(thread.identity.id.clone(), thread);
     }
 
     let mut relationships = Vec::new();
@@ -2633,20 +3391,91 @@ fn normalize(
     // Reserve per rollout after earlier observation vectors have been moved. A single
     // reserve for every row would allocate the 232-byte observation table while every
     // worker result still holds its own copy.
+    let charge_diag = |diag: &Diagnostic| -> Result<(), AdapterError> {
+        decoding.admission.try_charge(Component::Payloads, model::diagnostic_of(diag))?;
+        Ok(())
+    };
+    let charge_gap = |gap: &CoverageGap| -> Result<(), AdapterError> {
+        let bytes = 3 * count(size_of::<CoverageGap>()) + gap.heap();
+        decoding.admission.try_charge(Component::Payloads, bytes)?;
+        Ok(())
+    };
     let mut observations = Vec::new();
-    let mut diagnostics = source_diagnostics(&manifest, &source_table);
+    let (mut diagnostics, malformed_gaps) = source_diagnostics(&manifest, &source_table);
     let (losses, mut gaps) = super::snapshot_losses(&manifest, "Codex rollout", |entry| {
         let id = &entry.source.as_ref()?.id;
         Some(EvidenceRef::new(source_index(&source_table, Some(id)), 0, 0))
     });
     diagnostics.extend(losses);
+    for gap in malformed_gaps {
+        charge_gap(&gap)?;
+        gaps.push(gap);
+    }
+    if dangling_roots > 0 {
+        let diag = Diagnostic::new(
+            DiagnosticCode::SourceIncomplete,
+            None,
+            Vec::new(),
+            format!(
+                "{dangling_roots} Codex session root(s) are dangling or unmounted symlinks and could not be read"
+            ),
+        )
+        .with_occurrences(dangling_roots);
+        charge_diag(&diag)?;
+        diagnostics.push(diag);
+        for _ in 0..dangling_roots {
+            let gap = CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new());
+            charge_gap(&gap)?;
+            gaps.push(gap);
+        }
+    }
+    if let Some(diag) = unreadable_diag {
+        charge_diag(&diag)?;
+        diagnostics.push(diag);
+    }
+    for gap in unreadable_gaps {
+        charge_gap(&gap)?;
+        gaps.push(gap);
+    }
+    let (link_diag, link_gaps) = super::skipped_link_losses(&manifest.skipped_links, "Codex");
+    if let Some(diag) = link_diag {
+        charge_diag(&diag)?;
+        diagnostics.push(diag);
+    }
+    for gap in link_gaps {
+        charge_gap(&gap)?;
+        gaps.push(gap);
+    }
+    let mut newer_versions: u64 = 0;
+    let mut highest_version: Option<((u64, u64, u64), String)> = None;
+    for version in source_versions.values() {
+        if let Some(parsed) = super::parse_semver_prefix(version)
+            && parsed > NEWEST_TESTED_CODEX_VERSION
+        {
+            newer_versions = newer_versions.saturating_add(1);
+            if highest_version.as_ref().is_none_or(|(prev, _)| parsed > *prev) {
+                highest_version = Some((parsed, version.clone()));
+            }
+        }
+    }
+    if let Some((_, highest)) = highest_version.as_ref()
+        && let Some(diag) = super::format_drift_diagnostic(
+            "Codex",
+            NEWEST_TESTED_CODEX_LABEL,
+            newer_versions,
+            highest,
+        )
+    {
+        charge_diag(&diag)?;
+        diagnostics.push(diag);
+    }
     for (thread, (meta, evidence)) in &meta_by_thread {
         if meta.parent().is_some_and(|parent| !thread_ids.contains_key(parent)) {
             diagnostics.push(Diagnostic::new(
                 DiagnosticCode::ThreadOrphan,
                 thread_ids.get(thread).cloned(),
                 [*evidence],
-                "Codex thread names a parent whose rollout was not discovered",
+                ORPHAN_DETAIL,
             ));
         }
     }
@@ -2694,22 +3523,31 @@ fn normalize(
         .filter(|thread| !lineage_threads.contains(thread.as_str()))
         .cloned()
         .collect();
-    // Only the counter-only complete roots that a child deciding its prefix by turns names
-    // as its parent need their totals, and only counter-only rollouts still hold records.
-    // Whether a possible migrated fork's first counter is seeded depends on these totals,
-    // so every such fork counts here.
-    let inferring_parents: HashSet<&str> = rollouts
-        .iter()
-        .filter_map(|rollout| match rollout {
-            DecodedRollout::Pending(source)
-                if infers_prefix_turns(source, NativeBoundary::of_rollout(source, || false)) =>
-            {
-                source.metas.own.as_deref().and_then(|(meta, _)| meta.parent())
+    // Collect complete counter-only roots whose cumulative totals are needed: both parents
+    // of migrated/unmarked forks deciding prefixes by turns AND foreign-header threads
+    // referenced by legacy counter-only rollouts (`A2`, `uro-lk0l`, `uro-v65i`).
+    let mut inferring_parents: HashSet<&str> = HashSet::new();
+    for rollout in &rollouts {
+        let DecodedRollout::Pending(source) = rollout else { continue };
+        if infers_prefix_turns(source, NativeBoundary::of_rollout(source, || false))
+            && let Some(parent) = source.metas.own.as_deref().and_then(|(meta, _)| meta.parent())
+            && complete.contains(parent)
+        {
+            inferring_parents.insert(parent);
+        }
+        if source.counter_scope == CounterScope::All && source.metas.foreign {
+            for record in &source.records {
+                if let RecordKind::SessionMeta { id: Some(id), .. } = record.kind
+                    && id != source.file_thread
+                {
+                    let foreign = source.strings.resolve(id);
+                    if complete.contains(foreign) {
+                        inferring_parents.insert(foreign);
+                    }
+                }
             }
-            DecodedRollout::Pending(_) | DecodedRollout::Observed(_) => None,
-        })
-        .filter(|parent| complete.contains(*parent))
-        .collect();
+        }
+    }
     let mut parent_totals: HashMap<String, HashSet<TotalDigest>> = HashMap::new();
     for rollout in &rollouts {
         let DecodedRollout::Pending(source) = rollout else { continue };
@@ -2718,6 +3556,7 @@ fn normalize(
             parent_totals.entry(thread.to_owned()).or_default().extend(counter_totals(source));
         }
     }
+    drop((lineage_threads, inferring_parents));
     let parents = ParentEvidence { turns: known_turns, totals: parent_totals, complete };
     for rollout in rollouts {
         match rollout {
@@ -2739,7 +3578,8 @@ fn normalize(
             }
             DecodedRollout::Pending(source) => {
                 let index = source_index(&source_table, source.id.as_ref());
-                let mut observed = observe_parsed_source(&source, &thread_ids, &parents)?;
+                let mut observed =
+                    observe_parsed_source(&source, &thread_ids, &parents, decoding.admission)?;
                 stamp_refs(
                     &mut observed.observations,
                     &mut observed.limit_observations,
@@ -2757,8 +3597,15 @@ fn normalize(
         }
     }
     observations.shrink_to_fit();
+    // Only the input, the manifest and the dialect versions stay through reconciliation.
+    drop((parents, meta_by_thread, thread_ids));
 
-    let mut ledger = reconcile_with_capacity(
+    // Reconciliation's checkpoints hold the manifest and the versions beside the input,
+    // and the finalize checkpoint also the source rows built from them before the commit.
+    let held = manifest.entries.heap() + source_versions.heap();
+    let after = super::source_rows_after(&manifest.entries, &source_versions);
+    let mut ledger = decoding.reconcile(
+        Agent::Codex,
         ReconcileInput {
             threads: threads.into_values().collect(),
             relationships,
@@ -2770,7 +3617,8 @@ fn normalize(
             ..ReconcileInput::default()
         },
         &LatestRevision,
-        capacity,
+        held,
+        after,
     )?;
     ledger.coverage.copies = ledger.coverage.copies.saturating_add(copied_regions);
     ledger.diagnostics.retain(|diagnostic| diagnostic.code != DiagnosticCode::CopyWithoutOriginal);
@@ -2792,16 +3640,93 @@ fn normalize(
             snapshot,
         })
         .collect();
-    Ok(Ingested { manifest, sources, threads, relationships, ledger, limit_observations })
+    let ingested =
+        Ingested { manifest, sources, threads, relationships, ledger, limit_observations };
+    decoding.commit(Agent::Codex, &ingested)?;
+    Ok(ingested)
 }
 
-fn legacy_copied_evidence(source: &ParsedSource, known_turns: &KnownTurns) -> CopiedEvidence {
+/// Returns `true` when an unnamed `thread_settings_applied` event inside a foreign copied
+/// prefix is followed (before the first unrecorded turn or another thread's line) by a
+/// turn, header, settings event, or cumulative total recorded by `active_thread`, proving
+/// the settings event itself was part of the copied parent prefix (`uro-lk0l`).
+///
+/// Memoizes the decisive index in `cache` so repeated unnamed settings events inside one
+/// foreign prefix scan the rollout in O(N) total time rather than O(N^2) (`A5`).
+fn unnamed_settings_stays_foreign_cached(
+    source: &ParsedSource,
+    start: usize,
+    mut reader: CountReader<'_>,
+    active_thread: Sym,
+    parents: &ParentEvidence,
+    cache: &mut Option<(Sym, usize, bool)>,
+) -> bool {
+    if let Some((cached_thread, until_index, cached_result)) = *cache
+        && cached_thread == active_thread
+        && start <= until_index
+    {
+        return cached_result;
+    }
+    let strings = &source.strings;
+    let active_text = strings.resolve(active_thread);
+    let active_turns = parents.turns.get(active_text);
+    let active_totals = parents.totals.get(active_text);
+    let mut decisive_index = source.records.len();
+    let mut result = false;
+    for (offset, record) in source.records.iter().skip(start).enumerate() {
+        let index = start.saturating_add(offset);
+        let [first_usage, _] = reader.record(&record.kind);
+        match &record.kind {
+            RecordKind::SessionMeta { id: Some(id), .. }
+            | RecordKind::ThreadSettingsApplied { thread_id: Some(id), .. } => {
+                decisive_index = index;
+                result = *id == active_thread;
+                break;
+            }
+            RecordKind::UsageRecord(usage) | RecordKind::Compacted(Some(usage))
+                if usage.thread_id.is_some() =>
+            {
+                decisive_index = index;
+                result = usage.thread_id == Some(active_thread);
+                break;
+            }
+            RecordKind::TurnContext { turn_id: Some(turn), .. } => {
+                if let Some(turns) = active_turns {
+                    decisive_index = index;
+                    result = turns.contains(&turn_digest(strings.resolve(*turn)));
+                    break;
+                }
+            }
+            RecordKind::TokenCount { .. } => {
+                if let (Some(totals), Some(total)) = (active_totals, first_usage.as_ref())
+                    && totals.contains(&total_digest(total))
+                {
+                    decisive_index = index;
+                    result = true;
+                    break;
+                }
+            }
+            RecordKind::SessionMeta { id: None, .. }
+            | RecordKind::TurnContext { turn_id: None, .. }
+            | RecordKind::ThreadSettingsApplied { thread_id: None, .. }
+            | RecordKind::UsageRecord(_)
+            | RecordKind::Compacted(_) => {}
+        }
+    }
+    *cache = Some((active_thread, decisive_index, result));
+    result
+}
+
+fn legacy_copied_evidence(source: &ParsedSource, parents: &ParentEvidence) -> CopiedEvidence {
     let strings = &source.strings;
     let file_thread = source.file_thread;
     let mut active_thread = file_thread;
     let mut evidence = Vec::new();
     let mut occurrences = 0_u64;
-    for record in &source.records {
+    let mut counts = CountReader::new(&source.counts);
+    let mut stays_foreign_cache: Option<(Sym, usize, bool)> = None;
+    for (record_index, record) in source.records.iter().enumerate() {
+        let _ = counts.record(&record.kind);
         if active_thread != file_thread {
             occurrences = occurrences.saturating_add(record.skipped_before);
         }
@@ -2812,14 +3737,27 @@ fn legacy_copied_evidence(source: &ParsedSource, known_turns: &KnownTurns) -> Co
                 }
             }
             RecordKind::TurnContext { turn_id, .. } if active_thread != file_thread => {
-                let is_child_turn = turn_id
-                    .is_some_and(|turn| is_unknown_turn(known_turns, strings, active_thread, turn));
+                let is_child_turn = turn_id.is_some_and(|turn| {
+                    is_unknown_turn(&parents.turns, strings, active_thread, turn)
+                });
                 if is_child_turn {
                     active_thread = file_thread;
                 }
             }
-            RecordKind::ThreadSettingsApplied { .. } => {
-                active_thread = file_thread;
+            RecordKind::ThreadSettingsApplied { thread_id, .. } => {
+                let stays_foreign = thread_id.is_none()
+                    && active_thread != file_thread
+                    && unnamed_settings_stays_foreign_cached(
+                        source,
+                        record_index.saturating_add(1),
+                        counts.clone(),
+                        active_thread,
+                        parents,
+                        &mut stays_foreign_cache,
+                    );
+                if !stays_foreign {
+                    active_thread = thread_id.unwrap_or(file_thread);
+                }
             }
             RecordKind::TurnContext { .. }
             | RecordKind::UsageRecord(_)
@@ -2892,6 +3830,30 @@ fn counter_observation(
 /// The stream a limit observation collapses within: owner thread, limit name and window.
 type LimitStream = (Option<AnalyticalId>, Option<String>, &'static str);
 
+/// Charges a rollout's limit rows and limit streams where observation pushes them.
+struct LimitCharges<'a> {
+    admission: &'a MemoryAdmission,
+    /// The rows decoding charged that no pushed row has used yet.
+    rows: u64,
+}
+
+impl LimitCharges<'_> {
+    /// Charges a new limit stream's entry and its key's copy of the limit name.
+    fn stream(&self, limit_name: Option<&str>) -> Result<(), AdapterError> {
+        let name = limit_name.map_or(0, |name| model::allocation(count(name.len())));
+        Ok(self.admission.try_charge(Component::Payloads, STREAM_ENTRY + name)?)
+    }
+
+    /// Charges a limit row, unless decoding charged it with its snapshot.
+    fn row(&mut self) -> Result<(), AdapterError> {
+        if let Some(rows) = self.rows.checked_sub(1) {
+            self.rows = rows;
+            return Ok(());
+        }
+        Ok(self.admission.try_charge(Component::Limits, model::limit_row())?)
+    }
+}
+
 fn append_limits(
     record: &RecordView,
     limits: &Arc<RateLimits>,
@@ -2899,15 +3861,21 @@ fn append_limits(
     thread_ids: &BTreeMap<String, AnalyticalId>,
     previous: &mut BTreeMap<LimitStream, Arc<RateLimits>>,
     observations: &mut Vec<ProviderLimitObservation>,
-) {
+    charges: &mut LimitCharges<'_>,
+) -> Result<(), AdapterError> {
     let owner_thread = owner.and_then(|owner| thread_ids.get(owner)).cloned();
     for window in &limits.windows {
         let stream = (owner_thread.clone(), limits.limit_name.clone(), *window);
-        let repeated = previous.get(&stream).is_some_and(|last| last.native == limits.native);
+        let last = previous.get(&stream);
+        let repeated = last.is_some_and(|last| last.native == limits.native);
+        if last.is_none() {
+            charges.stream(limits.limit_name.as_deref())?;
+        }
         previous.insert(stream, Arc::clone(limits));
         if repeated {
             continue;
         }
+        charges.row()?;
         observations.push(ProviderLimitObservation {
             limit_name: limits.limit_name.as_deref().map(Name::new),
             window: Some(Name::new(window)),
@@ -2920,21 +3888,28 @@ fn append_limits(
             evidence: record.evidence,
         });
     }
+    Ok(())
 }
 
-fn source_diagnostics(manifest: &SnapshotManifest, sources: &SourceTable) -> Vec<Diagnostic> {
+fn source_diagnostics(
+    manifest: &SnapshotManifest,
+    sources: &SourceTable,
+) -> (Vec<Diagnostic>, Vec<CoverageGap>) {
     let mut diagnostics = Vec::new();
+    let mut gaps = Vec::new();
     let mut locations: BTreeMap<&str, Vec<&crate::sources::manifest::ManifestEntry>> =
         BTreeMap::new();
     for entry in &manifest.entries {
         locations.entry(&entry.locator).or_default().push(entry);
         if let Some(evidence) = &entry.first_malformed {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticCode::MalformedLine,
-                None,
-                [*evidence],
-                "a complete Codex rollout line is malformed",
-            ));
+            diagnostics.push(
+                Diagnostic::new(DiagnosticCode::MalformedLine, None, [*evidence], MALFORMED_DETAIL)
+                    .with_occurrences(entry.counters.malformed.max(1)),
+            );
+            gaps.push(
+                CoverageGap::new(UnobservedReason::MalformedLine, None, vec![*evidence])
+                    .with_excluded(entry.counters.malformed.max(1), TokenMeasures::default()),
+            );
         }
         if let (Some(source), Some(tail)) = (&entry.source, entry.cutoff.pending_tail) {
             diagnostics.push(Diagnostic::new(
@@ -2945,7 +3920,7 @@ fn source_diagnostics(manifest: &SnapshotManifest, sources: &SourceTable) -> Vec
                     tail.offset,
                     tail.length,
                 )],
-                "the incomplete final Codex rollout line is pending",
+                PENDING_DETAIL,
             ));
         }
     }
@@ -2961,12 +3936,12 @@ fn source_diagnostics(manifest: &SnapshotManifest, sources: &SourceTable) -> Vec
                 DiagnosticCode::CodexRolloutDuplicateLocation,
                 None,
                 evidence,
-                "the same Codex thread and rollout were found at multiple locations",
+                DUPLICATE_DETAIL,
             )
             .with_occurrences(u64::try_from(entries.len()).unwrap_or(u64::MAX)),
         );
     }
-    diagnostics
+    (diagnostics, gaps)
 }
 
 fn counter_signature(total: &CodexUsage) -> String {
@@ -3000,7 +3975,7 @@ fn copied_counter_observation(
         .map_or(OwnerEvidence::None, OwnerEvidence::Proven);
     // A copy keeps its evidence even when its usage cannot be read.
     observation.usage = codex_measures(usage).ok().map(Into::into);
-    if let Some(response_id) = response_id {
+    if let Some(response_id) = response_id.filter(|id| !id.is_empty()) {
         observation.keys.push(
             RESPONSE_KEY
                 .key(vec![KeyComponent::text(PROVIDER_NAMESPACE), KeyComponent::text(response_id)])?
@@ -3033,7 +4008,7 @@ fn usage_observation(
         .and_then(|owner| thread_ids.get(owner))
         .cloned()
         .map_or(OwnerEvidence::None, OwnerEvidence::Proven);
-    if let Some(response_id) = payload.response_id {
+    if let Some(response_id) = payload.response_id.filter(|id| !id.is_empty()) {
         observation.keys.push(
             RESPONSE_KEY
                 .key(vec![KeyComponent::text(PROVIDER_NAMESPACE), KeyComponent::text(response_id)])?
@@ -3041,7 +4016,12 @@ fn usage_observation(
         );
     }
     if let Some(usage) = &payload.usage {
-        observation.usage = Some(codex_usage(usage)?.into());
+        // A usage object with no recognized token key counts as no usage (`uro-4z5o`) so
+        // `requests_without_usage` accurately marks coverage partial.
+        let measures = codex_usage(usage)?;
+        if measures != TokenMeasures::default() {
+            observation.usage = Some(measures.into());
+        }
     }
     observation.timestamp = record.timestamp;
     if let Some(context) = payload.turn.and_then(|turn| turns.get(&turn)) {
@@ -3056,9 +4036,10 @@ fn apply_context(observation: &mut RequestObservation, context: &TurnContext) {
     observation.pricing = context.pricing;
 }
 
-/// Normalizes a usage object; an input below its cache categories is the caller's to
-/// exclude as inconsistent usage.
-fn codex_measures(usage: &CodexUsage) -> Result<TokenMeasures, InputBelowCache> {
+/// Normalizes a usage object; an input below its cache categories or an implausible count
+/// above [`crate::ledger::tokens::MAX_PLAUSIBLE_TOKENS`] is the caller's to exclude as
+/// inconsistent usage (`uro-3vde`).
+fn codex_measures(usage: &CodexUsage) -> Result<TokenMeasures, CodexUsageError> {
     let mut measures = normalize_input(
         InputSemantics::IncludesCache,
         NativeInput {
@@ -3066,15 +4047,30 @@ fn codex_measures(usage: &CodexUsage) -> Result<TokenMeasures, InputBelowCache> 
             cache_read: usage.cached_input,
             cache_write: usage.cache_write_input,
         },
-    )?;
+    )
+    .map_err(CodexUsageError::InputBelowCache)?;
     measures.output = usage.output;
     measures.reasoning = usage.reasoning_output;
+    if !measures.is_plausible()
+        || usage.total.is_some_and(|total| total > crate::ledger::tokens::MAX_PLAUSIBLE_TOKENS)
+    {
+        return Err(CodexUsageError::ImplausibleCount);
+    }
     Ok(measures)
 }
 
 /// Normalizes a usage object that the record loop already found consistent.
 fn codex_usage(usage: &CodexUsage) -> Result<TokenMeasures, AdapterError> {
-    Ok(codex_measures(usage)?)
+    match codex_measures(usage) {
+        Ok(measures) => Ok(measures),
+        Err(CodexUsageError::InputBelowCache(error)) => Err(error.into()),
+        Err(CodexUsageError::ImplausibleCount) => Ok(TokenMeasures::default()),
+    }
+}
+
+/// `n` as a count of bytes or rows, saturating.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 fn thread_identity(native: &str) -> Result<StoredIdentity, AdapterError> {
@@ -3121,6 +4117,28 @@ mod tests {
     fn decode(decoder: &mut SourceDecoder, line: &str) -> RecordDisposition {
         let evidence = EvidenceRef::new(0, 0, u64::try_from(line.len()).unwrap());
         decoder.decode(&RawRecord { evidence: &evidence, bytes: line.as_bytes(), line: 1 })
+    }
+
+    /// `normalized_rows` sizes a thread row from its strings exactly as the built row's deep
+    /// size, with and without session metadata and its optional strings.
+    #[test]
+    fn a_thread_row_is_sized_without_building_it() {
+        use crate::ledger::admission::deep_size::DeepSize as _;
+        let native = "019f0000-0000-7000-8000-000000000001";
+        let evidence = EvidenceRef::new(3, 10, 20);
+        let full = super::SessionMeta {
+            source: Some("cli".to_owned()),
+            thread_source: Some("subagent-review".to_owned()),
+            project: Some("a-project-name-longer-than-sixteen".to_owned()),
+            ..super::SessionMeta::default()
+        };
+        let empty = super::SessionMeta::default();
+        for meta in [None, Some((empty, evidence)), Some((full, evidence))] {
+            let identity = super::thread_identity(native).unwrap();
+            let sized = super::thread_row_heap(native, &identity, meta.as_ref());
+            let built = super::thread_row(native, identity, meta.as_ref()).heap();
+            assert_eq!(sized, built, "{:?}", meta.as_ref().map(|(meta, _)| &meta.project));
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const MINIMUM = "0.12.1";
+const MINIMUM = "0.13.9";
 
 function shellQuote(value) {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
@@ -43,7 +43,7 @@ test("uv guard accepts only successful stable versions at or above the reviewed 
   assert.match(missing.stdout, /uv is not installed/);
   assert.match(missing.stdout, new RegExp(`reviewed ${MINIMUM} release`));
 
-  for (const version of [MINIMUM, "0.12.4", "1.0.0"]) {
+  for (const version of [MINIMUM, "0.13.10", "1.0.0"]) {
     const result = runGuard(`uv ${version}`);
     assert.equal(result.status, 0, `${version}: ${result.stdout}${result.stderr}`);
   }
@@ -59,7 +59,7 @@ test("uv guard accepts only successful stable versions at or above the reviewed 
     assert.match(result.stdout, new RegExp(`uv self update ${MINIMUM}`));
   }
 
-  for (const output of ["uv 0.12.1rc1", "uv 0.12.1.dev1", "uv malformed", "not-uv 1.0.0"]) {
+  for (const output of ["uv 0.13.9rc1", "uv 0.13.9.dev1", "uv malformed", "not-uv 1.0.0"]) {
     const result = runGuard(output);
     assert.notEqual(result.status, 0, output);
     assert.match(result.stdout, /could not determine a stable uv version/);
