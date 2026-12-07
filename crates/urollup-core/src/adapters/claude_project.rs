@@ -229,10 +229,19 @@ mod charges {
         + grown_vec_base(size::<EvidenceRef>())
         + btree_entry(sizes::ID, size::<crate::selection::IndexedSession>());
 
-    /// Per subagent sidecar: its metadata's entries in `thread_graph`'s sorted list, purpose
-    /// map, sidecar map with its list's base and spawned set, and its tool use in the merge's
-    /// set of spawning tool uses.
-    pub(super) const SIDECAR: u64 = size::<usize>()
+    /// Per subagent thread whose spawn relationship `thread_graph` may resolve through its
+    /// unspawned-subagent fallback (`unspawned` vector, `wanted` set, and `first_evidence`
+    /// map).
+    pub(super) const UNSPAWNED_SUBAGENT: u64 = 3 * size::<NativeThread>()
+        + hash_entry(size::<NativeThread>())
+        + hash_entry(size::<(NativeThread, EvidenceRef)>());
+
+    /// Per subagent sidecar: its metadata moved into `corpus.subagent_meta` (doubling vector),
+    /// its sort scratch and entries in `thread_graph`'s sorted list, purpose map, sidecar map
+    /// with its list's base and spawned set, and its tool use in the merge's set of spawning
+    /// tool uses.
+    pub(super) const SIDECAR: u64 = 3 * size::<super::SubagentMeta>()
+        + 2 * size::<usize>()
         + hash_entry(size::<(NativeThread, &str)>())
         + hash_entry(size::<(NativeThread, Vec<usize>)>())
         + grown_vec(1, size::<usize>())
@@ -913,6 +922,7 @@ fn transcript_rows(
         .flatten()
         .max_by_key(|project| strings.resolve(*project).len());
     let mut rows = 0;
+    let mut subagent_threads: u64 = 0;
     for native in threads {
         let purpose =
             meta.filter(|meta| meta.child == native).and_then(|meta| meta.agent_type.as_deref());
@@ -925,14 +935,17 @@ fn transcript_rows(
             Vec::new(),
         );
         rows += charges::THREAD_ENTRIES + 2 * row.heap() + 2 * paths;
+        if native.agent.is_some() && native.inline_digest.is_none() {
+            subagent_threads += 1;
+        }
     }
     let runs = count(facts.inline_threads.len());
     rows += 2 * runs * charges::RELATIONSHIP
-        + if facts.thread.agent.is_some() { charges::RELATIONSHIP } else { 0 }
+        + subagent_threads * (charges::RELATIONSHIP + charges::UNSPAWNED_SUBAGENT)
         + if meta.is_some() { charges::SIDECAR } else { 0 };
     let losses = count(entry.failures.len() + entry.changes.len());
     rows += (1 + runs) * charges::THREAD_EVIDENCE
-        + count(size_of::<usize>())
+        + 2 * count(size_of::<usize>())
         + facts.version.as_ref().map_or(0, |version| {
             btree_entry(sizes::ID, count(size_of::<String>())) + allocation(count(version.len()))
         })
@@ -1134,7 +1147,13 @@ impl SourceDecoder {
             Err(_) if admission.is_some_and(MemoryAdmission::stopped) => {
                 return RecordDisposition::Stop;
             }
-            Err(_) => return RecordDisposition::Malformed,
+            Err(_) => {
+                return if self.charge_line(admission, &before) {
+                    RecordDisposition::Malformed
+                } else {
+                    RecordDisposition::Stop
+                };
+            }
         };
         let (fields, session, forced_copy, request_record) = match line_type {
             LineType::Assistant => {

@@ -920,18 +920,17 @@ impl<'de> Visitor<'de> for QuotaValue<'_, '_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         let mut values = Vec::new();
-        loop {
+        while let Some(value) = seq.next_element_seed(QuotaValue { quota: self.quota })? {
             let mut element = 3 * OBJECT_VALUE;
             if values.is_empty() {
                 element = element.saturating_add(grown_vec_base(OBJECT_VALUE));
             }
-            // Charged before the element is read, so its own nodes come after its slot.
+            // Charged after the element's own nodes and before `push` allocates or grows the
+            // vector; empty arrays and the trailing `None` probe allocate and charge nothing.
             self.quota.charge::<A::Error>(element)?;
-            match seq.next_element_seed(QuotaValue { quota: self.quota })? {
-                Some(value) => values.push(value),
-                None => return Ok(Value::Array(values)),
-            }
+            values.push(value);
         }
+        Ok(Value::Array(values))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Value, A::Error> {

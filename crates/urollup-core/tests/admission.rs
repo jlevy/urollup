@@ -1121,7 +1121,8 @@ fn high_cardinality_claude_histories_refuse_where_row_shells_admitted_them() {
 }
 
 /// A Codex home and a Claude project that each fit a budget alone refuse it together,
-/// while Claude decodes or at one of its checkpoints, with the Codex ledger held.
+/// while Claude decodes or at one of its checkpoints, with the Codex ledger held,
+/// deterministically across one and eight workers.
 #[test]
 fn agents_that_fit_alone_refuse_together_during_the_claude_ingest() {
     use urollup_core::ledger::admission::{CapacityError, Phase};
@@ -1129,27 +1130,98 @@ fn agents_that_fit_alone_refuse_together_during_the_claude_ingest() {
     // Claude needs the larger budget alone, so the Codex ledger it holds beside its own
     // ingest passes it.
     let codex = codex_families(2, 60, 0, true, true);
-    let claude = claude_sessions(4, 200, 0, true);
+    let claude = claude_sessions(4, 200, 0, false);
     let slot = worker_slot(&[
         &discover(&codex_rollout::rollout_roots(&[codex.path().to_owned()])),
         &discover(&[claude.path().to_owned()]),
     ]);
-    let both = |admission: &MemoryAdmission| {
-        ingest_codex(codex.path(), admission, 1)?;
-        ingest_claude(claude.path(), admission, 1)
+    let both = |admission: &MemoryAdmission, count: usize| {
+        ingest_codex_with(codex.path(), admission, count, slot)?;
+        ingest_claude_with(claude.path(), admission, count, slot)
     };
-    drop(both(&MemoryAdmission::unlimited()).expect("both ingest"));
-    let codex_alone = threshold(slot, |admission| ingest_codex(codex.path(), admission, 1).is_ok());
-    let alone = threshold(slot, |admission| ingest_claude(claude.path(), admission, 1).is_ok());
+    drop(both(&MemoryAdmission::unlimited(), 1).expect("both ingest"));
+    let codex_alone =
+        threshold(slot, |admission| ingest_codex_with(codex.path(), admission, 1, slot).is_ok());
+    let alone =
+        threshold(slot, |admission| ingest_claude_with(claude.path(), admission, 1, slot).is_ok());
     assert!(codex_alone <= alone, "{codex_alone} > {alone}");
-    assert!(ingest_codex(codex.path(), &budget(alone), 1).is_ok());
-    assert!(ingest_claude(claude.path(), &budget(alone), 1).is_ok());
-    let error = both(&budget(alone)).expect_err("both together refuse");
+    assert!(ingest_codex_with(codex.path(), &budget(alone), 1, slot).is_ok());
+    assert!(ingest_claude_with(claude.path(), &budget(alone), 1, slot).is_ok());
+    let mut refusals = Vec::new();
+    for count in [1, 8] {
+        let error = both(&budget(alone), count).expect_err("both together refuse");
+        let AdapterError::Capacity(CapacityError::Memory { phase, .. }) = &error else {
+            panic!("{count} workers: unexpected error {error}");
+        };
+        assert_eq!(*phase, Phase::Decode(Agent::Claude), "{count} workers: {phase:?}");
+        refusals.push(error.to_string());
+    }
+    refusals.dedup();
+    assert_eq!(refusals.len(), 1, "{refusals:#?}");
+}
+
+/// What Claude decode charges is pinned to what the ingest keeps, read afterwards: each
+/// decoded record and, per transcript with records, its vector's base; κ for every
+/// observation (exact except where reconciliation pushes also charge κ); and a limit row
+/// for every limit observation. Each pin fails if decode drops that family's charge.
+#[test]
+fn claude_decode_charges_are_pinned_to_what_the_ingest_keeps() {
+    use urollup_core::selection::Agent;
+    let plain = claude_sessions(4, 150, 0, false);
+    let generated = [("plain sessions".to_owned(), vec![plain.path().to_owned()])];
+    let record = model::decoded_record(Agent::Claude);
+    for (case, roots) in fixture_cases("claude-project").into_iter().chain(generated) {
+        let discovery = discover(&roots);
+        let slot = worker_slot(&[&discovery]);
+        let admission = MemoryAdmission::unlimited();
+        let ingested = claude_project::ingest_discovery_with_admission(
+            discovery,
+            true,
+            &Decoding { admission: &admission, workers: workers(2), slot },
+        )
+        .expect("the case ingests");
+        let entries = &ingested.manifest.entries;
+        let decoded: u64 = entries.iter().map(|entry| entry.counters.decoded).sum();
+        let with_records = entries.iter().filter(|entry| entry.counters.decoded > 0).count();
+        assert_eq!(
+            admission.charged_by(Component::Records),
+            decoded * record + with_records as u64 * model::grown_vec_base(record / 3),
+            "{case}: records"
+        );
+        let kappa = ingested.ledger.coverage.observations * model::kappa(Agent::Claude);
+        if case == "ambiguous-owner" {
+            // Reconciliation pushes charge ambiguous owners to Kappa as well.
+            assert!(admission.charged_by(Component::Kappa) >= kappa, "{case}: κ");
+        } else {
+            assert_eq!(admission.charged_by(Component::Kappa), kappa, "{case}: κ");
+        }
+        assert_eq!(
+            admission.charged_by(Component::Limits),
+            ingested.limit_observations.len() as u64 * model::limit_row(),
+            "{case}: limits"
+        );
+    }
+}
+
+/// With no slot charge, a plain Claude project refuses one byte below its threshold while
+/// decoding: decode's records, κ and payloads reserve what later phases build, so the
+/// refusal comes before the rest of the input is read.
+#[test]
+fn a_plain_claude_project_refuses_below_its_threshold_while_decoding() {
+    use urollup_core::ledger::admission::{CapacityError, Phase};
+    use urollup_core::selection::Agent;
+    let root = claude_sessions(8, 600, 0, false);
+    // Warm process interns before searching for the threshold so cold interns do not
+    // inflate the binary search above the subsequent `threshold - 1` check.
+    drop(ingest_claude_with(root.path(), &MemoryAdmission::unlimited(), 1, 0).expect("ingests"));
+    let threshold =
+        threshold(0, |admission| ingest_claude_with(root.path(), admission, 1, 0).is_ok());
+    let error = ingest_claude_with(root.path(), &budget(threshold - 1), 1, 0)
+        .expect_err("one byte less refuses");
     let AdapterError::Capacity(CapacityError::Memory { phase, .. }) = error else {
         panic!("unexpected error {error}");
     };
-    assert_eq!(phase.agent(), Some(Agent::Claude), "{phase:?}");
-    assert_ne!(phase, Phase::Query);
+    assert_eq!(phase, Phase::Decode(Agent::Claude));
 }
 
 /// A `quotaLimits` object whose running cost passes the worker slot's 640 KiB allowance

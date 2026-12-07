@@ -1695,12 +1695,18 @@ Choices made while implementing, where this design left room:
     `thread_graph` builds (now `native_thread_row`, built on the worker to size it, with
     the transcript’s longest project) and the session index’s copy, the entries
     `thread_graph` and the index hold for it (`charges::THREAD_ENTRIES`) and the
-    transcript’s paths twice; two relationships per sidechain run and one for a
-    subagent’s spawn, with its sidecar’s entries (`charges::SIDECAR`); and the
-    transcript’s evidence, version entry, source-table share, and the gap and loss
-    summary its snapshot can raise.
+    transcript’s paths twice; two relationships per sidechain run and one spawn
+    relationship plus unspawned-fallback entries (`charges::UNSPAWNED_SUBAGENT`) per
+    distinct subagent thread the transcript names, with its sidecar’s entries
+    (`charges::SIDECAR`, including `corpus.subagent_meta` and sort scratch); and the
+    transcript’s evidence, version entry, source-table share, sort scratch, and the gap
+    and loss summary its snapshot can raise.
     A thread several transcripts name is charged per transcript, so `thread_graph`’s
     presized maps and the entries it removes are covered by cumulative inserts.
+    Round 1 review (PR #41) also tightened `QuotaValue::visit_seq` so empty arrays and
+    trailing `None` probes charge nothing, charged `charge_line` on body parse failure
+    after a valid head, and added Claude decode pins, decode-dominance, multi-session
+    subagent, 4 KiB array-allowance, and 8-worker combined-refusal tests.
   - **Construction.** After workers join, the construction checkpoint replaces decode’s
     charges, slots and permit with `construction_estimate` over the decoded records,
     request records, limit rows and the payloads the transcripts own (string tables,

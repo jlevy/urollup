@@ -1746,6 +1746,40 @@ fn claude_corpus(sessions: usize, records: usize, padding: usize) -> tempfile::T
     root
 }
 
+/// Sidecar-less Claude subagent transcripts whose records each name a distinct session,
+/// exercising the unspawned-subagent fallback and per-thread spawn relationship charges.
+fn claude_multi_session_subagents(transcripts: usize, sessions_per: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temporary corpus root");
+    for transcript in 0..transcripts {
+        let dir_session = format!("00000000-0000-4000-8000-{transcript:012}");
+        let mut lines = Vec::new();
+        for index in 0..sessions_per {
+            let recorded = format!("00000000-0000-4000-8100-{transcript:04}{index:08}");
+            lines.push(json!({
+                "type": "assistant",
+                "sessionId": recorded,
+                "cwd": "/home/example/project",
+                "version": "2.1.0",
+                "uuid": format!("sub-{transcript}-{index}"),
+                "requestId": format!("req_sub_{transcript}_{index}"),
+                "timestamp": format!("2026-09-01T10:{:02}:{:02}.000Z", index / 60 % 60, index % 60),
+                "message": {
+                    "id": format!("msg_sub_{transcript}_{index}"),
+                    "model": "claude-a",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            }));
+        }
+        write_lines(
+            &root.path().join(format!(
+                "projects/-home-example-project/{dir_session}/subagents/agent-a{transcript}.jsonl"
+            )),
+            &lines,
+        );
+    }
+    root
+}
+
 /// A Codex home of `rollouts` rollouts with `records` token counts each, whose rate limits
 /// change every `limit_period` records, plus one direct-usage rollout.
 fn codex_corpus(
@@ -2326,8 +2360,20 @@ fn check_quota(report: &mut Report) {
         let values: Vec<String> = (0..items).map(|_| r#"{"a":1}"#.to_owned()).collect();
         format!("[{}]", values.join(","))
     };
+    let empty_arrays = |text: usize| {
+        let count = text.saturating_sub(8) / 3;
+        let items: Vec<&str> = vec!["[]"; count];
+        format!(r#"{{"a":[{}]}}"#, items.join(","))
+    };
+    let single_arrays = |text: usize| {
+        let count = text.saturating_sub(8) / 4;
+        let items: Vec<&str> = vec!["[1]"; count];
+        format!(r#"{{"a":[{}]}}"#, items.join(","))
+    };
     let cases = [
         ("4 KiB densest", line(&dense(4 << 10))),
+        ("4 KiB empty arrays", line(&empty_arrays(4 << 10))),
+        ("4 KiB single arrays", line(&single_arrays(4 << 10))),
         ("64 KiB densest", line(&dense(64 << 10))),
         ("nested 100 deep", line(&nested(100))),
         ("array of 10,000", line(&array(10_000))),
@@ -2341,7 +2387,7 @@ fn check_quota(report: &mut Report) {
             continue;
         }
         report.bound("quota document", case, measured.peak, &[("quota visitor", cost)]);
-        if case == "4 KiB densest" {
+        if case.starts_with("4 KiB ") {
             report.bound(
                 "quota allowance",
                 case,
@@ -2479,6 +2525,10 @@ fn main() {
         let corpus = claude_corpus(sessions, records, padding);
         let case = format!("generated {sessions}×{records} pad {padding}");
         check_ingest(&mut report, Agent::Claude, &case, corpus.path());
+    }
+    {
+        let corpus = claude_multi_session_subagents(4, 150);
+        check_ingest(&mut report, Agent::Claude, "multi-session subagents", corpus.path());
     }
     for (rollouts, records, period, padding) in
         [(2, 200, 1, 0), (4, 200, 50, 0), (4, 200, 50, 2048), (8, 600, 1, 0), (8, 600, 50, 512)]

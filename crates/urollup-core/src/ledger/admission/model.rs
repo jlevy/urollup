@@ -650,9 +650,11 @@ pub const QUOTA_DOCUMENT_TEXT: u64 = 4 << 10;
 /// The slot's allowance for one `quotaLimits` document.
 pub const QUOTA_DOCUMENT_ALLOWANCE: u64 = 640 << 10;
 
-/// The most a `quotaLimits` document costs per byte of its text: the allowance over the
-/// text it holds, 160, above the densest document, one-entry objects nested in each other,
-/// which cost one B-tree node per 5 bytes of text.
+/// The most a `quotaLimits` document built from flat/nested objects or flat arrays costs
+/// per byte of its text: the allowance over the text it holds, 160, above one-entry
+/// objects nested in each other (one B-tree node per 5 bytes of text). Pathological
+/// nested single-element arrays can exceed this ratio and safely take the large-record
+/// permit earlier.
 pub const QUOTA_COST_PER_TEXT_BYTE: u64 = QUOTA_DOCUMENT_ALLOWANCE / QUOTA_DOCUMENT_TEXT;
 
 const _: () = assert!(
