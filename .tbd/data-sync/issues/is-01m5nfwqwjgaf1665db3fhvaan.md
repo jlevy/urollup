@@ -5,7 +5,7 @@ title: "Alpha phase 1: honest coverage, robust ingestion, correct accounting and
 kind: epic
 status: open
 priority: 1
-version: 32
+version: 42
 spec_path: docs/project/specs/active/plan-2026-10-23-alpha-stabilization.md
 labels:
   - alpha
@@ -49,7 +49,17 @@ child_order_hints:
   - is-01m5nfyztx3qcad3spte71qn8m
   - is-01m5nfz06mdr8wp3jexmbkxnjg
   - is-01m5nfz0j4w097pdj4cxe4te6z
+  - is-01m97n1fpj4rz7bxk02b7t2fka
+  - is-01m97n1g8cqj6d33ejsz1ftxz7
+  - is-01m97n1gs8a38dfpcx5zmcm4z5
+  - is-01m97n1h9sqqk86znyevj8vx4d
+  - is-01m97n1ht11c7gsjzt67fw7zr1
+  - is-01m97n1jabmjsjxj3f5z889sp3
+  - is-01m97n1jw7j19gh7m131nyv0yx
+  - is-01m97n1ke5c71fs50ccnr00n7d
+  - is-01m97n1kzf5zd850cbmftkapgg
+  - is-01m97n1mhz5tr9a0xybgv6j752
 created_at: 2026-10-23T23:00:17.936Z
-updated_at: 2026-10-23T23:02:41.295Z
+updated_at: 2026-12-07T07:03:46.494Z
 ---
 Phase 1 of the alpha stabilization plan: every loss is reported, one bad input never aborts or hangs a run, the known double counts and silent drops are fixed, and memory stays bounded. Children are the 2026-10-23 review findings; existing beads in scope block this epic. Must-fix versus fix-or-document classes are in the plan's Phase 1 section.
