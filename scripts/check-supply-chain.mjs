@@ -242,8 +242,8 @@ export function parseNpmLock(text) {
 }
 
 export function parseUvLock(text) {
-  if (!/^version = 1$/m.test(text) || !/^revision = 3$/m.test(text)) {
-    fail("uv.lock must use the reviewed version 1 revision 3 format");
+  if (!/^version = 1$/m.test(text) || !/^revision = 5$/m.test(text)) {
+    fail("uv.lock must use the reviewed version 1 revision 5 format");
   }
   const packages = [];
   for (const block of packageBlocks(text)) {

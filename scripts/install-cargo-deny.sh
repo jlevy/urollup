@@ -6,13 +6,13 @@
 # least 14 days old, and the archive is verified against its pinned SHA-256 digest before
 # extraction. `supply-chain-policy.json` inventories this file and checks both the version
 # and the digest against the GitHub release on every run. Linux x86_64 only; local
-# development installs with `cargo install cargo-deny --locked --version 0.20.2`.
+# development installs with `cargo install cargo-deny --locked --version 0.22.0`.
 
 set -eu
 
-CARGO_DENY_VERSION="0.20.2"
-ASSET="cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz"
-ASSET_SHA256="9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+CARGO_DENY_VERSION="0.22.0"
+ASSET="cargo-deny-0.22.0-x86_64-unknown-linux-musl.tar.gz"
+ASSET_SHA256="98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786"
 URL="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${ASSET}"
 
 if [ "$#" -ne 1 ]; then

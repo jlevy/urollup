@@ -12,7 +12,7 @@ UV ?= uv
 # The MSRV (`rust-version` in Cargo.toml) and the cargo-deny release CI installs. The
 # supply-chain policy verifies both literals against the CI workflow and the installer.
 MSRV ?= 1.85.0
-CARGO_DENY_VERSION := 0.20.2
+CARGO_DENY_VERSION := 0.22.0
 NODE_INSTALL_STAMP := node_modules/.package-lock.json
 CCUSAGE_DIR := tests/parity/ccusage
 CCUSAGE_INSTALL_STAMP := $(CCUSAGE_DIR)/node_modules/.package-lock.json
@@ -162,7 +162,7 @@ toolchain:
 #
 # CI installs uv through astral-sh/setup-uv in .github/workflows/ci.yml. The supply-chain
 # policy verifies that this floor and the CI pin remain identical.
-UV_MIN_VERSION := 0.12.1
+UV_MIN_VERSION := 0.13.9
 
 uv-version:
 	@command -v "$(UV)" >/dev/null 2>&1 || { \

@@ -9,7 +9,7 @@
 # here: Maturin reads it from the workspace's Cargo version, and the release plan checks the
 # built wheel against the tag (scripts/release-identity.mjs).
 [build-system]
-requires = ["maturin==1.15.0"]
+requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [project]

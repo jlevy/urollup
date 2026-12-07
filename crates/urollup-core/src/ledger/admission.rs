@@ -770,21 +770,28 @@ impl MemoryAdmission {
         }
         let Some(ceiling) = &self.row_ceiling else { return true };
         let maximum = ceiling.maximum();
-        if self.rows[row_index(agent)]
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < maximum).then(|| count + 1)
-            })
-            .is_err()
-        {
-            self.shared.refuse(CapacityError::Rows {
-                agent,
-                observations: maximum.saturating_add(1),
-                maximum,
-                limit: ceiling.label().to_owned(),
-            });
-            return false;
+        let counter = &self.rows[row_index(agent)];
+        let mut count = counter.load(Ordering::Relaxed);
+        loop {
+            if count >= maximum {
+                self.shared.refuse(CapacityError::Rows {
+                    agent,
+                    observations: maximum.saturating_add(1),
+                    maximum,
+                    limit: ceiling.label().to_owned(),
+                });
+                return false;
+            }
+            match counter.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => count = actual,
+            }
         }
-        true
     }
 
     /// The request-bearing observations of `agent` reserved so far.
