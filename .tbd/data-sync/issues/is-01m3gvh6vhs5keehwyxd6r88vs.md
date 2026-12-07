@@ -5,7 +5,7 @@ title: Enforce a conservative process-wide memory admission budget
 kind: task
 status: open
 priority: 1
-version: 22
+version: 29
 spec_path: docs/project/specs/active/plan-2026-09-16-scalable-ingestion.md
 labels:
   - milestone-0.1
@@ -32,8 +32,15 @@ child_order_hints:
   - is-01m97dgy10rbceze3ta0e069xv
   - is-01m97dgzxtfxhqzqd8bf7ysjgc
   - is-01m97dh1nnme2cjcwwea9kqfcr
+  - is-01m97erg7r01knben0svb6n7tj
+  - is-01m97erh9xmp8w42s5cfy497z5
+  - is-01m97erjcd8dgyweemvg2qkgy2
+  - is-01m97erke9pvn9tw2cqc1114rh
+  - is-01m97f59vtqdb2fmpargzwf4pd
+  - is-01m97f5df51kybsw5vs9z8x6t0
+  - is-01m97f5gwr6dxpc4bewgesdqk2
 created_at: 2026-09-27T07:16:07.152Z
-updated_at: 2026-12-07T04:52:22.835Z
+updated_at: 2026-12-07T05:21:02.352Z
 ---
 Required for 0.1 under the approved scalability policy. Replace per-agent row-shell estimates with one invocation-wide conservative reservation model covering both retained ledgers, observations and pending rows, request/reconciliation construction, variable payloads, intern tables, discovery metadata and worker buffers, with explicit headroom for allocator/measurement overhead. Preserve max-rows as a separate observation ceiling and define migration of max-ram semantics honestly. Respect container/process allowances where discoverable; document fallback and overrides. Refuse before allocating beyond the budget with an actionable diagnostic and no partial successful report. Test combined-agent, high-cardinality, dense-record and low-budget cases; preserve exact output and worker determinism. Measured footprint must stay within the validated envelope. A sampled watchdog is a validation backstop, not the runtime budget.
 
