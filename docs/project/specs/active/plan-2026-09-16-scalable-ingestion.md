@@ -460,13 +460,14 @@ for every count up to a few thousand:
 Claude builds a `quotaLimits` object with a counting visitor that charges each node at
 the costing rule before allocating it, and skips a value that is not an object without
 building anything. A document uses the slot’s 640 KiB allowance while its running cost
-fits it, and the allowance holds any document built from up to 4 KiB of text: the
-densest, one-entry objects nested in each other, costs one B-tree leaf (632 B, 656 B by
-the costing rule) per 5 bytes of text, about 131 ×. Past 640 KiB the visitor takes the
-permit. `quota_limits` then builds a sorted view of the object and re-serializes it as
-`native`; the view is charged first by the B-tree rule for its top-level entries, and
-the text at the length a counting serializer reports, written once into a buffer of
-exactly that capacity.
+fits it, and the allowance holds any 4 KiB object-tree or flat-array document: nested
+one-entry objects cost one B-tree leaf (632 B, 656 B by the costing rule) per 5 bytes of
+text (~131 ×), whereas pathological nested single-element arrays cost ~224 × and take
+the permit past 640 KiB. Past 640 KiB the visitor takes the permit.
+`quota_limits` then builds a sorted view of the object and re-serializes it as `native`;
+the view is charged first by the B-tree rule for its top-level entries, and the text at
+the length a counting serializer reports, written once into a buffer of exactly that
+capacity.
 
 #### Request Structure by Dialect
 
@@ -1737,11 +1738,13 @@ Choices made while implementing, where this design left room:
     observations.
   - **Tests.** A committed Claude ingest holds exactly its `Retained` total, releases
     its discovery hold and charges every component; thresholds are exact and identical
-    at one and eight workers, in process and in fresh processes; a dense project refuses
-    at the budget its plain twin needs, whose row-shell count admits every request, and
-    padding changes no charge; a Codex home and a Claude project that each fit a budget
-    alone refuse it together during the Claude ingest; and a `quotaLimits` object past
-    the allowance takes the permit while an array of the same size builds nothing.
+    at one and eight workers, in process and in fresh processes; cold process interns
+    are charged exactly at one and eight workers; a dense project refuses at the budget
+    its plain twin needs, whose row-shell count admits every request, and padding
+    changes no charge; a Codex home and a Claude project that each fit a budget alone
+    refuse it together during the Claude ingest on one and eight threads; and a
+    `quotaLimits` object past the allowance takes the permit while an array of the same
+    size builds nothing.
 
 - **Left to later slices.** Slice 7: the statistics line from `PhaseEstimate`, the
   discovery and coordinating holds (`COORDINATING_CACHES`, `uro-2hzh`), and the

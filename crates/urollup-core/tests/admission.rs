@@ -793,7 +793,7 @@ fn codex_thresholds_hold_in_fresh_processes_at_one_and_eight_workers() {
 #[test]
 fn claude_thresholds_hold_in_fresh_processes_at_one_and_eight_workers() {
     let root = claude_sessions(8, 200, 0, false);
-    assert_fresh_thresholds("claude", root.path(), "while reading Claude transcripts");
+    assert_fresh_thresholds("claude", root.path(), "while reading Claude Code transcripts");
 }
 
 /// Every process intern a Codex ingest makes is charged to its ledger: in a fresh
@@ -805,6 +805,62 @@ fn cold_codex_interns_are_charged_exactly() {
     let root = codex_usage_rollouts(4, 40);
     for count in [1, 8] {
         let outcome = in_child("codex", root.path(), None, count, SMALL_SLOT);
+        let tables: Vec<u64> = ["names", "overflow", "pricing"]
+            .into_iter()
+            .map(|table| outcome_field(&outcome, table))
+            .collect();
+        assert!(tables.iter().all(|bytes| *bytes > 0), "every table gains: {outcome}");
+        assert_eq!(tables.iter().sum::<u64>(), outcome_field(&outcome, "charged"), "{outcome}");
+    }
+}
+
+/// Every process intern a Claude ingest makes is charged to its ledger: in a fresh
+/// process, the bytes the name, overflow and pricing tables gain equal what the ledger
+/// charges to `Interns`, on one and eight workers.
+#[test]
+fn cold_claude_interns_are_charged_exactly() {
+    let root = tempfile::tempdir().expect("a synthetic Claude root");
+    let project = root.path().join("projects/-home-example-project");
+    fs::create_dir_all(&project).expect("a project directory");
+    for session in 0..4_usize {
+        let id = format!("00000000-0000-4000-8000-{session:012}");
+        let mut lines = Vec::new();
+        for record in 0..20_usize {
+            let input_tokens = if record == 0 {
+                u64::from(u32::MAX) + u64::try_from(session + 1).unwrap()
+            } else {
+                100
+            };
+            lines.push(
+                json!({
+                    "type": "assistant",
+                    "sessionId": id,
+                    "cwd": "/home/example/project",
+                    "version": "2.1.0",
+                    "uuid": format!("uuid-{session}-{record}"),
+                    "requestId": format!("req_{session}_{record}"),
+                    "timestamp": format!("2026-09-01T10:00:{record:02}.000Z"),
+                    "message": {
+                        "id": format!("msg_{session}_{record}"),
+                        "model": format!("claude-cold-{session}-{record}"),
+                        "usage": {
+                            "input_tokens": input_tokens,
+                            "output_tokens": 10,
+                            "cache_read_input_tokens": 5,
+                            "service_tier": format!("tier-{session}"),
+                            "speed": "fast",
+                            "inference_geo": "us"
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        fs::write(project.join(format!("{id}.jsonl")), lines.join("\n") + "\n")
+            .expect("transcript written");
+    }
+    for count in [1, 8] {
+        let outcome = in_child("claude", root.path(), None, count, SMALL_SLOT);
         let tables: Vec<u64> = ["names", "overflow", "pricing"]
             .into_iter()
             .map(|table| outcome_field(&outcome, table))
@@ -1130,11 +1186,8 @@ fn agents_that_fit_alone_refuse_together_during_the_claude_ingest() {
     // Claude needs the larger budget alone, so the Codex ledger it holds beside its own
     // ingest passes it.
     let codex = codex_families(2, 60, 0, true, true);
-    let claude = claude_sessions(4, 200, 0, false);
-    let slot = worker_slot(&[
-        &discover(&codex_rollout::rollout_roots(&[codex.path().to_owned()])),
-        &discover(&[claude.path().to_owned()]),
-    ]);
+    let claude = claude_sessions(8, 200, 0, false);
+    let slot = SMALL_SLOT;
     let both = |admission: &MemoryAdmission, count: usize| {
         ingest_codex_with(codex.path(), admission, count, slot)?;
         ingest_claude_with(claude.path(), admission, count, slot)
@@ -1149,6 +1202,11 @@ fn agents_that_fit_alone_refuse_together_during_the_claude_ingest() {
     assert!(ingest_claude_with(claude.path(), &budget(alone), 1, slot).is_ok());
     let mut refusals = Vec::new();
     for count in [1, 8] {
+        assert_eq!(
+            decode_threads(alone, count, slot),
+            count,
+            "{count} workers must decode on {count} threads"
+        );
         let error = both(&budget(alone), count).expect_err("both together refuse");
         let AdapterError::Capacity(CapacityError::Memory { phase, .. }) = &error else {
             panic!("{count} workers: unexpected error {error}");
