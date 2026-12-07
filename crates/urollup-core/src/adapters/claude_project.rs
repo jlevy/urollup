@@ -2007,6 +2007,30 @@ fn reconcile_input(
     // Reserve per chunk after earlier record vectors have dropped. A single reserve for
     // every record would allocate the observation table (~232 B each) while the corpus
     // is still fully resident beside the Codex ledger.
+    // Detect `requestId` values shared across distinct `message.id` values (`uro-pw9i`) so
+    // distinct Claude responses (e.g., `/btw` or gateway replays) never merge through a
+    // shared `requestId`.
+    let shared_request_ids: HashSet<Sym> = {
+        let mut first_message_by_req: HashMap<Sym, Digest> = HashMap::new();
+        let mut shared = HashSet::new();
+        for chunk in &chunks {
+            for record in &chunk.records {
+                if !record.request_record {
+                    continue;
+                }
+                if let (Some(req), Some(msg)) = (record.request_id, &record.message) {
+                    if let Some(&prev) = first_message_by_req.get(&req) {
+                        if prev != msg.digest {
+                            shared.insert(req);
+                        }
+                    } else {
+                        first_message_by_req.insert(req, msg.digest);
+                    }
+                }
+            }
+        }
+        shared
+    };
     let mut observations = Vec::new();
     let mut limit_observations = Vec::new();
     let mut gaps = Vec::new();
@@ -2057,7 +2081,15 @@ fn reconcile_input(
                 gaps.push(gap);
                 continue;
             }
-            let observation = observe(&record, evidence, &strings, &owners, &ambiguous, &ids)?;
+            let observation = observe(
+                &record,
+                evidence,
+                &strings,
+                &owners,
+                &ambiguous,
+                &shared_request_ids,
+                &ids,
+            )?;
             if observation.usage.is_some_and(|usage| !TokenMeasures::from(usage).is_plausible()) {
                 let thread = match &observation.owner {
                     OwnerEvidence::Proven(thread) => Some(thread.clone()),
@@ -2384,25 +2416,11 @@ fn observe(
     strings: &Strings,
     owners: &Owners,
     ambiguous: &HashSet<Digest>,
+    shared_request_ids: &HashSet<Sym>,
     ids: &HashMap<NativeThread, AnalyticalId>,
 ) -> Result<RequestObservation, AdapterError> {
     let mut observation = RequestObservation::new(evidence);
     let recorded_session = record.recorded_session();
-    if let Some(message) = &record.message {
-        observation
-            .keys
-            .push(response_key(message, recorded_session, strings, ambiguous)?.derive()?);
-    }
-    if let Some(request_id) = record.request_id {
-        observation.keys.push(
-            REQUEST_KEY
-                .key(vec![
-                    KeyComponent::text(PROVIDER_NAMESPACE),
-                    KeyComponent::text(strings.resolve(request_id)),
-                ])?
-                .derive()?,
-        );
-    }
     let replay_owner = record
         .message
         .as_ref()
@@ -2438,6 +2456,26 @@ fn observe(
         } else {
             ObservationRole::Original
         };
+    if let Some(message) = &record.message {
+        observation
+            .keys
+            .push(response_key(message, recorded_session, strings, ambiguous)?.derive()?);
+    }
+    // Never let a copy's `requestId` join distinct originals, and never merge originals with
+    // distinct `message.id` values that share one `requestId` (`uro-pw9i`).
+    if let Some(request_id) = record.request_id
+        && !shared_request_ids.contains(&request_id)
+        && (observation.role == ObservationRole::Original || record.message.is_none())
+    {
+        observation.keys.push(
+            REQUEST_KEY
+                .key(vec![
+                    KeyComponent::text(PROVIDER_NAMESPACE),
+                    KeyComponent::text(strings.resolve(request_id)),
+                ])?
+                .derive()?,
+        );
+    }
     if observation.role == ObservationRole::Original {
         let (usage, model_usage) = claude_usage(record, strings)?;
         observation.usage = Some(usage.into());
@@ -2865,6 +2903,7 @@ mod tests {
                 &decoder.strings,
                 &owners,
                 ambiguous,
+                &HashSet::new(),
                 &HashMap::new(),
             )
             .unwrap()

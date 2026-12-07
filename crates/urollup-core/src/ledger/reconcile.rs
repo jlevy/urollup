@@ -194,7 +194,7 @@ impl RevisionSelector for LatestRevision {
         let last = revisions.len().saturating_sub(1);
         let sequences: Option<Vec<u64>> =
             revisions.iter().map(|revision| revision.sequence.map(NativeSequence::get)).collect();
-        match sequences {
+        let (selected, status) = match sequences {
             Some(sequences) => {
                 // `max_by_key` keeps the last maximum, so ties resolve to canonical order.
                 let selected = sequences
@@ -202,22 +202,30 @@ impl RevisionSelector for LatestRevision {
                     .enumerate()
                     .max_by_key(|(_, sequence)| **sequence)
                     .map_or(last, |(index, _)| index);
-                RevisionChoice {
-                    selected,
-                    status: RevisionStatus::Final,
-                    disagreements: Vec::new(),
-                }
+                (selected, RevisionStatus::Final)
             }
-            None => RevisionChoice {
-                selected: last,
-                status: if revisions.len() > 1 {
-                    RevisionStatus::Selected
-                } else {
-                    RevisionStatus::Final
-                },
-                disagreements: Vec::new(),
-            },
-        }
+            None => (
+                last,
+                if revisions.len() > 1 { RevisionStatus::Selected } else { RevisionStatus::Final },
+            ),
+        };
+        // Report revision disagreement when the selected revision's usage differs from
+        // another revision's usage (`uro-ebnx`).
+        let selected_usage = revisions[selected].usage;
+        let disagreements = selected_usage.map_or_else(Vec::new, |chosen| {
+            revisions
+                .iter()
+                .enumerate()
+                .filter(|(index, revision)| {
+                    *index != selected && revision.usage.is_some_and(|other| other != chosen)
+                })
+                .map(|_| {
+                    "multiple revisions of one request disagree on token usage; kept latest revision"
+                        .to_owned()
+                })
+                .collect()
+        });
+        RevisionChoice { selected, status, disagreements }
     }
 }
 

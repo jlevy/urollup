@@ -2107,7 +2107,7 @@ fn observe_parsed_source(
                 Component::Payloads,
                 model::diagnostic(count(COPIED_DETAIL.len()), count(source.records.len())),
             )?;
-            let copied = legacy_copied_evidence(source, &parents.turns);
+            let copied = legacy_copied_evidence(source, &parents.turns, parent_totals);
             diagnostics.push(
                 Diagnostic::new(
                     DiagnosticCode::CodexCopiedHistoryInferred,
@@ -2165,7 +2165,9 @@ fn observe_parsed_source(
     let restarts = parent_thread.is_none() && !native_boundary.is_declared() && !has_foreign_meta;
     let mut previous_limits = BTreeMap::new();
     let mut counts = CountReader::new(&source.counts);
-    for record in &source.records {
+    let mut unended_foreign_turn = false;
+    let mut foreign_counter_seen = false;
+    for (record_index, record) in source.records.iter().enumerate() {
         let [first_usage, second_usage] = counts.record(&record.kind);
         let view = RecordView { evidence: record.evidence(0), timestamp: record.timestamp };
         let line = u64::from(record.line);
@@ -2362,13 +2364,25 @@ fn observe_parsed_source(
                 }
             }
             RecordKind::TurnContext { turn_id, model, effort } => {
-                if scope == CounterScope::All
-                    && active_thread != file_thread
-                    && turn_id.is_some_and(|turn| {
-                        is_unknown_turn(&parents.turns, strings, active_thread, turn)
-                    })
-                {
-                    active_thread = file_thread;
+                if scope == CounterScope::All && active_thread != file_thread {
+                    match *turn_id {
+                        Some(turn)
+                            if is_unknown_turn(&parents.turns, strings, active_thread, turn) =>
+                        {
+                            active_thread = file_thread;
+                            unended_foreign_turn = false;
+                        }
+                        None => {
+                            // Pre-0.100 turn without `turn_id` inside a foreign prefix cannot
+                            // prove whether subsequent counters belong to parent or child (`uro-v65i`).
+                            unended_foreign_turn = true;
+                        }
+                        Some(_) => {
+                            if !parents.turns.contains_key(strings.resolve(active_thread)) {
+                                unended_foreign_turn = true;
+                            }
+                        }
+                    }
                 }
                 if infers_turns
                     && !contradicted
@@ -2416,7 +2430,24 @@ fn observe_parsed_source(
                 current_turn = *turn_id;
             }
             RecordKind::ThreadSettingsApplied { thread_id, settings } => {
-                active_thread = thread_id.unwrap_or(file_thread);
+                // An unnamed `thread_settings_applied` event inside a foreign copied prefix
+                // names no owner (`uro-lk0l`): keep `active_thread` foreign if any later
+                // record before an unrecorded child turn matches a parent turn or total.
+                let stays_foreign = thread_id.is_none()
+                    && active_thread != file_thread
+                    && unnamed_settings_stays_foreign(
+                        source,
+                        record_index.saturating_add(1),
+                        active_thread,
+                        &parents.turns,
+                        parent_totals,
+                    );
+                if !stays_foreign {
+                    active_thread = thread_id.unwrap_or(file_thread);
+                    if active_thread == file_thread {
+                        unended_foreign_turn = false;
+                    }
+                }
                 // A settings event without a thread ID (before 0.152) names no owner, so
                 // while a turn-inferred start is open the lines after it stay the child's,
                 // as the start's evidence says; only a line naming a thread ends the window.
@@ -2734,6 +2765,30 @@ fn observe_parsed_source(
                         }
                     }
                     if let Some(copy_owner) = copy_owner {
+                        // In a legacy foreign prefix with no evidence ending it (absent parent
+                        // or pre-0.100 turns without `turn_id`), counter steps past the first
+                        // copied baseline that are not verified parent totals cannot be proven
+                        // copies (`uro-v65i`): report them as unverified-boundary gaps.
+                        let unended_legacy_step = scope == CounterScope::All
+                            && !native_boundary.is_declared()
+                            && active_thread != file_thread
+                            && !copied_total
+                            && !unplaced
+                            && (unended_foreign_turn
+                                || !parents.turns.contains_key(strings.resolve(active_thread)))
+                            && foreign_counter_seen
+                            && inherited_total
+                                .as_ref()
+                                .is_some_and(|prev| exceeds(&total_usage, prev));
+                        if unended_legacy_step {
+                            let last_usage = last
+                                .filter(|_| !estimated)
+                                .and_then(|last| codex_measures(last).ok());
+                            unverified.add(view.evidence, last_usage);
+                        }
+                        if active_thread != file_thread {
+                            foreign_counter_seen = true;
+                        }
                         inherited_total = Some(total_usage);
                         if let Some(last) = last {
                             observations.push(counter_observation(
@@ -3539,13 +3594,70 @@ fn normalize(
     Ok(ingested)
 }
 
-fn legacy_copied_evidence(source: &ParsedSource, known_turns: &KnownTurns) -> CopiedEvidence {
+/// Returns `true` when an unnamed `thread_settings_applied` event inside a foreign copied
+/// prefix is followed (before the first unrecorded turn or thread-naming line) by a turn
+/// or cumulative total recorded by `active_thread`, proving the settings event itself was
+/// part of the copied parent prefix (`uro-lk0l`).
+fn unnamed_settings_stays_foreign(
+    source: &ParsedSource,
+    start: usize,
+    active_thread: Sym,
+    known_turns: &KnownTurns,
+    parent_totals: Option<&HashSet<TotalDigest>>,
+) -> bool {
+    let strings = &source.strings;
+    let active_text = strings.resolve(active_thread);
+    let active_turns = known_turns.get(active_text);
+    let mut reader = CountReader::new(&source.counts);
+    for record in source.records.iter().take(start) {
+        let _ = reader.record(&record.kind);
+    }
+    for record in source.records.iter().skip(start) {
+        let [first_usage, _] = reader.record(&record.kind);
+        match &record.kind {
+            RecordKind::SessionMeta { id: Some(_), .. }
+            | RecordKind::ThreadSettingsApplied { thread_id: Some(_), .. } => return false,
+            RecordKind::UsageRecord(usage) | RecordKind::Compacted(Some(usage))
+                if usage.thread_id.is_some() =>
+            {
+                return usage.thread_id == Some(active_thread);
+            }
+            RecordKind::TurnContext { turn_id: Some(turn), .. } => {
+                if let Some(turns) = active_turns {
+                    if turns.contains(&turn_digest(strings.resolve(*turn))) {
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            RecordKind::TokenCount { .. } => {
+                if let (Some(totals), Some(total)) = (parent_totals, first_usage.as_ref())
+                    && totals.contains(&total_digest(total))
+                {
+                    return true;
+                }
+            }
+            RecordKind::SessionMeta { id: None, .. }
+            | RecordKind::TurnContext { turn_id: None, .. }
+            | RecordKind::ThreadSettingsApplied { thread_id: None, .. }
+            | RecordKind::UsageRecord(_)
+            | RecordKind::Compacted(_) => {}
+        }
+    }
+    false
+}
+
+fn legacy_copied_evidence(
+    source: &ParsedSource,
+    known_turns: &KnownTurns,
+    parent_totals: Option<&HashSet<TotalDigest>>,
+) -> CopiedEvidence {
     let strings = &source.strings;
     let file_thread = source.file_thread;
     let mut active_thread = file_thread;
     let mut evidence = Vec::new();
     let mut occurrences = 0_u64;
-    for record in &source.records {
+    for (record_index, record) in source.records.iter().enumerate() {
         if active_thread != file_thread {
             occurrences = occurrences.saturating_add(record.skipped_before);
         }
@@ -3562,8 +3674,19 @@ fn legacy_copied_evidence(source: &ParsedSource, known_turns: &KnownTurns) -> Co
                     active_thread = file_thread;
                 }
             }
-            RecordKind::ThreadSettingsApplied { .. } => {
-                active_thread = file_thread;
+            RecordKind::ThreadSettingsApplied { thread_id, .. } => {
+                let stays_foreign = thread_id.is_none()
+                    && active_thread != file_thread
+                    && unnamed_settings_stays_foreign(
+                        source,
+                        record_index.saturating_add(1),
+                        active_thread,
+                        known_turns,
+                        parent_totals,
+                    );
+                if !stays_foreign {
+                    active_thread = thread_id.unwrap_or(file_thread);
+                }
             }
             RecordKind::TurnContext { .. }
             | RecordKind::UsageRecord(_)

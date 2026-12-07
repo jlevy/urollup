@@ -1227,3 +1227,136 @@ fn claude_advisor_implausible_token_count_degrades_instead_of_overflowing() {
         g.reason == urollup_core::ledger::coverage::UnobservedReason::InconsistentUsage
     }));
 }
+
+#[test]
+fn codex_unnamed_copied_settings_event_does_not_hand_parent_prefix_to_child() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions/2026/09/10");
+    std::fs::create_dir_all(&dir).unwrap();
+    let parent_id = "019f0000-0000-7000-8000-00ee00000001";
+    let child_id = "019f0000-0000-7000-8000-00ee00000002";
+    // Parent records turns p1 and p2 totaling 3,300 tokens (1,100 + 2,200).
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-00-00-{parent_id}.jsonl")),
+        [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","cli_version":"0.150.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn-p1","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"event_msg","payload":{"type":"thread_settings_applied"}}"#.to_owned(),
+            r#"{"timestamp":"2026-09-10T10:00:04.000Z","type":"turn_context","payload":{"turn_id":"turn-p2","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(5, [3_000, 0, 300, 0], [2_000, 0, 200, 0]),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    // Child copies parent's prefix including the unnamed thread_settings_applied, then runs own turn c1 (+550).
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-01-00-{child_id}.jsonl")),
+        [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","cli_version":"0.150.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn-p1","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"event_msg","payload":{"type":"thread_settings_applied"}}"#.to_owned(),
+            r#"{"timestamp":"2026-09-10T10:00:04.000Z","type":"turn_context","payload":{"turn_id":"turn-p2","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(5, [3_000, 0, 300, 0], [2_000, 0, 200, 0]),
+            r#"{"timestamp":"2026-09-10T10:01:01.000Z","type":"turn_context","payload":{"turn_id":"turn-c1","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(7, [3_500, 0, 350, 0], [500, 0, 50, 0]),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let ingested = ingest_codex(root.path()).unwrap();
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 3, "parent 2 + child own 1 (uro-lk0l)");
+    assert_eq!(totals.total.tokens.total().unwrap(), Some(3_850), "3,300 + 550, never 6,050");
+}
+
+#[test]
+fn codex_unended_legacy_prefix_reports_unverified_gap_instead_of_silent_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions/2026/09/10");
+    std::fs::create_dir_all(&dir).unwrap();
+    let absent_parent = "019f0000-0000-7000-8000-00ef00000001";
+    let child_id = "019f0000-0000-7000-8000-00ef00000002";
+    // Child whose parent rollout is absent, with turns lacking turn_id: step 2 past the
+    // copied baseline cannot be proven copy vs child own usage (uro-v65i).
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-01-00-{child_id}.jsonl")),
+        [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{absent_parent}","cli_version":"0.99.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+            r#"{"timestamp":"2026-09-10T10:01:01.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(4, [3_500, 0, 350, 0], [2_500, 0, 250, 0]),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let ingested = ingest_codex(root.path()).unwrap();
+    assert!(
+        ingested
+            .ledger
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::CodexHistoryBoundaryUnverified),
+        "unended legacy prefix must emit codex-history-boundary-unverified (uro-v65i)"
+    );
+    assert!(ingested.ledger.gaps.iter().any(|g| {
+        g.reason == urollup_core::ledger::coverage::UnobservedReason::UnverifiedHistoryBoundary
+            && g.excluded_requests >= 1
+    }));
+}
+
+#[test]
+fn codex_latest_revision_reports_disagreement_when_usage_differs() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions/2026/09/10");
+    std::fs::create_dir_all(&dir).unwrap();
+    let thread_id = "019f0000-0000-7000-8000-00f000000001";
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-00-00-{thread_id}.jsonl")),
+        concat!(
+            r#"{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{"id":"019f0000-0000-7000-8000-00f000000001","cli_version":"0.154.0","cwd":"/tmp/demo","source":"cli"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00f000000001","response_id":"resp_conflict","usage":{"input_tokens":10000,"cached_input_tokens":0,"output_tokens":700}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-09-10T10:00:02.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00f000000001","response_id":"resp_conflict","usage":{"input_tokens":50000,"cached_input_tokens":0,"output_tokens":9000}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let ingested = ingest_codex(root.path()).unwrap();
+    assert!(
+        ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::RevisionDisagreement),
+        "conflicting Codex revisions must emit revision-disagreement (uro-ebnx): {:?}",
+        ingested.ledger.diagnostics
+    );
+}
+
+#[test]
+fn claude_distinct_message_ids_sharing_request_id_stay_separate() {
+    let root = tempfile::tempdir().unwrap();
+    let projects = root.path().join("projects/example");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("00000000-0000-4000-8000-000000000045.jsonl"),
+        concat!(
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000045","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1","requestId":"req_shared","timestamp":"2026-09-01T10:00:00.000Z","message":{"id":"msg_first","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":100}}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000045","cwd":"/tmp/demo","version":"2.1.270","uuid":"u2","requestId":"req_shared","timestamp":"2026-09-01T10:00:01.000Z","message":{"id":"msg_second","model":"claude-sonnet-4-6","usage":{"input_tokens":2000,"output_tokens":50}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let ingested = ingest_root(root.path()).unwrap();
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 2, "distinct message.id responses must not merge (uro-pw9i)");
+    assert_eq!(totals.total.tokens.total().unwrap(), Some(3_150));
+}

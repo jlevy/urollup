@@ -169,6 +169,13 @@ unkeyed copy.
 Legacy inference without an ordinal boundary uses foreign headers, settings
 and known turn identities; see
 [design §3.4](../urollup-design.md#34-dialect-reconciliation-rules).
+An unnamed `thread_settings_applied` event inside a copied prefix stays foreign when
+subsequent turns still belong to the copied parent, rather than ending the prefix early.
+When a legacy foreign prefix has no explicit ending boundary and later turns lack a
+verifiable `turn_id` or parent evidence, steps past the copied baseline are excluded
+with `codex-history-boundary-unverified` rather than silently dropped as copies.
+Repeated revisions of the same Codex response with differing usage keep the latest
+revision and emit `revision-disagreement`.
 
 | Native usage field | Normalized meaning |
 | --- | --- |
