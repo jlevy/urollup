@@ -3,9 +3,9 @@ type: is
 id: is-01m9772y9pa7rbsnszvc3hhfgp
 title: Add Gemini Antigravity adapter and format contract
 kind: feature
-status: open
+status: closed
 priority: 1
-version: 13
+version: 14
 spec_path: docs/project/specs/active/plan-2026-10-23-alpha-stabilization.md
 labels: []
 dependencies: []
@@ -23,7 +23,12 @@ child_order_hints:
   - is-01m97jbjysmhtphj0xfv95gdsg
   - is-01m97jbktj9176d3dn567zw8np
   - is-01m97jbm7cs357kwafysr730yc
+review: null
 created_at: 2026-12-07T02:59:49.168Z
-updated_at: 2026-12-07T06:16:48.107Z
+updated_at: 2026-12-07T17:30:08.349Z
+closed_at: 2026-12-07T17:30:08.349Z
+close_reason: "Merged into main at 97c2024 via PR #44 (Stack #39)"
+resolution: null
+duplicate_of: null
 ---
 Add full Gemini Antigravity dialect adapter: ingest ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl (PLANNER_RESPONSE and CHECKPOINT token usage, model, timestamps, tool calls) plus read-only SQLite enrichment from conversation_summaries.db for workspace_uris project mapping and parent_conversation_id subagent hierarchy (graceful JSONL-only fallback). Include docs/formats/antigravity.md contract, synthetic fixtures, expected.json, CLI goldens, and admission accounting.
