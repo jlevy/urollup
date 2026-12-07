@@ -457,7 +457,11 @@ const LEDGER_HOLDS: u64 = 1024;
 /// the modeled heap alone.
 fn ingest_tracked(agent: Agent, roots: &[PathBuf], count: usize) -> Tracked {
     let start = live();
-    let discovery = discover(roots);
+    let raw = discover(roots);
+    let discovery = match agent {
+        Agent::Antigravity => urollup_core::adapters::antigravity::filter_discovery(raw),
+        Agent::Codex | Agent::Claude | Agent::Pi => raw,
+    };
     let hold = match agent {
         Agent::Codex => codex_rollout::discovery_heap(&discovery),
         Agent::Claude | Agent::Antigravity | Agent::Pi => discovery.heap(),
@@ -1720,6 +1724,45 @@ fn write_lines(path: &Path, lines: &[serde_json::Value]) {
     fs::write(path, text).expect("the corpus file is written");
 }
 
+/// A Gemini Antigravity corpus of `conversations` transcripts with `records` usage lines
+/// each (alternating `PLANNER_RESPONSE` and `CHECKPOINT`) and ignored payload padding.
+fn antigravity_corpus(conversations: usize, records: usize, padding: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temporary corpus root");
+    for conv in 0..conversations {
+        let id = format!("00000000-0000-4000-8000-{conv:012}");
+        let mut lines = Vec::new();
+        for record in 0..records {
+            if record % 10 == 9 {
+                lines.push(json!({
+                    "type": "CHECKPOINT",
+                    "step_index": record,
+                    "created_at": format!("2026-12-{:02}T10:{:02}:{:02}Z", conv % 28 + 1, record / 60 % 60, record % 60),
+                    "input_tokens": record + 1,
+                    "cache_read_tokens": 20,
+                    "output_tokens": record % 7 + 1,
+                    "content": "x".repeat(padding),
+                }));
+            } else {
+                lines.push(json!({
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": record,
+                    "created_at": format!("2026-12-{:02}T10:{:02}:{:02}Z", conv % 28 + 1, record / 60 % 60, record % 60),
+                    "model": if record % 2 == 0 { "gemini-2.5-pro" } else { "gemini-2.5-flash" },
+                    "input_tokens": record + 1,
+                    "cache_read_tokens": 50,
+                    "output_tokens": record % 11 + 1,
+                    "thinking": "x".repeat(padding),
+                }));
+            }
+        }
+        write_lines(
+            &root.path().join(format!("brain/{id}/.system_generated/logs/transcript.jsonl")),
+            &lines,
+        );
+    }
+    root
+}
+
 /// A Claude project of `sessions` sessions with `records` assistant records each: block
 /// records share message IDs, some lines replay another session's record as a nested
 /// progress copy, every fifth record reports quota limits, and models alternate.
@@ -2462,7 +2505,7 @@ fn main() {
     let started = std::time::Instant::now();
     check_cold_interns(&mut report);
     check_name_structures(&mut report);
-    for agent in [Agent::Codex, Agent::Claude] {
+    for agent in [Agent::Codex, Agent::Claude, Agent::Antigravity] {
         let structure = model::request_structure(agent);
         report.note(
             "model",
@@ -2527,7 +2570,11 @@ fn main() {
         check_reconcile(&mut report, shape, 4_000);
     }
     report.note("time", "reconcile", format!("{} ms", started.elapsed().as_millis()));
-    for (agent, dialect) in [(Agent::Claude, "claude-project"), (Agent::Codex, "codex-rollout")] {
+    for (agent, dialect) in [
+        (Agent::Claude, "claude-project"),
+        (Agent::Codex, "codex-rollout"),
+        (Agent::Antigravity, "antigravity"),
+    ] {
         for case in fixtures(dialect) {
             let name = case
                 .file_name()
@@ -2564,6 +2611,11 @@ fn main() {
     ] {
         let corpus = codex_shaped(shape);
         check_ingest_with(&mut report, Agent::Codex, &shape.label(), corpus.path(), true);
+    }
+    for (conversations, records, padding) in [(2, 200, 0), (4, 200, 512), (8, 600, 0)] {
+        let corpus = antigravity_corpus(conversations, records, padding);
+        let case = format!("generated {conversations}×{records} pad {padding}");
+        check_ingest(&mut report, Agent::Antigravity, &case, corpus.path());
     }
     {
         let claude = claude_corpus(8, 600, 0);

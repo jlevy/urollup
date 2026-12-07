@@ -54,10 +54,14 @@ Unknown fields (`content`, `thinking`, `tool_calls`, `error`, `media`,
 
 ### Optional SQLite Enrichment (`conversation_summaries.db`)
 
-When `<app-data-dir>/conversation_summaries.db` exists alongside `brain/`, the adapter
-opens it strictly read-only (with an `immutable=1` URI fallback for read-only
-directories) to read `conversation_id`, `parent_conversation_id`, `workspace_uris` and
-`agent_name` from `conversation_summaries`:
+When `<app-data-dir>/conversation_summaries.db` exists directly inside a declared
+app-data root alongside `brain/` (symlinks escaping the declared root and parent
+directories outside `--source` are ignored), the adapter opens it strictly read-only
+with SQLite defensive mode (`SQLITE_DBCONFIG_DEFENSIVE`, `PRAGMA query_only = ON`,
+`PRAGMA trusted_schema = OFF`, and an `immutable=1` URI fallback for read-only
+directories), confirms `conversation_summaries` is a base table, and reads
+`conversation_id`, `parent_conversation_id`, `workspace_uris` and `agent_name` for
+discovered conversations only:
 
 - `workspace_uris` (JSON list of `file://` URIs) populates `Thread::project` from the
   workspace directory basename.

@@ -1117,7 +1117,10 @@ fn classify_explicit_source(
     if source.join("sessions").is_dir() || source.join("archived_sessions").is_dir() {
         standard_roots.push(ExplicitDialect::Codex(source.to_owned()));
     }
-    if source.join("brain").is_dir() {
+    if source.join("brain").is_dir()
+        || source.join(".system_generated").join("logs").is_dir()
+        || (source.file_name().is_some_and(|name| name == "brain") && source.is_dir())
+    {
         standard_roots.push(ExplicitDialect::Antigravity(source.to_owned()));
     }
     if !standard_roots.is_empty() {
@@ -2715,6 +2718,49 @@ mod tests {
         assert_eq!(exit, Exit::Runtime);
         let diagnostic = String::from_utf8(stderr).expect("stderr is UTF-8");
         assert!(diagnostic.starts_with("error: failed to write output"), "{diagnostic}");
+    }
+
+    #[test]
+    fn explicit_antigravity_brain_and_conversation_dirs_ignore_scratch_jsonl() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let conv = root.path().join("brain/conv-direct-test");
+        let logs = conv.join(".system_generated/logs");
+        let scratch = conv.join("scratch");
+        fs::create_dir_all(&logs).expect("logs dir");
+        fs::create_dir_all(&scratch).expect("scratch dir");
+        fs::write(
+            logs.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-01T10:00:00Z","#,
+                r#""model":"gemini-2.5-pro","input_tokens":100,"cache_read_tokens":20,"output_tokens":30}"#,
+                "\n"
+            ),
+        )
+        .expect("write transcript");
+        // A stray Claude-shaped JSONL inside scratch/ must not confuse dialect detection.
+        fs::write(
+            scratch.join("notes.jsonl"),
+            r#"{"type":"assistant","sessionId":"stray","message":{"id":"m1","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        )
+        .expect("write stray scratch");
+
+        for explicit in [root.path().join("brain"), conv.clone()] {
+            let cli = Cli::try_parse_from([
+                "urollup",
+                "report",
+                "--no-default-sources",
+                "--source",
+                explicit.to_str().expect("utf8 path"),
+                "--format",
+                "json",
+            ])
+            .expect("parse args");
+            let output = execute(&cli.command, false, &mut Stats::default())
+                .expect("direct brain/ or conversation dir ingests cleanly");
+            let json: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+            assert_eq!(json["totals"]["requests"]["owned"], 1, "for {explicit:?}: {output}");
+            assert_eq!(json["totals"]["tokens"]["total"], 150, "for {explicit:?}: {output}");
+        }
     }
 
     #[test]

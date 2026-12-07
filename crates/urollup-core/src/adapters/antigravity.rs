@@ -8,15 +8,18 @@
 //! `<app-data-dir>/conversation_summaries.db` SQLite database.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Component as PathComponent, Path, PathBuf};
 
 use jiff::Timestamp;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
 use super::{AdapterError, Decoding, Ingested};
-use crate::ledger::admission::MemoryAdmission;
+use crate::ledger::admission::deep_size::DeepSize as _;
+use crate::ledger::admission::{Component, MemoryAdmission, model};
 use crate::ledger::capacity::ObservationCapacity;
 use crate::ledger::coverage::{CoverageGap, UnobservedReason};
 use crate::ledger::diagnostics::{Diagnostic, DiagnosticCode};
@@ -180,9 +183,33 @@ pub fn filter_discovery(mut discovery: Discovery) -> Discovery {
             }
         }
     }
-    kept.sort_by(|left, right| left.locator.cmp(&right.locator));
+    kept.sort_by(|left, right| (&left.root, &left.locator).cmp(&(&right.root, &right.locator)));
     discovery.sources = kept;
     discovery
+}
+
+/// Normalizes a path by resolving relative paths against `current_dir` (when available)
+/// and collapsing `.` and `..` segments lexically so `classify_transcript_path` never
+/// drops `--source .` inside a conversation directory or misreads across `..`.
+fn normalize_path_components(path: &Path) -> Vec<String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for component in absolute.components() {
+        match component {
+            PathComponent::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            PathComponent::ParentDir => {
+                parts.pop();
+            }
+            PathComponent::Prefix(_) | PathComponent::RootDir | PathComponent::CurDir => {}
+        }
+    }
+    parts
 }
 
 /// Returns `(conversation_id, is_compact_transcript)` for a path matching
@@ -197,16 +224,7 @@ pub fn classify_transcript_path(path: &Path) -> Option<(String, bool)> {
         "transcript_full" => false,
         _ => return None,
     };
-    let components: Vec<String> = path
-        .components()
-        .filter_map(|component| match component {
-            PathComponent::Normal(part) => Some(part.to_string_lossy().into_owned()),
-            PathComponent::Prefix(_)
-            | PathComponent::RootDir
-            | PathComponent::CurDir
-            | PathComponent::ParentDir => None,
-        })
-        .collect();
+    let components = normalize_path_components(path);
     if components.len() < 4 {
         return None;
     }
@@ -318,17 +336,44 @@ pub fn ingest_discovery_with_admission(
     }
 
     let workers = decoding.begin(Agent::Antigravity, discovery.sources.len())?;
-    let (summaries, mut extra_diagnostics, mut extra_gaps) =
-        load_summary_metadata(app_data_roots, &discovery);
+    let (summaries, mut extra_diagnostics, mut extra_gaps) = if discovery.sources.is_empty() {
+        (BTreeMap::new(), Vec::new(), Vec::new())
+    } else {
+        let wanted: BTreeSet<String> =
+            discovery.sources.iter().map(conversation_id_for_source).collect();
+        load_summary_metadata(app_data_roots, &wanted)
+    };
+    let summary_bytes = summaries_heap(&summaries);
+    if summary_bytes > 0 {
+        let summary_path = app_data_roots.first().map_or_else(
+            || PathBuf::from("conversation_summaries.db"),
+            |root| root.join("conversation_summaries.db"),
+        );
+        decoding.charge(Component::Payloads, summary_bytes, &summary_path)?;
+    }
 
-    let decoded = try_read_in_parallel(
+    let decoded = match try_read_in_parallel(
         &discovery.sources,
         workers,
         |source| source_weight(&source.files),
         |source| -> Result<DecodedSource, AdapterError> {
-            decoding.admission.scope(|| decode_source(source, decoding.admission))
+            decoding.admission.scope(|| decode_source(source, decoding))
         },
-    )?;
+    ) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            if let Some(refusal) = decoding.admission.refusal() {
+                return Err(refusal.into());
+            }
+            return Err(error);
+        }
+    };
+    if let Some(refusal) = decoding.admission.refusal() {
+        return Err(refusal.into());
+    }
+
+    let construction_est = construction_estimate(&decoded, &summaries, &discovery.skipped_links);
+    decoding.construct(Agent::Antigravity, construction_est)?;
 
     let mut manifest = SnapshotManifest {
         entries: Vec::with_capacity(decoded.len()),
@@ -379,6 +424,9 @@ pub fn ingest_discovery_with_admission(
 
         if let Some(first) = item.records.first() {
             thread_entry.evidence.push(remap_evidence(first.evidence));
+        } else if let Some(slot) = source_slot {
+            // Usage-free transcripts still keep source evidence so `--session <path>` resolves.
+            thread_entry.evidence.push(EvidenceRef::new(slot, 0, 0));
         }
 
         if !item.malformed.is_empty() {
@@ -432,16 +480,24 @@ pub fn ingest_discovery_with_admission(
                 reasoning: None,
                 provider_only: None,
             };
+            let (model, usage) = decoding.admission.scope(|| {
+                let model = record.model.filter(|m| !m.is_empty()).map(|name| ModelName {
+                    name: name.as_str().into(),
+                    basis: ModelBasis::Served,
+                });
+                let usage = Some(tokens.into());
+                (model, usage)
+            });
+            if let Some(refusal) = decoding.admission.refusal() {
+                return Err(refusal.into());
+            }
             let mut observation = RequestObservation::new(evidence);
             observation.keys.push(key);
             observation.role = ObservationRole::Original;
             observation.owner = OwnerEvidence::Proven(thread_id.clone());
-            observation.model = record
-                .model
-                .filter(|m| !m.is_empty())
-                .map(|name| ModelName { name: name.as_str().into(), basis: ModelBasis::Served });
+            observation.model = model;
             observation.timestamp = record.timestamp.map(Into::into);
-            observation.usage = Some(tokens.into());
+            observation.usage = usage;
             observations.push(observation);
         }
 
@@ -496,6 +552,9 @@ pub fn ingest_discovery_with_admission(
         ));
     }
 
+    drop(summaries);
+    drop(thread_ids_by_conv);
+
     let (loss_diag, loss_gaps) =
         super::snapshot_losses(&manifest, "Antigravity transcript", |entry| {
             entry.source.as_ref().and_then(|identity| {
@@ -507,6 +566,8 @@ pub fn ingest_discovery_with_admission(
     }
     extra_gaps.extend(loss_gaps);
 
+    observations.shrink_to_fit();
+    let held = manifest.heap().saturating_add(sources.heap());
     let input = ReconcileInput {
         source_table,
         threads: threads.into_values().collect(),
@@ -516,7 +577,7 @@ pub fn ingest_discovery_with_admission(
         gaps: extra_gaps,
         ..ReconcileInput::default()
     };
-    let mut ledger = decoding.reconcile(Agent::Antigravity, input, &LatestRevision, 0, 0)?;
+    let mut ledger = decoding.reconcile(Agent::Antigravity, input, &LatestRevision, held, 0)?;
     let threads = std::mem::take(&mut ledger.threads);
     let relationships = std::mem::take(&mut ledger.relationships);
     let limit_observations = std::mem::take(&mut ledger.limit_observations);
@@ -526,10 +587,74 @@ pub fn ingest_discovery_with_admission(
     Ok(ingested)
 }
 
+fn summaries_heap(summaries: &BTreeMap<String, SummaryMetadata>) -> u64 {
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let mut total: u64 = 0;
+    for (conv, meta) in summaries {
+        total = total
+            .saturating_add(model::btree_entry(
+                count(size_of::<String>()),
+                count(size_of::<SummaryMetadata>()),
+            ))
+            .saturating_add(model::allocation(count(conv.len())))
+            .saturating_add(
+                meta.parent_conversation_id
+                    .as_ref()
+                    .map_or(0, |s| model::allocation(count(s.len()))),
+            )
+            .saturating_add(meta.project.as_ref().map_or(0, |s| model::allocation(count(s.len()))))
+            .saturating_add(
+                meta.agent_name.as_ref().map_or(0, |s| model::allocation(count(s.len()))),
+            );
+    }
+    total
+}
+
+fn construction_estimate(
+    decoded: &[DecodedSource],
+    summaries: &BTreeMap<String, SummaryMetadata>,
+    skipped_links: &[crate::sources::manifest::SkippedLink],
+) -> u64 {
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let mut counts = model::ConstructionCounts::default();
+    let mut held: u64 = model::sized_vec(
+        count(skipped_links.len()),
+        count(size_of::<crate::sources::manifest::SkippedLink>()),
+    )
+    .saturating_add(model::sized_vec(count(decoded.len()), count(size_of::<DecodedSource>())))
+    .saturating_add(model::sized_vec(count(decoded.len()), model::sizes::MANIFEST_ENTRY))
+    .saturating_add(model::KEY_DERIVATION)
+    .saturating_add(summaries_heap(summaries));
+    for item in decoded {
+        counts.decoded_records = counts.decoded_records.saturating_add(count(item.records.len()));
+        counts.request_records = counts.request_records.saturating_add(count(item.records.len()));
+        counts.metadata = counts.metadata.saturating_add(item.entry.heap());
+        for record in &item.records {
+            if let Some(model_name) = &record.model {
+                counts.decoded_payload = counts
+                    .decoded_payload
+                    .saturating_add(model::allocation(count(model_name.len())));
+            }
+        }
+        held = held
+            .saturating_add(model::source_rows(item.entry.heap(), None))
+            .saturating_add(item.entry.heap())
+            .saturating_add(model::btree_entry(model::sizes::ID, model::sizes::THREAD))
+            .saturating_add(model::allocation(count(item.conversation_id.len())).saturating_mul(4))
+            .saturating_add(model::btree_entry(count(size_of::<String>()), model::sizes::ID))
+            .saturating_add(
+                count(item.malformed.len()).saturating_mul(3 * count(size_of::<EvidenceRef>())),
+            )
+            .saturating_add(model::allocation(256));
+    }
+    model::construction_estimate(Agent::Antigravity, &counts).total().saturating_add(held)
+}
+
 fn decode_source(
     source: &DiscoveredSource,
-    admission: &MemoryAdmission,
+    decoding: &Decoding<'_>,
 ) -> Result<DecodedSource, AdapterError> {
+    let admission = decoding.admission;
     let conversation_id = conversation_id_for_source(source);
     let path = source
         .files
@@ -543,13 +668,30 @@ fn decode_source(
     };
     let mut records = Vec::new();
     let mut malformed = Vec::new();
-    let entry = read_source(&spec, &source.files, &ReadOptions::default(), admission, |raw| {
+    let entry = match read_source(&spec, &source.files, &ReadOptions::default(), admission, |raw| {
         decode_line(raw, admission, &mut records, &mut malformed)
-    })
-    .map_err(|source| AdapterError::Read { path, source })?;
+    }) {
+        Ok(entry) => entry,
+        Err(source) => {
+            if let Some(refusal) = admission.refusal() {
+                return Err(refusal.into());
+            }
+            return Err(AdapterError::Read { path, source });
+        }
+    };
     if let Some(refusal) = admission.refusal() {
         return Err(refusal.into());
     }
+    records.shrink_to_fit();
+    malformed.shrink_to_fit();
+    decoding.charge_source_rows(&entry, None, &path)?;
+    let thread_bytes = model::btree_entry(model::sizes::ID, model::sizes::THREAD)
+        .saturating_add(
+            model::allocation(u64::try_from(conversation_id.len()).unwrap_or(u64::MAX))
+                .saturating_mul(3),
+        )
+        .saturating_add(model::allocation(128));
+    decoding.charge(Component::Sources, thread_bytes, &path)?;
     Ok(DecodedSource { conversation_id, entry, records, malformed })
 }
 
@@ -560,6 +702,9 @@ fn decode_line(
     malformed: &mut Vec<EvidenceRef>,
 ) -> RecordDisposition {
     let Ok(line) = serde_json::from_slice::<TranscriptLine>(raw.bytes) else {
+        if !admission.charge(Component::Payloads, 3 * (size_of::<EvidenceRef>() as u64)) {
+            return RecordDisposition::Stop;
+        }
         malformed.push(*raw.evidence);
         return RecordDisposition::Malformed;
     };
@@ -571,6 +716,21 @@ fn decode_line(
         return RecordDisposition::Skipped;
     }
     if !admission.reserve_row(Agent::Antigravity) {
+        return RecordDisposition::Stop;
+    }
+    let base = if records.is_empty() { model::grown_vec_base(DECODED_RECORD_BYTES) } else { 0 };
+    if !admission
+        .charge(Component::Records, model::decoded_record(Agent::Antigravity).saturating_add(base))
+        || !admission.charge(Component::Kappa, model::request_structure(Agent::Antigravity).kappa())
+    {
+        return RecordDisposition::Stop;
+    }
+    if let Some(model_name) = &line.model
+        && !admission.charge(
+            Component::Payloads,
+            model::allocation(u64::try_from(model_name.len()).unwrap_or(u64::MAX)),
+        )
+    {
         return RecordDisposition::Stop;
     }
     let timestamp = line.created_at.as_deref().and_then(|text| parse_timestamp(text).ok());
@@ -587,48 +747,57 @@ fn decode_line(
 }
 
 /// Returns `child_conversation_id -> parent_conversation_id` links from any readable
-/// `conversation_summaries.db` alongside `app_data_roots` or `discovery`, ignoring errors
-/// so catalog narrowing stays non-fatal (full ingest reports unreadable metadata DBs).
+/// `conversation_summaries.db` directly under `app_data_roots`, ignoring errors so catalog
+/// narrowing stays non-fatal (full ingest reports unreadable metadata DBs).
 pub fn summary_parent_links(
     app_data_roots: &[PathBuf],
     discovery: &Discovery,
 ) -> BTreeMap<String, String> {
-    let (summaries, _, _) = load_summary_metadata(app_data_roots, discovery);
+    if discovery.sources.is_empty() {
+        return BTreeMap::new();
+    }
+    let wanted: BTreeSet<String> =
+        discovery.sources.iter().map(conversation_id_for_source).collect();
+    let (summaries, _, _) = load_summary_metadata(app_data_roots, &wanted);
     summaries
         .into_iter()
         .filter_map(|(conv_id, meta)| meta.parent_conversation_id.map(|parent| (conv_id, parent)))
         .collect()
 }
 
-/// Discovers and reads optional `conversation_summaries.db` files alongside the roots.
+/// Maximum rows scanned from one `conversation_summaries.db` table to guard against
+/// pathological/untrusted databases.
+const MAX_SUMMARY_DB_ROWS: usize = 1_000_000;
+/// Maximum byte length accepted for a single metadata string from `conversation_summaries.db`.
+const MAX_SUMMARY_FIELD_BYTES: usize = 64 * 1024;
+
+/// Discovers and reads optional `conversation_summaries.db` files strictly contained inside
+/// `app_data_roots` (never escaping `--source .../brain` to a parent directory, and
+/// rejecting symlinks whose canonical target leaves their declared root).
 fn load_summary_metadata(
     app_data_roots: &[PathBuf],
-    discovery: &Discovery,
+    wanted_conversations: &BTreeSet<String>,
 ) -> (BTreeMap<String, SummaryMetadata>, Vec<Diagnostic>, Vec<CoverageGap>) {
+    if wanted_conversations.is_empty() {
+        return (BTreeMap::new(), Vec::new(), Vec::new());
+    }
     let mut db_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for root in app_data_roots {
+        let Ok(canonical_root) = fs::canonicalize(root) else { continue };
         let direct = root.join("conversation_summaries.db");
-        if direct.is_file() {
-            db_paths.insert(direct);
-        }
-        if root.file_name().is_some_and(|name| name == "brain")
-            && let Some(parent) = root.parent()
-        {
-            let sibling = parent.join("conversation_summaries.db");
-            if sibling.is_file() {
-                db_paths.insert(sibling);
+        let Ok(meta) = fs::symlink_metadata(&direct) else { continue };
+        let candidate = if meta.file_type().is_symlink() {
+            let Ok(target) = fs::canonicalize(&direct) else { continue };
+            if !target.starts_with(&canonical_root) || !target.is_file() {
+                continue;
             }
-        }
-    }
-    for source in &discovery.sources {
-        if source.root.file_name().is_some_and(|name| name == "brain")
-            && let Some(parent) = source.root.parent()
-        {
-            let sibling = parent.join("conversation_summaries.db");
-            if sibling.is_file() {
-                db_paths.insert(sibling);
-            }
-        }
+            target
+        } else if meta.is_file() {
+            fs::canonicalize(&direct).unwrap_or(direct)
+        } else {
+            continue;
+        };
+        db_paths.insert(candidate);
     }
 
     let mut summaries = BTreeMap::new();
@@ -637,7 +806,7 @@ fn load_summary_metadata(
     let mut failed_dbs: u64 = 0;
 
     for db_path in db_paths {
-        if let Ok(rows) = read_summary_db(&db_path) {
+        if let Ok(rows) = read_summary_db(&db_path, wanted_conversations) {
             for (conv_id, meta) in rows {
                 summaries.entry(conv_id).or_insert(meta);
             }
@@ -668,30 +837,59 @@ fn load_summary_metadata(
     (summaries, diagnostics, gaps)
 }
 
-fn read_summary_db(path: &Path) -> Result<Vec<(String, SummaryMetadata)>, rusqlite::Error> {
+fn read_summary_db(
+    path: &Path,
+    wanted_conversations: &BTreeSet<String>,
+) -> Result<Vec<(String, SummaryMetadata)>, rusqlite::Error> {
     let conn = open_readonly_sqlite(path)?;
-    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 2000;");
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+    conn.execute_batch(
+        "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 2000;",
+    )?;
+    // Verify `conversation_summaries` is a real base table (not a malicious VIEW with
+    // recursive CTEs or expressions).
+    let is_base_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !is_base_table {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     let mut stmt = conn.prepare(
         "SELECT conversation_id, parent_conversation_id, workspace_uris, agent_name \
          FROM conversation_summaries",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let mut rows = stmt.query([])?;
+    let mut result = Vec::new();
+    let mut scanned = 0_usize;
+    while let Some(row) = rows.next()? {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_SUMMARY_DB_ROWS {
+            break;
+        }
         let conv_id: String = row.get(0)?;
+        if conv_id.len() > MAX_SUMMARY_FIELD_BYTES || !wanted_conversations.contains(&conv_id) {
+            continue;
+        }
         let parent: Option<String> = row.get(1)?;
         let workspaces: Option<String> = row.get(2)?;
         let agent_name: Option<String> = row.get(3)?;
-        Ok((
+        result.push((
             conv_id,
             SummaryMetadata {
-                parent_conversation_id: parent.filter(|s| !s.is_empty()),
-                project: workspaces.as_deref().and_then(project_from_workspace_uris),
-                agent_name: agent_name.filter(|s| !s.is_empty()),
+                parent_conversation_id: parent
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_SUMMARY_FIELD_BYTES),
+                project: workspaces
+                    .as_deref()
+                    .filter(|s| s.len() <= MAX_SUMMARY_FIELD_BYTES)
+                    .and_then(project_from_workspace_uris),
+                agent_name: agent_name
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_SUMMARY_FIELD_BYTES),
             },
-        ))
-    })?;
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row?);
+        ));
     }
     Ok(result)
 }
@@ -704,19 +902,28 @@ fn open_readonly_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
         return Ok(conn);
     }
     // Fallback for read-only directories where SQLite cannot create/open -shm alongside WAL.
-    let uri = format!("file:{}?immutable=1", encode_sqlite_uri_path(path));
+    let uri = format!("file:{}?immutable=1", encode_sqlite_uri_path(&path.to_string_lossy()));
     Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
 }
 
-fn encode_sqlite_uri_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let mut encoded = String::with_capacity(text.len());
-    for ch in text.chars() {
+/// Percent-encodes a filesystem path for a SQLite `file:` URI, handling Windows verbatim
+/// (`\\?\C:\...`, `\\?\UNC\server\share\...`) and drive paths cleanly.
+fn encode_sqlite_uri_path(raw: &str) -> String {
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+        let slashed = verbatim.replace('\\', "/");
+        if slashed.starts_with('/') { slashed } else { format!("/{slashed}") }
+    } else {
+        let slashed = raw.replace('\\', "/");
+        if slashed.as_bytes().get(1) == Some(&b':') { format!("/{slashed}") } else { slashed }
+    };
+    let mut encoded = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
         match ch {
             '?' => encoded.push_str("%3f"),
             '#' => encoded.push_str("%23"),
             '%' => encoded.push_str("%25"),
-            '\\' => encoded.push('/'),
             other => encoded.push(other),
         }
     }
@@ -742,14 +949,14 @@ fn project_from_workspace_uris(raw: &str) -> Option<String> {
 }
 
 fn project_from_uri(uri: &str) -> Option<String> {
-    let path_str =
-        uri.strip_prefix("file://localhost").or_else(|| uri.strip_prefix("file://")).unwrap_or(uri);
+    let without_fragment = uri.split('#').next().unwrap_or(uri);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let path_str = without_query
+        .strip_prefix("file://localhost")
+        .or_else(|| without_query.strip_prefix("file://"))
+        .unwrap_or(without_query);
     let decoded = percent_decode(path_str);
-    let trimmed = decoded.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    Path::new(trimmed).file_name().map(|name| name.to_string_lossy().into_owned())
+    decoded.rsplit(['/', '\\']).find(|segment| !segment.is_empty()).map(str::to_owned)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -947,5 +1154,116 @@ mod tests {
             ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::SourceIncomplete)
         );
         assert!(!ingested.ledger.gaps.is_empty());
+    }
+
+    #[test]
+    fn row_ceiling_refusal_reports_capacity_exceeded_not_read_error() {
+        let dir = tempdir().expect("tempdir");
+        let conv = "11111111-1111-4111-8111-000000000101";
+        write_transcript(
+            dir.path(),
+            conv,
+            "transcript.jsonl",
+            &[
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-neon-high","input_tokens":50,"cache_read_tokens":10,"output_tokens":20}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:05Z","model":"gemini-4-neon-high","input_tokens":50,"cache_read_tokens":10,"output_tokens":20}"#,
+            ],
+        );
+        let err = ingest_roots_with_options(
+            &[dir.path().to_path_buf()],
+            true,
+            NonZeroUsize::new(1).expect("1"),
+            &ObservationCapacity::from_rows(1),
+        )
+        .expect_err("row ceiling must refuse");
+        assert!(
+            matches!(
+                err,
+                AdapterError::Reconcile(
+                    crate::ledger::reconcile::ReconcileError::CapacityExceeded { .. }
+                )
+            ),
+            "expected CapacityExceeded, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn empty_discovery_skips_corrupt_summary_db() {
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("brain")).expect("brain");
+        fs::write(dir.path().join("conversation_summaries.db"), b"not sqlite").expect("corrupt db");
+        let ingested = ingest_root(dir.path()).expect("empty ingests cleanly");
+        assert!(ingested.ledger.diagnostics.is_empty());
+        assert!(ingested.ledger.gaps.is_empty());
+    }
+
+    #[test]
+    fn malicious_view_in_summary_db_is_rejected_and_degrades_gracefully() {
+        let dir = tempdir().expect("tempdir");
+        let conv = "11111111-1111-4111-8111-000000000102";
+        write_transcript(
+            dir.path(),
+            conv,
+            "transcript.jsonl",
+            &[
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-neon-high","input_tokens":50,"cache_read_tokens":10,"output_tokens":20}"#,
+            ],
+        );
+        let db = Connection::open(dir.path().join("conversation_summaries.db")).expect("db");
+        db.execute_batch(
+            "CREATE VIEW conversation_summaries AS \
+             SELECT 'x' AS conversation_id, '' AS parent_conversation_id, '' AS workspace_uris, '' AS agent_name;",
+        )
+        .expect("view created");
+        drop(db);
+
+        let ingested = ingest_root(dir.path()).expect("degrades cleanly");
+        assert_eq!(ingested.ledger.requests.len(), 1);
+        assert!(
+            ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::SourceIncomplete)
+        );
+    }
+
+    #[test]
+    fn usage_free_transcript_retains_thread_evidence_for_path_selection() {
+        let dir = tempdir().expect("tempdir");
+        let conv = "11111111-1111-4111-8111-000000000103";
+        write_transcript(
+            dir.path(),
+            conv,
+            "transcript.jsonl",
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T10:00:00Z","content":"hi"}"#,
+            ],
+        );
+        let ingested = ingest_root(dir.path()).expect("ingests");
+        assert_eq!(ingested.threads.len(), 1);
+        let thread = ingested.threads.values().next().expect("thread");
+        assert!(!thread.evidence.is_empty(), "usage-free thread must keep source evidence");
+        let mut index = crate::selection::SessionIndex::default();
+        index.add(Agent::Antigravity, &ingested).expect("index adds");
+        let indexed = index.get(&thread.identity.id).expect("indexed");
+        assert!(!indexed.source_paths.is_empty(), "path selection needs source_paths");
+    }
+
+    #[test]
+    fn uri_encoding_and_project_uri_handle_windows_queries_and_relative_paths() {
+        assert_eq!(
+            encode_sqlite_uri_path(r"\\?\C:\Users\example\my?db#1%20.sqlite"),
+            "/C:/Users/example/my%3fdb%231%2520.sqlite"
+        );
+        assert_eq!(
+            encode_sqlite_uri_path(r"\\?\UNC\server\share\db.sqlite"),
+            "//server/share/db.sqlite"
+        );
+        assert_eq!(
+            project_from_uri("file:///C:/Users/example/my%20repo?foo=1#bar"),
+            Some("my repo".to_owned())
+        );
+        assert_eq!(project_from_uri(r"C:\Users\example\win-repo\"), Some("win-repo".to_owned()));
+        let normalized = classify_transcript_path(Path::new(
+            "/tmp/brain/conv-a/../conv-b/.system_generated/logs/transcript.jsonl",
+        ));
+        assert_eq!(normalized, Some(("conv-b".to_owned(), true)));
     }
 }
