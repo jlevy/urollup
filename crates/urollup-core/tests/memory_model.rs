@@ -1180,9 +1180,17 @@ fn synthetic_input(shape: Shape, observations: usize) -> ReconcileInput {
             }
             Shape::CodexKeyless => {}
             Shape::OneGroup => {
-                // Without owners, the group pushes no conflicting-owner diagnostic, so its
-                // scratch stands alone.
+                // Without owners or disagreeing usage, the group pushes no diagnostic, so
+                // its scratch stands alone.
                 observation.owner = OwnerEvidence::None;
+                observation.usage = Some(
+                    TokenMeasures {
+                        uncached_input: Some(100),
+                        output: Some(7),
+                        ..TokenMeasures::default()
+                    }
+                    .into(),
+                );
                 observation.keys.push(key(&SYNTHETIC_RESPONSE, "resp-all"));
             }
             Shape::OneGroupConflicts => {
@@ -2619,6 +2627,32 @@ fn main() {
     {
         let corpus = claude_multi_session_subagents(4, 150);
         check_ingest(&mut report, Agent::Claude, "multi-session subagents", corpus.path());
+    }
+    {
+        // Shared requestId across distinct message.id responses (`uro-pw9i`, `A4`).
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("projects/shared-req");
+        fs::create_dir_all(&dir).expect("dir");
+        let mut lines = Vec::with_capacity(600);
+        for index in 0..600_usize {
+            let shared_req = index / 2;
+            lines.push(serde_json::json!({
+                "type": "assistant",
+                "sessionId": "00000000-0000-4000-8000-000000000099",
+                "cwd": "/tmp/demo",
+                "version": "2.1.270",
+                "uuid": format!("u-{index}"),
+                "requestId": format!("req-{shared_req}"),
+                "timestamp": "2026-09-01T10:00:00.000Z",
+                "message": {
+                    "id": format!("msg-{index}"),
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 100, "output_tokens": 10}
+                }
+            }));
+        }
+        write_lines(&dir.join("00000000-0000-4000-8000-000000000099.jsonl"), &lines);
+        check_ingest(&mut report, Agent::Claude, "shared requestId 600", root.path());
     }
     for (rollouts, records, period, padding) in
         [(2, 200, 1, 0), (4, 200, 50, 0), (4, 200, 50, 2048), (8, 600, 1, 0), (8, 600, 50, 512)]

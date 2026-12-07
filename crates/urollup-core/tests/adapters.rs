@@ -1235,14 +1235,16 @@ fn codex_unnamed_copied_settings_event_does_not_hand_parent_prefix_to_child() {
     std::fs::create_dir_all(&dir).unwrap();
     let parent_id = "019f0000-0000-7000-8000-00ee00000001";
     let child_id = "019f0000-0000-7000-8000-00ee00000002";
-    // Parent records turns p1 and p2 totaling 3,300 tokens (1,100 + 2,200).
+    let child_mid_id = "019f0000-0000-7000-8000-00ee00000003";
+    // Parent records turns p1 and p2 totaling 3,300 tokens (1,100 + 2,200), with a mid-turn
+    // unnamed settings event carrying a parent tier ("priority") before p2's counter.
     std::fs::write(
         dir.join(format!("rollout-2026-09-10T10-00-00-{parent_id}.jsonl")),
         [
             format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","cli_version":"0.150.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
             r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn-p1","model":"gpt-5"}}"#.to_owned(),
             token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
-            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"event_msg","payload":{"type":"thread_settings_applied"}}"#.to_owned(),
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-5","model_provider_id":"openai","service_tier":"priority"}}}"#.to_owned(),
             r#"{"timestamp":"2026-09-10T10:00:04.000Z","type":"turn_context","payload":{"turn_id":"turn-p2","model":"gpt-5"}}"#.to_owned(),
             token_count_line(5, [3_000, 0, 300, 0], [2_000, 0, 200, 0]),
         ]
@@ -1250,14 +1252,17 @@ fn codex_unnamed_copied_settings_event_does_not_hand_parent_prefix_to_child() {
             + "\n",
     )
     .unwrap();
-    // Child copies parent's prefix including the unnamed thread_settings_applied, then runs own turn c1 (+550).
+    // Child 1: owns a session_meta (exercising `legacy_copied_evidence` + `forked_from_id`),
+    // copies parent's prefix including the unnamed settings event, then runs own turn c1 (+550).
+    // The parent's copied unnamed settings must NOT leak `priority` into child 1's own turn.
     std::fs::write(
         dir.join(format!("rollout-2026-09-10T10-01-00-{child_id}.jsonl")),
         [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{child_id}","forked_from_id":"{parent_id}","cli_version":"0.150.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
             format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","cli_version":"0.150.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
             r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn-p1","model":"gpt-5"}}"#.to_owned(),
             token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
-            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"event_msg","payload":{"type":"thread_settings_applied"}}"#.to_owned(),
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-5","model_provider_id":"openai","service_tier":"priority"}}}"#.to_owned(),
             r#"{"timestamp":"2026-09-10T10:00:04.000Z","type":"turn_context","payload":{"turn_id":"turn-p2","model":"gpt-5"}}"#.to_owned(),
             token_count_line(5, [3_000, 0, 300, 0], [2_000, 0, 200, 0]),
             r#"{"timestamp":"2026-09-10T10:01:01.000Z","type":"turn_context","payload":{"turn_id":"turn-c1","model":"gpt-5"}}"#.to_owned(),
@@ -1267,11 +1272,159 @@ fn codex_unnamed_copied_settings_event_does_not_hand_parent_prefix_to_child() {
             + "\n",
     )
     .unwrap();
+    // Child 2: mid-turn unnamed settings event followed ONLY by parent's copied `token_count(3,300)`
+    // before child's own turn `turn-c2` (+440) — requires `parents.totals` keyed by `active_thread` (`A2`).
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-02-00-{child_mid_id}.jsonl")),
+        [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","cli_version":"0.150.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn-p1","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+            r#"{"timestamp":"2026-09-10T10:00:04.000Z","type":"turn_context","payload":{"turn_id":"turn-p2","model":"gpt-5"}}"#.to_owned(),
+            r#"{"timestamp":"2026-09-10T10:00:04.500Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-5","model_provider_id":"openai","service_tier":"priority"}}}"#.to_owned(),
+            token_count_line(5, [3_000, 0, 300, 0], [2_000, 0, 200, 0]),
+            r#"{"timestamp":"2026-09-10T10:02:01.000Z","type":"turn_context","payload":{"turn_id":"turn-c2","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(8, [3_400, 0, 340, 0], [400, 0, 40, 0]),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
 
     let ingested = ingest_codex(root.path()).unwrap();
     let totals = ledger_totals(&ingested.ledger).unwrap();
-    assert_eq!(totals.total.requests, 3, "parent 2 + child own 1 (uro-lk0l)");
-    assert_eq!(totals.total.tokens.total().unwrap(), Some(3_850), "3,300 + 550, never 6,050");
+    assert_eq!(totals.total.requests, 4, "parent 2 + child1 1 + child2 1 (uro-lk0l)");
+    assert_eq!(
+        totals.total.tokens.total().unwrap(),
+        Some(4_290),
+        "3,300 + 550 + 440, never double-counting parent p2"
+    );
+    // Verify child 1's own turn (+550) did not inherit parent's copied unnamed `priority` tier.
+    let child1_req = ingested
+        .ledger
+        .requests
+        .values()
+        .find(|r| {
+            r.usage.as_ref().is_some_and(|u| {
+                urollup_core::ledger::tokens::TokenMeasures::from(u.revision.usage).total().unwrap()
+                    == Some(550)
+            })
+        })
+        .expect("child 1 request");
+    assert!(
+        child1_req.pricing.and_then(|p| p.service_tier).is_none(),
+        "copied unnamed parent settings must not leak tier into child (A5): {:?}",
+        child1_req.pricing
+    );
+}
+
+#[test]
+fn codex_absent_parent_bounded_legacy_prefix_stays_complete() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions/2026/09/10");
+    std::fs::create_dir_all(&dir).unwrap();
+    let absent_parent = "019f0000-0000-7000-8000-00ea00000001";
+    let child_id = "019f0000-0000-7000-8000-00ea00000002";
+    // Valid absent-parent legacy child with 2 copied parent turns cleanly ended by
+    // `thread_settings_applied(child)` before the child's own turn (+550) (`A1`).
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-01-00-{child_id}.jsonl")),
+        [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{absent_parent}","cli_version":"0.150.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn-p1","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"turn_context","payload":{"turn_id":"turn-p2","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(4, [2_000, 0, 200, 0], [1_000, 0, 100, 0]),
+            format!(r#"{{"timestamp":"2026-09-10T10:01:00.000Z","type":"event_msg","payload":{{"type":"thread_settings_applied","thread_id":"{child_id}"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:01:01.000Z","type":"turn_context","payload":{"turn_id":"turn-c1","model":"gpt-5"}}"#.to_owned(),
+            token_count_line(6, [2_500, 0, 250, 0], [500, 0, 50, 0]),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let ingested = ingest_codex(root.path()).unwrap();
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 1);
+    assert_eq!(totals.total.tokens.total().unwrap(), Some(550));
+    assert!(
+        !ingested
+            .ledger
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::CodexHistoryBoundaryUnverified),
+        "explicitly ended legacy prefix must not emit false unverified diagnostic (A1): {:?}",
+        ingested.ledger.diagnostics
+    );
+    assert!(ingested.ledger.gaps.is_empty(), "expected no gaps: {:?}", ingested.ledger.gaps);
+}
+
+#[test]
+fn codex_present_pre0100_parent_totals_stay_copies_and_extra_step_is_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions/2026/09/10");
+    std::fs::create_dir_all(&dir).unwrap();
+    let parent_id = "019f0000-0000-7000-8000-00eb00000001";
+    let idle_child = "019f0000-0000-7000-8000-00eb00000002";
+    let active_child = "019f0000-0000-7000-8000-00eb00000003";
+    // Present pre-0.100 parent with 2 turns lacking `turn_id` totaling 3,300.
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-00-00-{parent_id}.jsonl")),
+        [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","cli_version":"0.99.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(4, [3_000, 0, 300, 0], [2_000, 0, 200, 0]),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    // Idle fork: only verified parent totals — must produce ZERO unverified gaps (`A2`).
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-01-00-{idle_child}.jsonl")),
+        [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","cli_version":"0.99.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(4, [3_000, 0, 300, 0], [2_000, 0, 200, 0]),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    // Active fork: verified parent totals + 1 extra unverified step (+550) — only that 1 extra step is a gap.
+    std::fs::write(
+        dir.join(format!("rollout-2026-09-10T10-02-00-{active_child}.jsonl")),
+        [
+            format!(r#"{{"timestamp":"2026-09-10T10:00:00.000Z","type":"session_meta","payload":{{"id":"{parent_id}","cli_version":"0.99.0","cwd":"/tmp/demo","source":"cli"}}}}"#),
+            r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(2, [1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(4, [3_000, 0, 300, 0], [2_000, 0, 200, 0]),
+            r#"{"timestamp":"2026-09-10T10:02:01.000Z","type":"turn_context","payload":{"model":"gpt-5"}}"#.to_owned(),
+            token_count_line(6, [3_500, 0, 350, 0], [500, 0, 50, 0]),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let ingested = ingest_codex(root.path()).unwrap();
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 2);
+    assert_eq!(totals.total.tokens.total().unwrap(), Some(3_300));
+    assert_eq!(
+        ingested.ledger.gaps.len(),
+        1,
+        "only active_child has a gap: {:?}",
+        ingested.ledger.gaps
+    );
+    assert_eq!(ingested.ledger.gaps[0].excluded_requests, 1);
+    assert_eq!(ingested.ledger.gaps[0].excluded_tokens.total().unwrap(), Some(550));
 }
 
 #[test]
@@ -1326,16 +1479,30 @@ fn codex_latest_revision_reports_disagreement_when_usage_differs() {
             r#"{"timestamp":"2026-09-10T10:00:01.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00f000000001","response_id":"resp_conflict","usage":{"input_tokens":10000,"cached_input_tokens":0,"output_tokens":700}}}"#,
             "\n",
             r#"{"timestamp":"2026-09-10T10:00:02.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00f000000001","response_id":"resp_conflict","usage":{"input_tokens":50000,"cached_input_tokens":0,"output_tokens":9000}}}"#,
+            "\n",
+            // Identical duplicate with None vs Some(0) cache_write_input_tokens must NOT fire disagreement (`A6`, `A7`).
+            r#"{"timestamp":"2026-09-10T10:00:03.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00f000000001","response_id":"resp_same","usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":100}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-09-10T10:00:04.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00f000000001","response_id":"resp_same","usage":{"input_tokens":1000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100}}}"#,
             "\n"
         ),
     )
     .unwrap();
 
     let ingested = ingest_codex(root.path()).unwrap();
-    assert!(
-        ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::RevisionDisagreement),
-        "conflicting Codex revisions must emit revision-disagreement (uro-ebnx): {:?}",
-        ingested.ledger.diagnostics
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 2);
+    assert_eq!(totals.total.tokens.total().unwrap(), Some(60_100), "59,000 + 1,100");
+    let disagreements: Vec<_> = ingested
+        .ledger
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::RevisionDisagreement)
+        .collect();
+    assert_eq!(
+        disagreements.len(),
+        1,
+        "only resp_conflict (not resp_same) should emit revision-disagreement: {disagreements:?}"
     );
 }
 
@@ -1347,7 +1514,14 @@ fn claude_distinct_message_ids_sharing_request_id_stay_separate() {
     std::fs::write(
         projects.join("00000000-0000-4000-8000-000000000045.jsonl"),
         concat!(
-            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000045","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1","requestId":"req_shared","timestamp":"2026-09-01T10:00:00.000Z","message":{"id":"msg_first","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":100}}}"#,
+            // Two streaming blocks for msg_first (must still collapse to 100 output),
+            // plus msg_second sharing the same requestId (must stay separate),
+            // plus a progress copy of msg_first carrying requestId (must not join msg_second).
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000045","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1a","requestId":"req_shared","timestamp":"2026-09-01T10:00:00.000Z","message":{"id":"msg_first","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":40}}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000045","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1b","requestId":"req_shared","timestamp":"2026-09-01T10:00:00.500Z","message":{"id":"msg_first","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":100}}}"#,
+            "\n",
+            r#"{"type":"progress","sessionId":"00000000-0000-4000-8000-000000000045","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1p","requestId":"req_shared","timestamp":"2026-09-01T10:00:00.600Z","data":{"message":{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000045","uuid":"u1b","requestId":"req_shared","message":{"id":"msg_first","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":100}}}}}"#,
             "\n",
             r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000045","cwd":"/tmp/demo","version":"2.1.270","uuid":"u2","requestId":"req_shared","timestamp":"2026-09-01T10:00:01.000Z","message":{"id":"msg_second","model":"claude-sonnet-4-6","usage":{"input_tokens":2000,"output_tokens":50}}}"#,
             "\n"

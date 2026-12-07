@@ -1117,7 +1117,10 @@ pub const fn group_keys(keys: u64) -> u64 {
 /// sequences, which grow as they are collected, and a block disagreement, its copy and the
 /// detail that lists it.
 pub const fn group_revisions(members: u64) -> u64 {
-    let text = crate::adapters::claude_project::BLOCK_DISAGREEMENT.len() as u64;
+    let text = max(
+        crate::adapters::claude_project::BLOCK_DISAGREEMENT.len() as u64,
+        crate::ledger::reconcile::LATEST_REVISION_DISAGREEMENT.len() as u64,
+    );
     grown_vec(members, size_of::<u64>() as u64)
         .saturating_add(2 * (sized_vec(1, sizes::STRING) + allocation(text)))
         .saturating_add(listed_detail(1, text))
@@ -1515,8 +1518,8 @@ mod tests {
                 (232, 224, 17, 30, 16),
                 (240, 552),
                 (816, 670, 680, 353),
-                (1098, 996, 892, 451),
-                (816, 1098)
+                (1204, 996, 892, 451),
+                (816, 1204)
             )
         );
         for structure in [codex, claude] {

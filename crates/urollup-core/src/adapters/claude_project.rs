@@ -124,16 +124,19 @@ const _: () =
 /// `reconcile_input` (`ledger::admission::model::decoded_record`).
 pub(crate) const DECODED_RECORD_BYTES: u64 = size_of::<ParsedRecord>() as u64;
 
-/// The owner and ambiguity state `reconcile_input` builds per decoded record, part of the
-/// Claude construction charge in κ: the message and uuid owner maps, the list of
-/// owner-eligible records (3 ×, as it grows), the per-message model map and the ambiguous
-/// set, each map entry at the hash-table rate.
+/// The owner, ambiguity, and shared-requestId state `reconcile_input` builds per decoded
+/// record, part of the Claude construction charge in κ: the message and uuid owner maps,
+/// the list of owner-eligible records (3 ×, as it grows), the per-message model map, the
+/// ambiguous set, and the shared-`requestId` map and set, each map entry at the hash-table
+/// rate.
 pub(crate) const OWNER_STATE_PER_RECORD: u64 = {
     use crate::ledger::admission::model::hash_entry;
     2 * hash_entry(size_of::<(Digest, NativeThread)>() as u64)
         + 3 * size_of::<(&AnalyticalId, &ParsedRecord)>() as u64
         + hash_entry(size_of::<(Digest, Option<Sym>)>() as u64)
         + hash_entry(size_of::<Digest>() as u64)
+        + hash_entry(size_of::<(Sym, Option<Digest>)>() as u64)
+        + hash_entry(size_of::<Sym>() as u64)
 };
 
 /// One entry of the owner-eligible record list, which `Owners::new` stable-sorts, so its
@@ -260,6 +263,8 @@ mod charges {
             + hash_base(size::<(Arc<str>, Sym)>())
             + hash_base(size::<Digest>())
             + hash_base(size::<(Digest, Vec<(usize, usize)>)>())
+            + hash_base(size::<(Sym, Option<Digest>)>())
+            + hash_base(size::<Sym>())
             + grown_vec_base(size::<super::SubagentMeta>())
             + 4 * hash_base(size::<NativeThread>())
             + 2 * hash_base(size::<(NativeThread, Vec<EvidenceRef>)>())
@@ -2009,28 +2014,9 @@ fn reconcile_input(
     // is still fully resident beside the Codex ledger.
     // Detect `requestId` values shared across distinct `message.id` values (`uro-pw9i`) so
     // distinct Claude responses (e.g., `/btw` or gateway replays) never merge through a
-    // shared `requestId`.
-    let shared_request_ids: HashSet<Sym> = {
-        let mut first_message_by_req: HashMap<Sym, Digest> = HashMap::new();
-        let mut shared = HashSet::new();
-        for chunk in &chunks {
-            for record in &chunk.records {
-                if !record.request_record {
-                    continue;
-                }
-                if let (Some(req), Some(msg)) = (record.request_id, &record.message) {
-                    if let Some(&prev) = first_message_by_req.get(&req) {
-                        if prev != msg.digest {
-                            shared.insert(req);
-                        }
-                    } else {
-                        first_message_by_req.insert(req, msg.digest);
-                    }
-                }
-            }
-        }
-        shared
-    };
+    // shared `requestId`. Built in one map matching `ambiguous_messages`; the temporary map
+    // drops before observations grow, and `shared_request_ids` stays empty when none match.
+    let shared_request_ids = shared_request_ids(&chunks);
     let mut observations = Vec::new();
     let mut limit_observations = Vec::new();
     let mut gaps = Vec::new();
@@ -2128,6 +2114,31 @@ fn reconcile_input(
         source_table,
         ..ReconcileInput::default()
     })
+}
+
+/// Request IDs that appear with at least two distinct `message.id` digests (`uro-pw9i`).
+fn shared_request_ids(chunks: &[RecordChunk]) -> HashSet<Sym> {
+    let mut seen: HashMap<Sym, Option<Digest>> = HashMap::new();
+    for chunk in chunks {
+        for record in &chunk.records {
+            if !record.request_record {
+                continue;
+            }
+            if let (Some(req), Some(msg)) = (record.request_id, &record.message) {
+                match seen.entry(req) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(Some(msg.digest));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        if *entry.get() != Some(msg.digest) {
+                            entry.insert(None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seen.into_iter().filter_map(|(req, digest)| digest.is_none().then_some(req)).collect()
 }
 
 /// One conflicting-key diagnostic per ambiguous message, in message ID order, citing its

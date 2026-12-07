@@ -1032,8 +1032,19 @@ set these source-specific rules:
   A settings event without a thread ID (written before 0.152) names no owner, so it
   leaves an open start’s lines the child’s; a later unrecorded turn never moves the
   start, and a line without an ordinal never closes the window.
-  The counter that voids a start by repeating a total the parent reported is the
-  parent’s copy, so a child’s own step that repeats one in every count is dropped
+  Inside a legacy foreign copied prefix, an unnamed `thread_settings_applied` event
+  stays foreign (and does not overwrite the child’s pricing settings) when subsequent
+  records before an unrecorded child turn still match the copied parent’s turns,
+  headers, or cumulative totals (`uro-lk0l`). When a legacy foreign prefix has no
+  explicit ending boundary and reaches EOF still foreign, counter steps past the copied
+  baseline that cannot be verified against parent totals are reported as
+  `codex-history-boundary-unverified` gaps rather than silently dropped as copies
+  (`uro-v65i`). Competing `LatestRevision` revisions of the same Codex response with
+  differing usage keep the latest revision and emit `revision-disagreement`
+  (`uro-ebnx`), while distinct Claude `message.id` responses sharing a `requestId`
+  suppress the shared `requestId` join key so each response counts independently
+  (`uro-pw9i`). The counter that voids a start by repeating a total the parent reported
+  is the parent’s copy, so a child’s own step that repeats one in every count is dropped
   (`uro-uwv0`). One case still counts twice (`uro-eh0d`): a migrated root whose rollback
   planning dropped a rolled-back turn, and its usage, from the root’s counters, while a
   subagent spawned in that turn, or a user fork taken before the rollback, holds its

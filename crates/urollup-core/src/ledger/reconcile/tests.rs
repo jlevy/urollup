@@ -527,6 +527,11 @@ fn streamed_usage_updates_collapse_into_one_request_with_revisions() {
     assert_eq!(request.basis, IdentityBasis::Native);
     assert_eq!(request.ownership, Ownership::Owned { thread: thread("t1") });
     assert_eq!(*request.id(), response_key("msg_1").id);
+    assert!(
+        !ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::RevisionDisagreement),
+        "distinct ordered sequences must not emit revision-disagreement (A6): {:?}",
+        ledger.diagnostics
+    );
 }
 
 #[test]

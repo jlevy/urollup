@@ -569,6 +569,7 @@ fn pack_usage(counts: &mut Vec<u8>, mask: &mut UsageMask, slot: u32, usage: Opti
 }
 
 /// Reads a rollout's packed counts back, record by record in record order.
+#[derive(Clone)]
 struct CountReader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -1942,6 +1943,16 @@ impl UnverifiedUsage {
             self.excluded_tokens = self.excluded_tokens.saturating_add(&tokens);
         }
     }
+
+    fn merge(&mut self, other: Self) {
+        for ev in other.evidence {
+            if self.evidence.len() < SAMPLE_EVIDENCE_LIMIT {
+                self.evidence.push(ev);
+            }
+        }
+        self.occurrences = self.occurrences.saturating_add(other.occurrences);
+        self.excluded_tokens = self.excluded_tokens.saturating_add(&other.excluded_tokens);
+    }
 }
 
 /// How a rollout's first own cumulative total relates to the baseline it may continue.
@@ -2107,7 +2118,7 @@ fn observe_parsed_source(
                 Component::Payloads,
                 model::diagnostic(count(COPIED_DETAIL.len()), count(source.records.len())),
             )?;
-            let copied = legacy_copied_evidence(source, &parents.turns, parent_totals);
+            let copied = legacy_copied_evidence(source, parents);
             diagnostics.push(
                 Diagnostic::new(
                     DiagnosticCode::CodexCopiedHistoryInferred,
@@ -2153,6 +2164,7 @@ fn observe_parsed_source(
     let mut inherited_total = None;
     let mut counter = None;
     let mut unverified = UnverifiedUsage::default();
+    let mut pending_unended = UnverifiedUsage::default();
     // Usage objects whose input is below their cache categories, and whether the next own
     // counter step must be checked as a first step because such a step broke the epoch.
     let mut inconsistent = InconsistentUsage::default();
@@ -2167,6 +2179,7 @@ fn observe_parsed_source(
     let mut counts = CountReader::new(&source.counts);
     let mut unended_foreign_turn = false;
     let mut foreign_counter_seen = false;
+    let mut stays_foreign_cache: Option<(Sym, usize, bool)> = None;
     for (record_index, record) in source.records.iter().enumerate() {
         let [first_usage, second_usage] = counts.record(&record.kind);
         let view = RecordView { evidence: record.evidence(0), timestamp: record.timestamp };
@@ -2278,10 +2291,16 @@ fn observe_parsed_source(
         // undecided where the region shows migrated content: a turn the parent's turns
         // cannot place, or a boundary no line reaches. Where a line reaches the boundary
         // and no turn precedes, it stays inherited, as in a native prefix.
-        // A counter whose cumulative total the parent root's own counters report is that
-        // counter's copy, whatever turn it sits in.
+        // A counter whose cumulative total the copied parent root's own counters report is
+        // that counter's copy, whatever turn it sits in. Look up totals by `active_thread`
+        // when inside a foreign prefix, or `complete_parent` for an inherited prefix (`A2`).
+        let effective_totals = if active_thread == file_thread {
+            parent_totals
+        } else {
+            parents.totals.get(strings.resolve(active_thread))
+        };
         let copied_total = matches!(record.kind, RecordKind::TokenCount { .. })
-            && parent_totals
+            && effective_totals
                 .zip(first_usage.as_ref())
                 .is_some_and(|(totals, total)| totals.contains(&total_digest(total)));
         let undecided = inherited
@@ -2356,6 +2375,11 @@ fn observe_parsed_source(
             RecordKind::SessionMeta { id, provider } => {
                 if let Some(thread_id) = *id {
                     active_thread = thread_id;
+                    if active_thread == file_thread {
+                        pending_unended = UnverifiedUsage::default();
+                        unended_foreign_turn = false;
+                        foreign_counter_seen = false;
+                    }
                     named_own = false;
                     inferred = None;
                     if let Some(provider) = provider {
@@ -2370,7 +2394,9 @@ fn observe_parsed_source(
                             if is_unknown_turn(&parents.turns, strings, active_thread, turn) =>
                         {
                             active_thread = file_thread;
+                            pending_unended = UnverifiedUsage::default();
                             unended_foreign_turn = false;
+                            foreign_counter_seen = false;
                         }
                         None => {
                             // Pre-0.100 turn without `turn_id` inside a foreign prefix cannot
@@ -2378,7 +2404,11 @@ fn observe_parsed_source(
                             unended_foreign_turn = true;
                         }
                         Some(_) => {
-                            if !parents.turns.contains_key(strings.resolve(active_thread)) {
+                            if parents.turns.contains_key(strings.resolve(active_thread)) {
+                                // A turn proven to belong to the copied parent clears any
+                                // earlier unended-prefix candidates.
+                                pending_unended = UnverifiedUsage::default();
+                            } else {
                                 unended_foreign_turn = true;
                             }
                         }
@@ -2435,17 +2465,20 @@ fn observe_parsed_source(
                 // record before an unrecorded child turn matches a parent turn or total.
                 let stays_foreign = thread_id.is_none()
                     && active_thread != file_thread
-                    && unnamed_settings_stays_foreign(
+                    && unnamed_settings_stays_foreign_cached(
                         source,
                         record_index.saturating_add(1),
+                        counts.clone(),
                         active_thread,
-                        &parents.turns,
-                        parent_totals,
+                        parents,
+                        &mut stays_foreign_cache,
                     );
                 if !stays_foreign {
                     active_thread = thread_id.unwrap_or(file_thread);
                     if active_thread == file_thread {
+                        pending_unended = UnverifiedUsage::default();
                         unended_foreign_turn = false;
+                        foreign_counter_seen = false;
                     }
                 }
                 // A settings event without a thread ID (before 0.152) names no owner, so
@@ -2461,15 +2494,17 @@ fn observe_parsed_source(
                 // wherever it sits, as a usage record's name decides its owner: a migrated
                 // child's own settings precede its boundary. One that names no thread sets
                 // this rollout's own: anywhere in a rollout without a boundary, and otherwise
-                // only at or after the boundary. Before it, the setting may be the parent's
-                // copied history, and a turn-inferred start can still be voided; a line
-                // without an ordinal, or any line under an invalid boundary, cannot be
-                // placed. Every line of an unmarked (migrated user) fork, like every line of
-                // a migrated child whose boundary lies past its end, precedes its boundary,
-                // so such a snapshot never sets that fork's tier.
+                // only at or after the boundary. Before it, or when proved part of a foreign
+                // copied prefix (`stays_foreign`), the setting is the parent's copied history
+                // and must not overwrite this rollout's tier.
                 let settings_thread = match *thread_id {
                     Some(thread) => Some(thread),
-                    None if before_boundary || native_boundary.cannot_place(record.ordinal) => None,
+                    None if stays_foreign
+                        || before_boundary
+                        || native_boundary.cannot_place(record.ordinal) =>
+                    {
+                        None
+                    }
                     None => Some(file_thread),
                 };
                 if let (Some(thread), Some(settings)) = (settings_thread, settings) {
@@ -2765,26 +2800,31 @@ fn observe_parsed_source(
                         }
                     }
                     if let Some(copy_owner) = copy_owner {
+                        // A verified parent cumulative total proves the foreign prefix up to
+                        // this line belongs to the copied parent.
+                        if copied_total {
+                            pending_unended = UnverifiedUsage::default();
+                        }
                         // In a legacy foreign prefix with no evidence ending it (absent parent
                         // or pre-0.100 turns without `turn_id`), counter steps past the first
                         // copied baseline that are not verified parent totals cannot be proven
-                        // copies (`uro-v65i`): report them as unverified-boundary gaps.
+                        // copies (`uro-v65i`). Buffer them in `pending_unended` and flush to
+                        // `unverified` at EOF only if the foreign prefix never ended (`A1`).
                         let unended_legacy_step = scope == CounterScope::All
                             && !native_boundary.is_declared()
                             && active_thread != file_thread
                             && !copied_total
                             && !unplaced
+                            && !silent
                             && (unended_foreign_turn
                                 || !parents.turns.contains_key(strings.resolve(active_thread)))
                             && foreign_counter_seen
-                            && inherited_total
-                                .as_ref()
-                                .is_some_and(|prev| exceeds(&total_usage, prev));
+                            && inherited_total.as_ref().is_some_and(|prev| total_usage != *prev);
                         if unended_legacy_step {
                             let last_usage = last
                                 .filter(|_| !estimated)
                                 .and_then(|last| codex_measures(last).ok());
-                            unverified.add(view.evidence, last_usage);
+                            pending_unended.add(view.evidence, last_usage);
                         }
                         if active_thread != file_thread {
                             foreign_counter_seen = true;
@@ -2891,6 +2931,9 @@ fn observe_parsed_source(
                 }
             }
         }
+    }
+    if active_thread != file_thread && pending_unended.occurrences > 0 {
+        unverified.merge(pending_unended);
     }
     if parent_thread.is_some() && !has_foreign_meta && copied_prefix {
         copied_regions = copied_regions.saturating_add(1);
@@ -3480,22 +3523,31 @@ fn normalize(
         .filter(|thread| !lineage_threads.contains(thread.as_str()))
         .cloned()
         .collect();
-    // Only the counter-only complete roots that a child deciding its prefix by turns names
-    // as its parent need their totals, and only counter-only rollouts still hold records.
-    // Whether a possible migrated fork's first counter is seeded depends on these totals,
-    // so every such fork counts here.
-    let inferring_parents: HashSet<&str> = rollouts
-        .iter()
-        .filter_map(|rollout| match rollout {
-            DecodedRollout::Pending(source)
-                if infers_prefix_turns(source, NativeBoundary::of_rollout(source, || false)) =>
-            {
-                source.metas.own.as_deref().and_then(|(meta, _)| meta.parent())
+    // Collect complete counter-only roots whose cumulative totals are needed: both parents
+    // of migrated/unmarked forks deciding prefixes by turns AND foreign-header threads
+    // referenced by legacy counter-only rollouts (`A2`, `uro-lk0l`, `uro-v65i`).
+    let mut inferring_parents: HashSet<&str> = HashSet::new();
+    for rollout in &rollouts {
+        let DecodedRollout::Pending(source) = rollout else { continue };
+        if infers_prefix_turns(source, NativeBoundary::of_rollout(source, || false))
+            && let Some(parent) = source.metas.own.as_deref().and_then(|(meta, _)| meta.parent())
+            && complete.contains(parent)
+        {
+            inferring_parents.insert(parent);
+        }
+        if source.counter_scope == CounterScope::All && source.metas.foreign {
+            for record in &source.records {
+                if let RecordKind::SessionMeta { id: Some(id), .. } = record.kind
+                    && id != source.file_thread
+                {
+                    let foreign = source.strings.resolve(id);
+                    if complete.contains(foreign) {
+                        inferring_parents.insert(foreign);
+                    }
+                }
             }
-            DecodedRollout::Pending(_) | DecodedRollout::Observed(_) => None,
-        })
-        .filter(|parent| complete.contains(*parent))
-        .collect();
+        }
+    }
     let mut parent_totals: HashMap<String, HashSet<TotalDigest>> = HashMap::new();
     for rollout in &rollouts {
         let DecodedRollout::Pending(source) = rollout else { continue };
@@ -3595,46 +3647,63 @@ fn normalize(
 }
 
 /// Returns `true` when an unnamed `thread_settings_applied` event inside a foreign copied
-/// prefix is followed (before the first unrecorded turn or thread-naming line) by a turn
-/// or cumulative total recorded by `active_thread`, proving the settings event itself was
-/// part of the copied parent prefix (`uro-lk0l`).
-fn unnamed_settings_stays_foreign(
+/// prefix is followed (before the first unrecorded turn or another thread's line) by a
+/// turn, header, settings event, or cumulative total recorded by `active_thread`, proving
+/// the settings event itself was part of the copied parent prefix (`uro-lk0l`).
+///
+/// Memoizes the decisive index in `cache` so repeated unnamed settings events inside one
+/// foreign prefix scan the rollout in O(N) total time rather than O(N^2) (`A5`).
+fn unnamed_settings_stays_foreign_cached(
     source: &ParsedSource,
     start: usize,
+    mut reader: CountReader<'_>,
     active_thread: Sym,
-    known_turns: &KnownTurns,
-    parent_totals: Option<&HashSet<TotalDigest>>,
+    parents: &ParentEvidence,
+    cache: &mut Option<(Sym, usize, bool)>,
 ) -> bool {
+    if let Some((cached_thread, until_index, cached_result)) = *cache
+        && cached_thread == active_thread
+        && start <= until_index
+    {
+        return cached_result;
+    }
     let strings = &source.strings;
     let active_text = strings.resolve(active_thread);
-    let active_turns = known_turns.get(active_text);
-    let mut reader = CountReader::new(&source.counts);
-    for record in source.records.iter().take(start) {
-        let _ = reader.record(&record.kind);
-    }
-    for record in source.records.iter().skip(start) {
+    let active_turns = parents.turns.get(active_text);
+    let active_totals = parents.totals.get(active_text);
+    let mut decisive_index = source.records.len();
+    let mut result = false;
+    for (offset, record) in source.records.iter().skip(start).enumerate() {
+        let index = start.saturating_add(offset);
         let [first_usage, _] = reader.record(&record.kind);
         match &record.kind {
-            RecordKind::SessionMeta { id: Some(_), .. }
-            | RecordKind::ThreadSettingsApplied { thread_id: Some(_), .. } => return false,
+            RecordKind::SessionMeta { id: Some(id), .. }
+            | RecordKind::ThreadSettingsApplied { thread_id: Some(id), .. } => {
+                decisive_index = index;
+                result = *id == active_thread;
+                break;
+            }
             RecordKind::UsageRecord(usage) | RecordKind::Compacted(Some(usage))
                 if usage.thread_id.is_some() =>
             {
-                return usage.thread_id == Some(active_thread);
+                decisive_index = index;
+                result = usage.thread_id == Some(active_thread);
+                break;
             }
             RecordKind::TurnContext { turn_id: Some(turn), .. } => {
                 if let Some(turns) = active_turns {
-                    if turns.contains(&turn_digest(strings.resolve(*turn))) {
-                        return true;
-                    }
-                    return false;
+                    decisive_index = index;
+                    result = turns.contains(&turn_digest(strings.resolve(*turn)));
+                    break;
                 }
             }
             RecordKind::TokenCount { .. } => {
-                if let (Some(totals), Some(total)) = (parent_totals, first_usage.as_ref())
+                if let (Some(totals), Some(total)) = (active_totals, first_usage.as_ref())
                     && totals.contains(&total_digest(total))
                 {
-                    return true;
+                    decisive_index = index;
+                    result = true;
+                    break;
                 }
             }
             RecordKind::SessionMeta { id: None, .. }
@@ -3644,20 +3713,20 @@ fn unnamed_settings_stays_foreign(
             | RecordKind::Compacted(_) => {}
         }
     }
-    false
+    *cache = Some((active_thread, decisive_index, result));
+    result
 }
 
-fn legacy_copied_evidence(
-    source: &ParsedSource,
-    known_turns: &KnownTurns,
-    parent_totals: Option<&HashSet<TotalDigest>>,
-) -> CopiedEvidence {
+fn legacy_copied_evidence(source: &ParsedSource, parents: &ParentEvidence) -> CopiedEvidence {
     let strings = &source.strings;
     let file_thread = source.file_thread;
     let mut active_thread = file_thread;
     let mut evidence = Vec::new();
     let mut occurrences = 0_u64;
+    let mut counts = CountReader::new(&source.counts);
+    let mut stays_foreign_cache: Option<(Sym, usize, bool)> = None;
     for (record_index, record) in source.records.iter().enumerate() {
+        let _ = counts.record(&record.kind);
         if active_thread != file_thread {
             occurrences = occurrences.saturating_add(record.skipped_before);
         }
@@ -3668,8 +3737,9 @@ fn legacy_copied_evidence(
                 }
             }
             RecordKind::TurnContext { turn_id, .. } if active_thread != file_thread => {
-                let is_child_turn = turn_id
-                    .is_some_and(|turn| is_unknown_turn(known_turns, strings, active_thread, turn));
+                let is_child_turn = turn_id.is_some_and(|turn| {
+                    is_unknown_turn(&parents.turns, strings, active_thread, turn)
+                });
                 if is_child_turn {
                     active_thread = file_thread;
                 }
@@ -3677,12 +3747,13 @@ fn legacy_copied_evidence(
             RecordKind::ThreadSettingsApplied { thread_id, .. } => {
                 let stays_foreign = thread_id.is_none()
                     && active_thread != file_thread
-                    && unnamed_settings_stays_foreign(
+                    && unnamed_settings_stays_foreign_cached(
                         source,
                         record_index.saturating_add(1),
+                        counts.clone(),
                         active_thread,
-                        known_turns,
-                        parent_totals,
+                        parents,
+                        &mut stays_foreign_cache,
                     );
                 if !stays_foreign {
                     active_thread = thread_id.unwrap_or(file_thread);

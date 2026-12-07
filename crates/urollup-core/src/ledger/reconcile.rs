@@ -180,6 +180,24 @@ pub trait RevisionSelector {
     fn select(&self, revisions: &[&RequestObservation]) -> RevisionChoice;
 }
 
+/// Disagreement reported by [`LatestRevision`] when conflicting revisions of the same
+/// request record different token usage (`uro-ebnx`, `ledger::admission::model::group_revisions`).
+pub(crate) const LATEST_REVISION_DISAGREEMENT: &str =
+    "multiple revisions of one request disagree on token usage; kept latest revision";
+
+fn measures_agree_missing_as_zero(left: Measures, right: Measures) -> bool {
+    let a = crate::ledger::tokens::TokenMeasures::from(left);
+    let b = crate::ledger::tokens::TokenMeasures::from(right);
+    a.uncached_input.unwrap_or(0) == b.uncached_input.unwrap_or(0)
+        && a.cache_read.unwrap_or(0) == b.cache_read.unwrap_or(0)
+        && a.cache_write_5m.unwrap_or(0) == b.cache_write_5m.unwrap_or(0)
+        && a.cache_write_1h.unwrap_or(0) == b.cache_write_1h.unwrap_or(0)
+        && a.cache_write_unspecified.unwrap_or(0) == b.cache_write_unspecified.unwrap_or(0)
+        && a.output.unwrap_or(0) == b.output.unwrap_or(0)
+        && a.reasoning.unwrap_or(0) == b.reasoning.unwrap_or(0)
+        && a.provider_only.unwrap_or(0) == b.provider_only.unwrap_or(0)
+}
+
 /// The default rule: the highest native sequence when every revision has one (final),
 /// else the last revision in canonical evidence order (selected by rule).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -194,7 +212,7 @@ impl RevisionSelector for LatestRevision {
         let last = revisions.len().saturating_sub(1);
         let sequences: Option<Vec<u64>> =
             revisions.iter().map(|revision| revision.sequence.map(NativeSequence::get)).collect();
-        let (selected, status) = match sequences {
+        let (selected, status, selected_seq) = match sequences.as_ref() {
             Some(sequences) => {
                 // `max_by_key` keeps the last maximum, so ties resolve to canonical order.
                 let selected = sequences
@@ -202,29 +220,39 @@ impl RevisionSelector for LatestRevision {
                     .enumerate()
                     .max_by_key(|(_, sequence)| **sequence)
                     .map_or(last, |(index, _)| index);
-                (selected, RevisionStatus::Final)
+                (selected, RevisionStatus::Final, sequences.get(selected).copied())
             }
             None => (
                 last,
                 if revisions.len() > 1 { RevisionStatus::Selected } else { RevisionStatus::Final },
+                None,
             ),
         };
-        // Report revision disagreement when the selected revision's usage differs from
-        // another revision's usage (`uro-ebnx`).
-        let selected_usage = revisions[selected].usage;
-        let disagreements = selected_usage.map_or_else(Vec::new, |chosen| {
-            revisions
-                .iter()
-                .enumerate()
-                .filter(|(index, revision)| {
-                    *index != selected && revision.usage.is_some_and(|other| other != chosen)
+        // Report at most one revision disagreement when another competing revision disagrees
+        // on token usage (`uro-ebnx`). When revisions carry distinct ordered sequences, only
+        // ties at the selected sequence are competing revisions; missing categories compare
+        // equal to zero so re-serialized zero fields do not fire false disagreements.
+        let has_disagreement =
+            revisions.get(selected).and_then(|r| r.usage).is_some_and(|chosen| {
+                revisions.iter().enumerate().any(|(index, revision)| {
+                    if index == selected {
+                        return false;
+                    }
+                    if let (Some(seqs), Some(target_seq)) = (sequences.as_ref(), selected_seq)
+                        && seqs.get(index).copied() != Some(target_seq)
+                    {
+                        return false;
+                    }
+                    revision
+                        .usage
+                        .is_some_and(|other| !measures_agree_missing_as_zero(other, chosen))
                 })
-                .map(|_| {
-                    "multiple revisions of one request disagree on token usage; kept latest revision"
-                        .to_owned()
-                })
-                .collect()
-        });
+            });
+        let disagreements = if has_disagreement {
+            vec![LATEST_REVISION_DISAGREEMENT.to_owned()]
+        } else {
+            Vec::new()
+        };
         RevisionChoice { selected, status, disagreements }
     }
 }
