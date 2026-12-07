@@ -1406,9 +1406,10 @@ fn pricing_context(fields: &line::PricingFields<'_>) -> Option<Pricing> {
     (context != PricingContext::default()).then(|| Pricing::new(context))
 }
 
-/// The project name a working directory implies: its last component.
+/// The logical project name a working directory implies, collapsing nested git worktrees
+/// to their repository basename (`uro-f5ss`).
 fn project_name(cwd: &str) -> Option<Cow<'_, str>> {
-    Path::new(cwd).file_name().map(|name| name.to_string_lossy())
+    super::project_name_from_cwd(cwd).map(Cow::Borrowed)
 }
 
 fn record_extras(fields: &RecordFields<'_>) -> Option<Box<RecordExtras>> {

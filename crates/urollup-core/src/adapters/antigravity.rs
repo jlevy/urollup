@@ -1047,10 +1047,7 @@ fn project_from_uri(uri: &str) -> Option<String> {
         .or_else(|| without_query.strip_prefix("file://"))
         .unwrap_or(without_query);
     let decoded = percent_decode(path_str);
-    decoded
-        .rsplit(['/', '\\'])
-        .find(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
-        .map(str::to_owned)
+    super::project_name_from_cwd(&decoded).map(str::to_owned)
 }
 
 fn percent_decode(input: &str) -> String {

@@ -620,3 +620,96 @@ fn require_priced_exits_zero_when_fully_priced_and_three_when_unpriced() {
         String::from_utf8_lossy(&unmet.stderr)
     );
 }
+
+#[test]
+fn agent_and_time_window_flags_filter_and_validate() {
+    let claude = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/claude-project/workflow-subagents"
+    );
+    let codex = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/codex-rollout/token-usage-records"
+    );
+    let antigravity = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/antigravity/planner-and-checkpoint"
+    );
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args([
+                "sessions",
+                "--source",
+                claude,
+                "--source",
+                codex,
+                "--source",
+                antigravity,
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ])
+            .args(extra)
+            .env("NO_COLOR", "1")
+            .env_remove("UROLLUP_JOBS")
+            .env_remove("UROLLUP_STATS")
+            .env_remove("UROLLUP_MAX_RAM")
+            .output()
+            .expect("urollup runs")
+    };
+
+    // Single agent filter keeps only that agent.
+    let only_codex = run(&["--agent", "codex"]);
+    assert_eq!(
+        only_codex.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&only_codex.stderr)
+    );
+    let codex_json: serde_json::Value = serde_json::from_slice(&only_codex.stdout).unwrap();
+    assert_eq!(codex_json["query"]["agents"], serde_json::json!(["codex"]));
+    let rows = codex_json["rows"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r["agent"] == "codex"));
+
+    // Comma-delimited and repeated --agent filters compose.
+    let two = run(&["--agent", "claude,antigravity"]);
+    assert_eq!(two.status.code(), Some(0), "{}", String::from_utf8_lossy(&two.stderr));
+    let two_json: serde_json::Value = serde_json::from_slice(&two.stdout).unwrap();
+    let agents: std::collections::BTreeSet<&str> =
+        two_json["rows"].as_array().unwrap().iter().filter_map(|r| r["agent"].as_str()).collect();
+    assert_eq!(agents, std::collections::BTreeSet::from(["antigravity", "claude"]));
+
+    // Invalid time range exits 2.
+    let bad_range = run(&["--since", "2026-09-10", "--until", "2026-09-01"]);
+    assert_eq!(bad_range.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_range.stderr).contains("must be earlier than"));
+
+    // Out-of-range time window produces empty table with helpful hint, and clean JSON.
+    let empty_table = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            claude,
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+            "--since",
+            "2099-01-01",
+        ])
+        .env("NO_COLOR", "1")
+        .env_remove("UROLLUP_JOBS")
+        .env_remove("UROLLUP_STATS")
+        .env_remove("UROLLUP_MAX_RAM")
+        .output()
+        .expect("urollup runs");
+    assert_eq!(empty_table.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&empty_table.stdout);
+    assert!(
+        stdout.contains("No matching sessions or requests found"),
+        "expected empty-run hint, got:\n{stdout}"
+    );
+}

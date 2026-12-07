@@ -51,20 +51,32 @@ REQUEST SIZES (inclusive input tokens)
 Count 4  p50 14,000  p90 26,000  p99 26,000  max 26,000
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 4 | 70,000 | 3,200 | 73,200 | $0.1488
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------  --------  ------  ------  ------  -------
+unknown         4  70,000   3,200  73,200  $0.1488
+-------  --------  ------  ------  ------  -------
+TOTAL           4  70,000   3,200  73,200  $0.1488
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-high | 4 | 70,000 | 3,200 | 73,200 | $0.1488
+VALUE  REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-----  --------  ------  ------  ------  -------
+high          4  70,000   3,200  73,200  $0.1488
+-----  --------  ------  ------  ------  -------
+TOTAL         4  70,000   3,200  73,200  $0.1488
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-gpt-5.2-codex | 4 | 70,000 | 3,200 | 73,200 | $0.1488
+VALUE          REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------------  --------  ------  ------  ------  -------
+gpt-5.2-codex         4  70,000   3,200  73,200  $0.1488
+-------------  --------  ------  ------  ------  -------
+TOTAL                 4  70,000   3,200  73,200  $0.1488
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-project | 4 | 70,000 | 3,200 | 73,200 | $0.1488
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------  --------  ------  ------  ------  -------
+project         4  70,000   3,200  73,200  $0.1488
+-------  --------  ------  ------  ------  -------
+TOTAL           4  70,000   3,200  73,200  $0.1488
 ? 0
 ```
 
@@ -274,8 +286,11 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
-2026-09-04 | 4 | 11,000 | 59,000 | 0 | 3,200 | 73,200 | $0.1488
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL     COST
+----------  --------  --------  ----------  -----------  ------  ------  -------
+2026-09-04         4    11,000      59,000            0   3,200  73,200  $0.1488
+----------  --------  --------  ----------  -----------  ------  ------  -------
+TOTAL              4    11,000      59,000            0   3,200  73,200  $0.1488
 
 COST (list-price estimate)
 Estimate  $0.1488
@@ -368,9 +383,12 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-0q6nd6zx5rsevepqef4zvtfzq4 | codex | project | 3 | 44,000 | 2,400 | 46,400 | $0.1078
-thr-v1-54qrcx86p7v7y23pp4bzf8c9wv | codex | project | 1 | 26,000 | 800 | 26,800 | $0.0410
+SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+019f0000…0001  codex  project  2026-09-04  2026-09-04         3  46,400  $0.1078
+019f0000…0002  codex  project  2026-09-04  2026-09-04         1  26,800  $0.0410
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (2)                                                     4  73,200  $0.1488
 
 COST (list-price estimate)
 Estimate  $0.1488
@@ -452,6 +470,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-04",
       "last_date": "2026-09-04",
       "undated_requests": 0,
       "partial": false
@@ -483,6 +502,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-04",
       "last_date": "2026-09-04",
       "undated_requests": 0,
       "partial": false
@@ -500,9 +520,12 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-0q6nd6zx5rsevepqef4zvtfzq4 | codex | project | 3 | 44,000 | 2,400 | 46,400 | $0.1078
-thr-v1-54qrcx86p7v7y23pp4bzf8c9wv | codex | project | 1 | 26,000 | 800 | 26,800 | $0.0410
+SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+019f0000…0001  codex  project  2026-09-04  2026-09-04         3  46,400  $0.1078
+019f0000…0002  codex  project  2026-09-04  2026-09-04         1  26,800  $0.0410
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (2)                                                     4  73,200  $0.1488
 
 COST (list-price estimate)
 Estimate  $0.1488
@@ -584,6 +607,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-04",
       "last_date": "2026-09-04",
       "undated_requests": 0,
       "partial": false
@@ -615,6 +639,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-04",
       "last_date": "2026-09-04",
       "undated_requests": 0,
       "partial": false

@@ -25,7 +25,7 @@ use urollup_core::ledger::capacity::{
 };
 use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::query::{
-    GroupBy, QueryMetadata, QuerySource, ResolvedTimeZone, daily, report, sessions,
+    GroupBy, QueryMetadata, QuerySource, ResolvedTimeZone, TimeWindow, daily, report, sessions,
 };
 use urollup_core::selection::{
     Agent, CurrentEnvironment, Scope, SelectionError, SelectionQuery, SessionIndex,
@@ -144,11 +144,11 @@ enum ColorWhen {
 
 #[derive(Clone, Debug, Subcommand)]
 enum Command {
-    /// Session report: totals, coverage, request sizes, separate breakdowns and diagnostics
+    /// Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
     Report(ReportArgs),
-    /// Calendar rollup by day
+    /// Calendar rollup by day (default: --all)
     Daily(SelectionArgs),
-    /// One row per session
+    /// One row per session (default: --all)
     Sessions(SelectionArgs),
 }
 
@@ -200,6 +200,18 @@ struct SelectionArgs {
     #[arg(long, value_name = "ZONE")]
     timezone: Option<String>,
 
+    /// Restrict selection to one or more agents; repeatable and comma-delimited
+    #[arg(long = "agent", value_enum, value_delimiter = ',', value_name = "AGENT")]
+    agents: Vec<AgentArg>,
+
+    /// Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
+    #[arg(long, value_name = "DATE_OR_INSTANT")]
+    since: Option<String>,
+
+    /// Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
+    #[arg(long, value_name = "DATE_OR_INSTANT")]
+    until: Option<String>,
+
     /// Add a source root or JSONL artifact; repeatable
     #[arg(long = "source", value_name = "PATH")]
     sources: Vec<PathBuf>,
@@ -239,11 +251,27 @@ struct ReportArgs {
 
     /// One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension
     // Help lists options by display order, then by long name. Clap numbers the flattened
-    // selection from 0, so 6 is `--source`'s slot: `--group-by` follows `--timezone` and
-    // precedes `--source`, where it sat before it left the selection. The CLI-surface
-    // golden pins the order.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 6)]
+    // selection from 0, so 9 is `--source`'s slot: `--group-by` follows `--timezone`,
+    // `--agent`, `--since`, and `--until` and precedes `--source`.
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 9)]
     group_by: Vec<GroupByArg>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum AgentArg {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl From<AgentArg> for Agent {
+    fn from(value: AgentArg) -> Self {
+        match value {
+            AgentArg::Claude => Self::Claude,
+            AgentArg::Codex => Self::Codex,
+            AgentArg::Antigravity => Self::Antigravity,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -404,6 +432,7 @@ struct Corpus {
     claude: Ingested,
     codex: Ingested,
     antigravity: Ingested,
+    included_agents: BTreeSet<Agent>,
     index: SessionIndex,
 }
 
@@ -411,8 +440,10 @@ impl Corpus {
     fn discover(
         args: &SelectionArgs,
         query: &SelectionQuery,
+        allowed_agents: &BTreeSet<Agent>,
         stats: &mut Stats,
     ) -> Result<Self, Failure> {
+        let include = |agent: Agent| allowed_agents.is_empty() || allowed_agents.contains(&agent);
         let started = Instant::now();
         let workers = decoding_workers(std::env::var_os(JOBS_VARIABLE).as_deref())?;
         let capacity = ingest_capacity(
@@ -431,33 +462,45 @@ impl Corpus {
             .raise_hold(Hold::Coordinating, adapters::worker_slot(&[]))
             .map_err(|error| Failure::adapter(&error.into()))?;
         let environment = DiscoveryEnvironment::from_process();
-        let (mut claude_roots, claude_missing_is_error) = if args.no_default_sources {
-            (Vec::new(), false)
-        } else {
-            let selected = environment.claude_project_roots();
-            let missing_is_error = selected.missing_is_error();
-            (selected.roots, missing_is_error)
-        };
-        let (mut codex_roots, codex_missing_is_error) = if args.no_default_sources {
-            (Vec::new(), false)
-        } else {
-            let selected = environment.codex_homes();
-            let missing_is_error = selected.missing_is_error();
-            (selected.roots, missing_is_error)
-        };
-        let (mut antigravity_roots, antigravity_missing_is_error) = if args.no_default_sources {
-            (Vec::new(), false)
-        } else {
-            let selected = environment.antigravity_dirs();
-            let missing_is_error = selected.missing_is_error();
-            (selected.roots, missing_is_error)
-        };
+        let (mut claude_roots, claude_missing_is_error) =
+            if args.no_default_sources || !include(Agent::Claude) {
+                (Vec::new(), false)
+            } else {
+                let selected = environment.claude_project_roots();
+                let missing_is_error = selected.missing_is_error();
+                (selected.roots, missing_is_error)
+            };
+        let (mut codex_roots, codex_missing_is_error) =
+            if args.no_default_sources || !include(Agent::Codex) {
+                (Vec::new(), false)
+            } else {
+                let selected = environment.codex_homes();
+                let missing_is_error = selected.missing_is_error();
+                (selected.roots, missing_is_error)
+            };
+        let (mut antigravity_roots, antigravity_missing_is_error) =
+            if args.no_default_sources || !include(Agent::Antigravity) {
+                (Vec::new(), false)
+            } else {
+                let selected = environment.antigravity_dirs();
+                let missing_is_error = selected.missing_is_error();
+                (selected.roots, missing_is_error)
+            };
         for source in &args.sources {
             for explicit in classify_explicit_source(source, &admission)? {
                 match explicit {
-                    ExplicitDialect::Claude(root) => claude_roots.push(root),
-                    ExplicitDialect::Codex(root) => codex_roots.push(root),
-                    ExplicitDialect::Antigravity(root) => antigravity_roots.push(root),
+                    ExplicitDialect::Claude(root) if include(Agent::Claude) => {
+                        claude_roots.push(root);
+                    }
+                    ExplicitDialect::Codex(root) if include(Agent::Codex) => {
+                        codex_roots.push(root);
+                    }
+                    ExplicitDialect::Antigravity(root) if include(Agent::Antigravity) => {
+                        antigravity_roots.push(root);
+                    }
+                    ExplicitDialect::Claude(_)
+                    | ExplicitDialect::Codex(_)
+                    | ExplicitDialect::Antigravity(_) => {}
                 }
             }
         }
@@ -534,16 +577,27 @@ impl Corpus {
         antigravity.release_discovery();
         index_elapsed += started.elapsed();
 
+        let included_agents = if allowed_agents.is_empty() {
+            BTreeSet::from([Agent::Claude, Agent::Codex, Agent::Antigravity])
+        } else {
+            allowed_agents.clone()
+        };
         stats.record("session_index", index_elapsed);
-        Ok(Self { claude, codex, antigravity, index })
+        Ok(Self { claude, codex, antigravity, included_agents, index })
     }
 
-    fn sources(&self) -> [QuerySource<'_>; 3] {
-        [
-            QuerySource { agent: Agent::Claude, ingested: &self.claude },
-            QuerySource { agent: Agent::Codex, ingested: &self.codex },
-            QuerySource { agent: Agent::Antigravity, ingested: &self.antigravity },
-        ]
+    fn sources(&self) -> Vec<QuerySource<'_>> {
+        let mut sources = Vec::with_capacity(self.included_agents.len());
+        if self.included_agents.contains(&Agent::Claude) {
+            sources.push(QuerySource { agent: Agent::Claude, ingested: &self.claude });
+        }
+        if self.included_agents.contains(&Agent::Codex) {
+            sources.push(QuerySource { agent: Agent::Codex, ingested: &self.codex });
+        }
+        if self.included_agents.contains(&Agent::Antigravity) {
+            sources.push(QuerySource { agent: Agent::Antigravity, ingested: &self.antigravity });
+        }
+        sources
     }
 }
 
@@ -1328,6 +1382,9 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
     let args = command.args();
     let timezone = ResolvedTimeZone::resolve(args.timezone.as_deref())
         .map_err(|error| Failure::usage(error.to_string()))?;
+    let window = TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), &timezone)
+        .map_err(|error| Failure::usage(error.to_string()))?;
+    let allowed_agents: BTreeSet<Agent> = args.agents.iter().copied().map(Agent::from).collect();
     let explicit_selection = args.current || !args.sessions.is_empty() || args.all;
     let wants_current = args.current
         || (!explicit_selection && args.sources.is_empty() && !command.defaults_to_all());
@@ -1337,6 +1394,15 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
         .then(|| CurrentEnvironment::from_process().detect(&BTreeSet::new()))
         .transpose()
         .map_err(|error| Failure::selection(&error))?;
+    if let Some(detected) = &current
+        && !allowed_agents.is_empty()
+        && !allowed_agents.contains(&detected.agent)
+    {
+        return Err(Failure::usage(format!(
+            "current session is from {}, which is excluded by --agent",
+            detected.agent.token()
+        )));
+    }
     let scope = args.scope.map_or_else(
         || {
             if wants_current || !args.sessions.is_empty() {
@@ -1355,12 +1421,16 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
         ..SelectionQuery::default()
     };
     let selection_name = selection_name(&query);
-    let corpus = Corpus::discover(args, &query, stats)?;
+    let corpus = Corpus::discover(args, &query, &allowed_agents, stats)?;
     let started = Instant::now();
     let selected = corpus.index.select(&query).map_err(|error| Failure::selection(&error))?;
     let all = query.all && query.current.is_none() && query.sessions.is_empty();
     let sources = corpus.sources();
-    let metadata = QueryMetadata::new(command.name(), selection_name, scope, &timezone);
+    let agent_tokens: Vec<String> =
+        allowed_agents.iter().map(|agent| agent.token().to_owned()).collect();
+    let metadata = QueryMetadata::new(command.name(), selection_name, scope, &timezone)
+        .with_agents(agent_tokens)
+        .with_time_window(args.since.clone(), args.until.clone(), window);
 
     let (mut output, pricing) = match command {
         Command::Report(report_args) => {

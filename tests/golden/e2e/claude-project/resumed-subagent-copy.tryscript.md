@@ -52,21 +52,33 @@ REQUEST SIZES (inclusive input tokens)
 Count 7  p50 1,510  p90 2,064  p99 2,064  max 2,064
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 7 | 9,696 | 298 | 9,994 | $0.0111
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-------  --------  -----  ------  -----  -------
+unknown         7  9,696     298  9,994  $0.0111
+-------  --------  -----  ------  -----  -------
+TOTAL           7  9,696     298  9,994  $0.0111
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 7 | 9,696 | 298 | 9,994 | $0.0111
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-------  --------  -----  ------  -----  -------
+unknown         7  9,696     298  9,994  $0.0111
+-------  --------  -----  ------  -----  -------
+TOTAL           7  9,696     298  9,994  $0.0111
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-claude-haiku-4-5 | 3 | 2,424 | 98 | 2,522 | $0.0026
-claude-sonnet-4-5 | 4 | 7,272 | 200 | 7,472 | $0.0085
+VALUE              REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-----------------  --------  -----  ------  -----  -------
+claude-haiku-4-5          3  2,424      98  2,522  $0.0026
+claude-sonnet-4-5         4  7,272     200  7,472  $0.0085
+-----------------  --------  -----  ------  -----  -------
+TOTAL                     7  9,696     298  9,994  $0.0111
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-project | 7 | 9,696 | 298 | 9,994 | $0.0111
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-------  --------  -----  ------  -----  -------
+project         7  9,696     298  9,994  $0.0111
+-------  --------  -----  ------  -----  -------
+TOTAL           7  9,696     298  9,994  $0.0111
 ? 0
 ```
 
@@ -302,8 +314,11 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
-2026-09-06 | 7 | 46 | 7,100 | 2,550 | 298 | 9,994 | $0.0111
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL     COST
+----------  --------  --------  ----------  -----------  ------  -----  -------
+2026-09-06         7        46       7,100        2,550     298  9,994  $0.0111
+----------  --------  --------  ----------  -----------  ------  -----  -------
+TOTAL              7        46       7,100        2,550     298  9,994  $0.0111
 
 COST (list-price estimate)
 Estimate  $0.0111
@@ -396,11 +411,14 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-14m8m1hawwrznm6yx254p3ccja | claude | project | 1 | 609 | 33 | 642 | $0.0009
-thr-v1-5j1sbk2y2typqdg54bfwx47x4z | claude | project | 2 | 3,202 | 110 | 3,312 | $0.0047
-thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880 | $0.0017
-thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160 | $0.0038
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0002/a0000000…0002  claude  project  2026-09-06  2026-09-06         1     642  $0.0009
+00000000…0001                claude  project  2026-09-06  2026-09-06         2   3,312  $0.0047
+00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
+00000000…0002                claude  project  2026-09-06  2026-09-06         2   4,160  $0.0038
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (4)                                                                    7   9,994  $0.0111
 
 COST (list-price estimate)
 Estimate  $0.0111
@@ -482,6 +500,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
       "undated_requests": 0,
       "partial": false
@@ -513,6 +532,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
       "undated_requests": 0,
       "partial": false
@@ -544,6 +564,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
       "undated_requests": 0,
       "partial": false
@@ -575,6 +596,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
       "undated_requests": 0,
       "partial": false
@@ -592,11 +614,14 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-14m8m1hawwrznm6yx254p3ccja | claude | project | 1 | 609 | 33 | 642 | $0.0009
-thr-v1-5j1sbk2y2typqdg54bfwx47x4z | claude | project | 2 | 3,202 | 110 | 3,312 | $0.0047
-thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880 | $0.0017
-thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160 | $0.0038
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0002/a0000000…0002  claude  project  2026-09-06  2026-09-06         1     642  $0.0009
+00000000…0001                claude  project  2026-09-06  2026-09-06         2   3,312  $0.0047
+00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
+00000000…0002                claude  project  2026-09-06  2026-09-06         2   4,160  $0.0038
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (4)                                                                    7   9,994  $0.0111
 
 COST (list-price estimate)
 Estimate  $0.0111
@@ -678,6 +703,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
       "undated_requests": 0,
       "partial": false
@@ -709,6 +735,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
       "undated_requests": 0,
       "partial": false
@@ -740,6 +767,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
       "undated_requests": 0,
       "partial": false
@@ -771,6 +799,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-06",
       "last_date": "2026-09-06",
       "undated_requests": 0,
       "partial": false

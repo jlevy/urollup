@@ -25,7 +25,7 @@ use super::{
     AggregateTotals, CacheSummary, CostSummary, CoverageSummary, DailyDocument, DailyRow,
     DiagnosticSummary, GapSummary, GroupBy, GroupRow, PricingSummary, QueryError, QueryMetadata,
     QuerySource, REPORT_SCHEMA_VERSION, ReportDocument, RequestCounts, ResolvedTimeZone,
-    SessionRow, SessionsDocument, SideTotals, SizeSummary, TokenCounts,
+    SessionRow, SessionsDocument, SideTotals, SizeSummary, TimeWindow, TokenCounts,
 };
 
 #[derive(Clone, Copy)]
@@ -193,11 +193,15 @@ pub fn report(
     metadata: QueryMetadata,
     groups: &BTreeSet<GroupBy>,
 ) -> Result<ReportDocument, QueryError> {
+    let window = metadata.window;
     let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
-    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
+    let mut aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
     // The report reads the selected requests multiple times, so collect pointer-wide
     // references once along with per-source slices so `SelectedRequest` stays 8 bytes.
-    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all);
+    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all, window);
+    if window.is_active() {
+        apply_window_totals(&mut aggregate.totals, &requests)?;
+    }
     let coverage =
         coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
     let (pricing, breakdowns) = pricing_and_breakdowns(&requests, &source_ranges, index, groups)?;
@@ -224,9 +228,13 @@ pub fn daily(
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<DailyDocument, QueryError> {
+    let window = metadata.window;
     let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
-    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
-    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all);
+    let mut aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
+    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all, window);
+    if window.is_active() {
+        apply_window_totals(&mut aggregate.totals, &requests)?;
+    }
     let coverage =
         coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
     let mut dated: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
@@ -289,6 +297,7 @@ enum SessionGroup {
 struct SessionAccumulator {
     source: Option<Agent>,
     totals: Accumulator,
+    first_date: Option<Date>,
     last_date: Option<Date>,
     undated_requests: u64,
     partial: bool,
@@ -304,9 +313,13 @@ pub fn sessions(
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<SessionsDocument, QueryError> {
+    let window = metadata.window;
     let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
-    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
-    let selected_reqs: Vec<_> = selected_requests(sources, selected, all).collect();
+    let mut aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref())?;
+    let selected_reqs: Vec<_> = selected_requests(sources, selected, all, window).collect();
+    if window.is_active() {
+        apply_window_totals(&mut aggregate.totals, &selected_reqs)?;
+    }
     let coverage = coverage_summary(
         sources,
         selected,
@@ -315,11 +328,18 @@ pub fn sessions(
         &selected_reqs,
         &aggregate,
     )?;
-    let mut groups: BTreeMap<SessionGroup, SessionAccumulator> = selected
-        .iter()
-        .cloned()
-        .map(|thread| (SessionGroup::Thread(thread), SessionAccumulator::default()))
-        .collect();
+    // When a time window is active with `--all`, include only sessions that have counted
+    // usage inside the window; otherwise retain every selected thread (including 0-request
+    // sessions).
+    let mut groups: BTreeMap<SessionGroup, SessionAccumulator> = if window.is_active() && all {
+        BTreeMap::new()
+    } else {
+        selected
+            .iter()
+            .cloned()
+            .map(|thread| (SessionGroup::Thread(thread), SessionAccumulator::default()))
+            .collect()
+    };
     let mut partial_threads: BTreeSet<AnalyticalId> = BTreeSet::new();
     let mut partial_unowned: BTreeSet<Agent> = BTreeSet::new();
     let mut pricing_acc = PricingAccumulator::default();
@@ -357,7 +377,7 @@ pub fn sessions(
                 Counting::CopyOnly => {}
             }
         }
-        for selected_request in source_requests(source.ingested, selected, all) {
+        for selected_request in source_requests(source.ingested, selected, all, window) {
             let ownership = &selected_request.0.ownership;
             let group = match ownership {
                 Ownership::Owned { thread } => SessionGroup::Thread(thread.clone()),
@@ -375,7 +395,11 @@ pub fn sessions(
             }
             row.totals.add(ownership_class(ownership), selected_request.measures(), &priced)?;
             match req_date {
-                Some(date) => row.last_date = row.last_date.max(Some(date)),
+                Some(date) => {
+                    row.first_date =
+                        Some(row.first_date.map_or(date, |existing| existing.min(date)));
+                    row.last_date = row.last_date.max(Some(date));
+                }
                 None => {
                     row.undated_requests =
                         checked_count(row.undated_requests, 1, "undated requests")?;
@@ -383,7 +407,7 @@ pub fn sessions(
             }
         }
     }
-    let rows = groups
+    let mut rows: Vec<SessionRow> = groups
         .into_iter()
         .map(|(group, row)| {
             let (thread, indexed, agent, partial) = match group {
@@ -411,12 +435,26 @@ pub fn sessions(
                 requests: row.totals.requests,
                 tokens: TokenCounts::from_measures(row.totals.tokens)?,
                 cost: cost_summary(&row.totals.cost),
+                first_date: row.first_date.map(|date| date.to_string()),
                 last_date: row.last_date.map(|date| date.to_string()),
                 undated_requests: row.undated_requests,
                 partial,
             })
         })
         .collect::<Result<_, QueryError>>()?;
+    // Keep unowned rows first (by agent), then order thread rows by last activity ascending
+    // (newest last, right above the terminal prompt), breaking ties by analytical thread ID
+    // (`uro-eqia`).
+    rows.sort_by(|left, right| match (left.thread.is_some(), right.thread.is_some()) {
+        (false, true) => std::cmp::Ordering::Less,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, false) => left.agent.cmp(&right.agent),
+        (true, true) => left
+            .last_date
+            .as_deref()
+            .cmp(&right.last_date.as_deref())
+            .then_with(|| left.thread.as_deref().cmp(&right.thread.as_deref())),
+    });
     Ok(SessionsDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
@@ -742,13 +780,32 @@ impl SelectedRequest<'_> {
     }
 }
 
-/// Every source's counted requests inside the selection, in source then ledger order.
+/// Recomputes counted request and token totals from a time-window-filtered slice so
+/// `report`, `daily`, and `sessions` stay conserved under `--since`/`--until` (`uro-4u5a`).
+fn apply_window_totals(
+    totals: &mut AggregateTotals,
+    requests: &[SelectedRequest<'_>],
+) -> Result<(), QueryError> {
+    let mut counts = RequestCounts::default();
+    let mut tokens = TokenMeasures::default();
+    for selected in requests {
+        add_request_count(&mut counts, ownership_class(&selected.0.ownership))?;
+        tokens = tokens.checked_add(&selected.measures())?;
+    }
+    totals.requests = counts;
+    totals.tokens = TokenCounts::from_measures(tokens)?;
+    Ok(())
+}
+
+/// Every source's counted requests inside the selection and time window, in source then
+/// ledger order.
 fn selected_requests<'a>(
     sources: &[QuerySource<'a>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    window: TimeWindow,
 ) -> impl Iterator<Item = SelectedRequest<'a>> {
-    sources.iter().flat_map(move |source| source_requests(source.ingested, selected, all))
+    sources.iter().flat_map(move |source| source_requests(source.ingested, selected, all, window))
 }
 
 /// Collects pointer-wide selected request references once and records each source's slice
@@ -757,22 +814,24 @@ fn collect_selected_by_source<'a>(
     sources: &[QuerySource<'a>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    window: TimeWindow,
 ) -> (Vec<SelectedRequest<'a>>, Vec<(Agent, std::ops::Range<usize>)>) {
     let mut requests = Vec::new();
     let mut ranges = Vec::with_capacity(sources.len());
     for source in sources {
         let start = requests.len();
-        requests.extend(source_requests(source.ingested, selected, all));
+        requests.extend(source_requests(source.ingested, selected, all, window));
         ranges.push((source.agent, start..requests.len()));
     }
     (requests, ranges)
 }
 
-/// One source's counted requests inside the selection, in ledger order.
+/// One source's counted requests inside the selection and time window, in ledger order.
 fn source_requests<'a>(
     ingested: &'a Ingested,
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    window: TimeWindow,
 ) -> impl Iterator<Item = SelectedRequest<'a>> {
     ingested
         .ledger
@@ -780,6 +839,14 @@ fn source_requests<'a>(
         .values()
         .filter(|request| request.counting == Counting::Counted)
         .filter(move |request| all || request_is_inside(request, selected))
+        .filter(move |request| {
+            window.contains(
+                request
+                    .last_seen
+                    .or(request.first_seen)
+                    .map(crate::ledger::entities::CompactTimestamp::get),
+            )
+        })
         .map(SelectedRequest)
 }
 
@@ -983,7 +1050,10 @@ mod tests {
     use super::{daily, report, sessions};
     use crate::adapters::{claude_project, codex_rollout};
     use crate::ledger::diagnostics::DiagnosticCode;
-    use crate::query::{GroupBy, QueryMetadata, QuerySource, RequestCounts, ResolvedTimeZone};
+    use crate::query::{
+        GroupBy, QueryError, QueryMetadata, QuerySource, RequestCounts, ResolvedTimeZone,
+        TimeWindow,
+    };
     use crate::selection::{Agent, Scope, SelectionQuery, SessionIndex};
 
     fn fixture(case: &str) -> PathBuf {
@@ -1612,9 +1682,93 @@ mod tests {
                 .map(|day| day.requests.total().expect("counts fit"))
                 .sum();
             assert_eq!((row.last_date.clone(), row.undated_requests), (last, undated));
+            let first = days.iter().filter_map(|day| day.date.clone()).min();
+            assert_eq!(row.first_date, first);
             dated += usize::from(row.last_date.is_some());
         }
         assert!(dated >= 2, "the fixture has several dated sessions");
+        // Thread rows are ordered newest-last by (last_date, thread), with unowned rows first.
+        let thread_dates: Vec<&Option<String>> =
+            rows.iter().filter(|row| row.thread.is_some()).map(|row| &row.last_date).collect();
+        let mut sorted = thread_dates.clone();
+        sorted.sort();
+        assert_eq!(thread_dates, sorted, "session rows should be sorted newest-last");
+    }
+
+    #[test]
+    fn time_window_filters_conserve_totals_and_handle_dst_dates_and_undated_requests() {
+        let tz = pacific();
+        // 2026-03-08 is US spring-forward DST day in America/Los_Angeles (PST -08:00 -> PDT -07:00).
+        let window =
+            TimeWindow::parse(Some("2026-03-08"), Some("2026-03-08"), &tz).expect("DST day parses");
+        assert!(window.contains(Some("2026-03-08T08:00:00Z".parse().unwrap()))); // 00:00 PST
+        assert!(window.contains(Some("2026-03-09T06:59:59Z".parse().unwrap()))); // 23:59:59 PDT
+        assert!(!window.contains(Some("2026-03-08T07:59:59Z".parse().unwrap()))); // previous day
+        assert!(!window.contains(Some("2026-03-09T07:00:00Z".parse().unwrap()))); // next day 00:00 PDT
+        assert!(!window.contains(None), "active time window excludes undated requests");
+
+        // Reversed bounds are rejected.
+        assert!(matches!(
+            TimeWindow::parse(Some("2026-09-10"), Some("2026-09-09"), &tz),
+            Err(QueryError::InvalidTimeRange { .. })
+        ));
+        assert!(matches!(
+            TimeWindow::parse(Some("2026-09-10T12:00:00Z"), Some("2026-09-10T12:00:00Z"), &tz),
+            Err(QueryError::InvalidTimeRange { .. })
+        ));
+
+        // Window filtering conserves totals across report, daily, and sessions.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex-rollout/archived-rename");
+        let ingested = codex_rollout::ingest_root(&root).expect("fixture ingests");
+        let mut index = SessionIndex::default();
+        index.add(Agent::Codex, &ingested).expect("fixture indexes");
+        let selected = index
+            .select(&SelectionQuery { all: true, ..SelectionQuery::default() })
+            .expect("all sessions select");
+        let source = [QuerySource { agent: Agent::Codex, ingested: &ingested }];
+        let all_days = daily(
+            &source,
+            &index,
+            &selected,
+            true,
+            QueryMetadata::new("daily", "all", Scope::SelfOnly, &tz),
+            &tz,
+        )
+        .expect("daily builds");
+        let target_day = all_days
+            .rows
+            .iter()
+            .find_map(|row| row.date.clone())
+            .expect("fixture has at least one dated day");
+        let day_window =
+            TimeWindow::parse(Some(&target_day), Some(&target_day), &tz).expect("day window");
+        let make_meta = |cmd: &str| {
+            let mut m = QueryMetadata::new(cmd, "all", Scope::SelfOnly, &tz);
+            m.since = Some(target_day.clone());
+            m.until = Some(target_day.clone());
+            m.window = day_window;
+            m
+        };
+        let r = report(
+            &source,
+            &index,
+            &selected,
+            true,
+            make_meta("report"),
+            &BTreeSet::from([GroupBy::Model]),
+        )
+        .expect("windowed report");
+        let d = daily(&source, &index, &selected, true, make_meta("daily"), &tz)
+            .expect("windowed daily");
+        let s = sessions(&source, &index, &selected, true, make_meta("sessions"), &tz)
+            .expect("windowed sessions");
+        assert_eq!(d.rows.len(), 1);
+        assert_eq!(d.rows[0].date.as_deref(), Some(target_day.as_str()));
+        assert_eq!(d.rows[0].tokens, r.totals.tokens);
+        assert_rows_reconcile(&s.rows, &r.totals);
+        assert_eq!(r.pricing, d.pricing);
+        assert_eq!(r.pricing, s.pricing);
     }
 
     #[test]

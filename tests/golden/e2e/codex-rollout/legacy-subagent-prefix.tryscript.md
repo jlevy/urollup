@@ -51,20 +51,32 @@ REQUEST SIZES (inclusive input tokens)
 Count 8  p50 3,500  p90 9,000  p99 9,000  max 9,000
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 8 | 40,500 | 2,500 | 43,000 | $0.0610
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------  --------  ------  ------  ------  -------
+unknown         8  40,500   2,500  43,000  $0.0610
+-------  --------  ------  ------  ------  -------
+TOTAL           8  40,500   2,500  43,000  $0.0610
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-medium | 8 | 40,500 | 2,500 | 43,000 | $0.0610
+VALUE   REQUESTS   INPUT  OUTPUT   TOTAL     COST
+------  --------  ------  ------  ------  -------
+medium         8  40,500   2,500  43,000  $0.0610
+------  --------  ------  ------  ------  -------
+TOTAL          8  40,500   2,500  43,000  $0.0610
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-gpt-5.2-codex | 8 | 40,500 | 2,500 | 43,000 | $0.0610
+VALUE          REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------------  --------  ------  ------  ------  -------
+gpt-5.2-codex         8  40,500   2,500  43,000  $0.0610
+-------------  --------  ------  ------  ------  -------
+TOTAL                 8  40,500   2,500  43,000  $0.0610
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-project | 8 | 40,500 | 2,500 | 43,000 | $0.0610
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
+-------  --------  ------  ------  ------  -------
+project         8  40,500   2,500  43,000  $0.0610
+-------  --------  ------  ------  ------  -------
+TOTAL           8  40,500   2,500  43,000  $0.0610
 
 DIAGNOSTICS
 codex-copied-history-inferred x17: Codex copied-history boundary was inferred from legacy rollout records
@@ -289,8 +301,11 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
-2026-09-05 | 8 | 12,000 | 28,500 | 0 | 2,500 | 43,000 | $0.0610
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL     COST
+----------  --------  --------  ----------  -----------  ------  ------  -------
+2026-09-05         8    12,000      28,500            0   2,500  43,000  $0.0610
+----------  --------  --------  ----------  -----------  ------  ------  -------
+TOTAL              8    12,000      28,500            0   2,500  43,000  $0.0610
 
 COST (list-price estimate)
 Estimate  $0.0610
@@ -398,11 +413,14 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-0demasgtqpc81av8pqp9qk44g2 | codex | project | 2 | 6,500 | 250 | 6,750 | $0.0062
-thr-v1-0k2vgw8f5a6ad575m7j27e8vnf | codex | project | 2 | 14,500 | 550 | 15,050 | $0.0126
-thr-v1-52wfqca3118hs6n8v43yabkqmp | codex | project | 2 | 4,500 | 200 | 4,700 | $0.0052
-thr-v1-7q3rw8a20ffnp0hn5738jdpmnm | codex | project | 2 | 15,000 | 1,500 | 16,500 | $0.0370
+SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+019f0000…0003  codex  project  2026-09-05  2026-09-05         2   6,750  $0.0062
+019f0000…0002  codex  project  2026-09-05  2026-09-05         2  15,050  $0.0126
+019f0000…0004  codex  project  2026-09-05  2026-09-05         2   4,700  $0.0052
+019f0000…0001  codex  project  2026-09-05  2026-09-05         2  16,500  $0.0370
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (4)                                                     8  43,000  $0.0610
 
 COST (list-price estimate)
 Estimate  $0.0610
@@ -488,6 +506,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-05",
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -519,6 +538,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-05",
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -550,6 +570,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-05",
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -581,6 +602,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-05",
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -609,11 +631,14 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-0demasgtqpc81av8pqp9qk44g2 | codex | project | 2 | 6,500 | 250 | 6,750 | $0.0062
-thr-v1-0k2vgw8f5a6ad575m7j27e8vnf | codex | project | 2 | 14,500 | 550 | 15,050 | $0.0126
-thr-v1-52wfqca3118hs6n8v43yabkqmp | codex | project | 2 | 4,500 | 200 | 4,700 | $0.0052
-thr-v1-7q3rw8a20ffnp0hn5738jdpmnm | codex | project | 2 | 15,000 | 1,500 | 16,500 | $0.0370
+SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+019f0000…0003  codex  project  2026-09-05  2026-09-05         2   6,750  $0.0062
+019f0000…0002  codex  project  2026-09-05  2026-09-05         2  15,050  $0.0126
+019f0000…0004  codex  project  2026-09-05  2026-09-05         2   4,700  $0.0052
+019f0000…0001  codex  project  2026-09-05  2026-09-05         2  16,500  $0.0370
+-------------  -----  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (4)                                                     8  43,000  $0.0610
 
 COST (list-price estimate)
 Estimate  $0.0610
@@ -699,6 +724,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-05",
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -730,6 +756,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-05",
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -761,6 +788,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-05",
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -792,6 +820,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-05",
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false

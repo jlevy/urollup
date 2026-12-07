@@ -27,9 +27,12 @@ $ urollup sessions --session 00000000-0000-4000-8000-001800000001 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-5j1sbk2y2typqdg54bfwx47x4z | claude | project | 2 | 3,202 | 110 | 3,312 | $0.0047
-thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880 | $0.0017
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0001                claude  project  2026-09-06  2026-09-06         2   3,312  $0.0047
+00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (2)                                                                    4   5,192  $0.0063
 
 COST (list-price estimate)
 Estimate  $0.0063
@@ -52,9 +55,12 @@ $ urollup sessions --session 00000000-0000-4000-8000-001800000002 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-14m8m1hawwrznm6yx254p3ccja | claude | project | 1 | 609 | 33 | 642 | $0.0009
-thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160 | $0.0038
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0002/a0000000…0002  claude  project  2026-09-06  2026-09-06         1     642  $0.0009
+00000000…0002                claude  project  2026-09-06  2026-09-06         2   4,160  $0.0038
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (2)                                                                    3   4,802  $0.0048
 
 COST (list-price estimate)
 Estimate  $0.0048
@@ -77,8 +83,11 @@ $ urollup sessions --session projects/-Users-example-project/00000000-0000-4000-
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880 | $0.0017
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
+---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (1)                                                                    2   1,880  $0.0017
 
 COST (list-price estimate)
 Estimate  $0.0017

@@ -29,6 +29,35 @@ pub mod claude_project;
 pub mod codex_rollout;
 pub mod discovery;
 
+/// Derives a logical project name from a recorded working directory path without touching
+/// the local filesystem (`uro-f5ss`).
+///
+/// Recognizes nested git worktree directories (`<repo>/.claude/worktrees/<name>`,
+/// `<repo>/.codex/worktrees/<name>`, `<repo>/.git/worktrees/<name>`, and
+/// `<repo>/.worktrees/<name>`) and returns `<repo>` rather than the worktree leaf name,
+/// keeping the thread's recorded `cwd` untouched.
+pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
+    let segments: Vec<&str> = cwd
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
+        .collect();
+    for index in 1..segments.len() {
+        let seg = segments[index];
+        let is_two_part_worktree = matches!(seg, ".claude" | ".codex" | ".git")
+            && segments.get(index + 1) == Some(&"worktrees")
+            && index + 2 < segments.len();
+        let is_one_part_worktree = seg == ".worktrees" && index + 1 < segments.len();
+        if is_two_part_worktree || is_one_part_worktree {
+            let repo = segments[index - 1];
+            if !repo.ends_with(':') {
+                return Some(repo);
+            }
+        }
+    }
+    let last = *segments.last()?;
+    (!last.ends_with(':')).then_some(last)
+}
+
 /// The normalized result of ingesting one or more roots of one dialect.
 ///
 /// Threads, relationships and limit observations are moved out of the reconciled ledger
@@ -746,5 +775,35 @@ mod tests {
             estimate,
             Some(ProcessModel::DEFAULT.whole_process(slot + model::work_order(0)))
         );
+    }
+
+    #[test]
+    fn project_name_maps_git_worktree_paths_to_repo_name() {
+        use super::project_name_from_cwd;
+
+        assert_eq!(project_name_from_cwd("/Users/dev/wrk/urollup"), Some("urollup"));
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/wrk/urollup/.claude/worktrees/feature-a"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/wrk/urollup/.codex/worktrees/wt-1/crates/core"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/wrk/urollup/.git/worktrees/wt-2"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/wrk/urollup/.worktrees/experiment/sub"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd(r"C:\Users\dev\urollup\.claude\worktrees\win-wt\src"),
+            Some("urollup")
+        );
+        assert_eq!(project_name_from_cwd("/"), None);
+        assert_eq!(project_name_from_cwd(r"C:\"), None);
+        assert_eq!(project_name_from_cwd(""), None);
     }
 }

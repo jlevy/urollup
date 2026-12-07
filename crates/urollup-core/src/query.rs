@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use jiff::Timestamp;
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use serde::Serialize;
 
@@ -123,6 +125,108 @@ impl GroupBy {
     }
 }
 
+/// Half-open timestamp window `[since, until)` for `--since` and `--until` filtering (`uro-4u5a`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TimeWindow {
+    /// Inclusive lower bound.
+    pub since: Option<Timestamp>,
+    /// Exclusive upper bound.
+    pub until: Option<Timestamp>,
+}
+
+impl TimeWindow {
+    /// Whether either bound is active.
+    pub const fn is_active(self) -> bool {
+        self.since.is_some() || self.until.is_some()
+    }
+
+    /// Parses optional `--since` and `--until` CLI strings in `timezone` and validates that
+    /// `since < until` when both are provided.
+    ///
+    /// Full RFC 3339 instants (`YYYY-MM-DDTHH:MM:SSZ` / offset) define half-open bounds
+    /// `[since, until)`. Plain calendar dates (`YYYY-MM-DD`) interpret `--since` as local
+    /// midnight at the start of that date and `--until` as local midnight at the start of the
+    /// following date (inclusive local calendar date) in `timezone`.
+    pub fn parse(
+        since: Option<&str>,
+        until: Option<&str>,
+        timezone: &ResolvedTimeZone,
+    ) -> Result<Self, QueryError> {
+        let since_ts =
+            since.map(|raw| parse_time_bound("--since", raw, timezone, false)).transpose()?;
+        let until_ts =
+            until.map(|raw| parse_time_bound("--until", raw, timezone, true)).transpose()?;
+        if let (Some(s), Some(u)) = (since_ts, until_ts)
+            && s >= u
+        {
+            return Err(QueryError::InvalidTimeRange {
+                since: since.unwrap_or_default().to_owned(),
+                until: until.unwrap_or_default().to_owned(),
+            });
+        }
+        Ok(Self { since: since_ts, until: until_ts })
+    }
+
+    /// Whether a request timestamp falls inside this half-open window.
+    /// When the window is active, undated requests (`None`) are excluded.
+    pub fn contains(self, timestamp: Option<Timestamp>) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        let Some(ts) = timestamp else {
+            return false;
+        };
+        self.since.is_none_or(|since| ts >= since) && self.until.is_none_or(|until| ts < until)
+    }
+}
+
+fn parse_time_bound(
+    flag: &'static str,
+    raw: &str,
+    timezone: &ResolvedTimeZone,
+    is_until: bool,
+) -> Result<Timestamp, QueryError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(QueryError::InvalidTimeBound {
+            flag,
+            value: raw.to_owned(),
+            detail: "expected YYYY-MM-DD or RFC 3339 timestamp".to_owned(),
+        });
+    }
+    if trimmed.contains(['T', 't']) {
+        return trimmed.parse::<Timestamp>().map_err(|error| QueryError::InvalidTimeBound {
+            flag,
+            value: raw.to_owned(),
+            detail: error.to_string(),
+        });
+    }
+    let date = trimmed.parse::<Date>().map_err(|error| QueryError::InvalidTimeBound {
+        flag,
+        value: raw.to_owned(),
+        detail: error.to_string(),
+    })?;
+    let boundary_date = if is_until {
+        date.tomorrow().map_err(|error| QueryError::InvalidTimeBound {
+            flag,
+            value: raw.to_owned(),
+            detail: error.to_string(),
+        })?
+    } else {
+        date
+    };
+    let zoned = timezone
+        .zone
+        .to_ambiguous_zoned_datetime(boundary_date.at(0, 0, 0, 0))
+        .compatible()
+        .map_err(|error| QueryError::InvalidTimeBound {
+            flag,
+            value: raw.to_owned(),
+            detail: error.to_string(),
+        })?;
+    Ok(zoned.timestamp())
+}
+
 /// The selection and calendar policy recorded with every report.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct QueryMetadata {
@@ -134,6 +238,18 @@ pub struct QueryMetadata {
     pub scope: String,
     /// Normalized IANA timezone name.
     pub timezone: String,
+    /// Agent filter when `--agent` was specified; empty when every agent is included.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    /// Recorded `--since` bound when specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// Recorded `--until` bound when specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// Active half-open timestamp window `[since, until)`.
+    #[serde(skip)]
+    pub window: TimeWindow,
 }
 
 impl QueryMetadata {
@@ -153,7 +269,32 @@ impl QueryMetadata {
             }
             .to_owned(),
             timezone: timezone.name().to_owned(),
+            agents: Vec::new(),
+            since: None,
+            until: None,
+            window: TimeWindow::default(),
         }
+    }
+
+    /// Attaches an explicit agent filter to this query metadata.
+    #[must_use]
+    pub fn with_agents(mut self, agents: Vec<String>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    /// Attaches an explicit half-open time window and its user-supplied labels.
+    #[must_use]
+    pub fn with_time_window(
+        mut self,
+        since: Option<String>,
+        until: Option<String>,
+        window: TimeWindow,
+    ) -> Self {
+        self.since = since;
+        self.until = until;
+        self.window = window;
+        self
     }
 }
 
@@ -493,6 +634,10 @@ pub struct SessionRow {
     pub tokens: TokenCounts,
     /// List-price cost estimate for this session row.
     pub cost: CostSummary,
+    /// Calendar date, in the report timezone, of the row's earliest dated counted request.
+    /// `None` when none is dated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_date: Option<String>,
     /// Calendar date, in the report timezone, of the row's latest dated counted request:
     /// the last date `daily` would show for these requests. `None` when none is dated.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -534,7 +679,7 @@ pub struct SessionsDocument {
     /// List-price cost estimate and pricing coverage.
     pub pricing: PricingSummary,
     /// One unowned row per agent that has unowned requests, in agent order, then thread
-    /// rows in analytical-ID order.
+    /// rows ordered newest-last by `(last_date, thread)`.
     pub rows: Vec<SessionRow>,
     /// One diagnostic row per code relevant to the selection, in stable code order.
     pub diagnostics: Vec<DiagnosticSummary>,
@@ -567,4 +712,22 @@ pub enum QueryError {
     /// Pricing arithmetic overflowed.
     #[error(transparent)]
     Pricing(#[from] PricingError),
+    /// A `--since` or `--until` bound could not be parsed.
+    #[error("invalid {flag} value {value:?}: {detail}")]
+    InvalidTimeBound {
+        /// CLI flag name (`--since` or `--until`).
+        flag: &'static str,
+        /// Invalid user input.
+        value: String,
+        /// Reason parsing failed.
+        detail: String,
+    },
+    /// `--since` was not strictly before `--until`.
+    #[error("invalid time range: --since {since:?} must be earlier than --until {until:?}")]
+    InvalidTimeRange {
+        /// User `--since` input.
+        since: String,
+        /// User `--until` input.
+        until: String,
+    },
 }

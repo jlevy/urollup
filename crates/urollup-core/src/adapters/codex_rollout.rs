@@ -1349,8 +1349,8 @@ impl SourceDecoder {
                 project: payload
                     .cwd
                     .as_deref()
-                    .and_then(|cwd| Path::new(cwd).file_name())
-                    .map(|name| name.to_string_lossy().into_owned()),
+                    .and_then(super::project_name_from_cwd)
+                    .map(str::to_owned),
                 parent_thread_id: payload.parent_thread_id.map(Cow::into_owned),
                 forked_from_id: payload.forked_from_id.map(Cow::into_owned),
                 subagent_history_start_ordinal: payload.subagent_history_start_ordinal,

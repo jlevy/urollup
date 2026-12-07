@@ -52,21 +52,33 @@ REQUEST SIZES (inclusive input tokens)
 Count 6  p50 303  p90 551  p99 551  max 551
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 6 | 2,213 | 140 | 2,353 | $0.0030
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-------  --------  -----  ------  -----  -------
+unknown         6  2,213     140  2,353  $0.0030
+-------  --------  -----  ------  -----  -------
+TOTAL           6  2,213     140  2,353  $0.0030
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 6 | 2,213 | 140 | 2,353 | $0.0030
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-------  --------  -----  ------  -----  -------
+unknown         6  2,213     140  2,353  $0.0030
+-------  --------  -----  ------  -----  -------
+TOTAL           6  2,213     140  2,353  $0.0030
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-claude-haiku-4-5 | 3 | 1,108 | 85 | 1,193 | $0.0013
-claude-sonnet-4-5 | 3 | 1,105 | 55 | 1,160 | $0.0017
+VALUE              REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-----------------  --------  -----  ------  -----  -------
+claude-haiku-4-5          3  1,108      85  1,193  $0.0013
+claude-sonnet-4-5         3  1,105      55  1,160  $0.0017
+-----------------  --------  -----  ------  -----  -------
+TOTAL                     6  2,213     140  2,353  $0.0030
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-project | 6 | 2,213 | 140 | 2,353 | $0.0030
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-------  --------  -----  ------  -----  -------
+project         6  2,213     140  2,353  $0.0030
+-------  --------  -----  ------  -----  -------
+TOTAL           6  2,213     140  2,353  $0.0030
 ? 0
 ```
 
@@ -302,8 +314,11 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
-2026-09-01 | 6 | 13 | 1,350 | 850 | 140 | 2,353 | $0.0030
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL     COST
+----------  --------  --------  ----------  -----------  ------  -----  -------
+2026-09-01         6        13       1,350          850     140  2,353  $0.0030
+----------  --------  --------  ----------  -----------  ------  -----  -------
+TOTAL              6        13       1,350          850     140  2,353  $0.0030
 
 COST (list-price estimate)
 Estimate  $0.0030
@@ -396,10 +411,13 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-1jrcj9ma1ddd9v8447dhhbqx8h | claude | project | 3 | 1,105 | 55 | 1,160 | $0.0017
-thr-v1-3zw06f2nedcgvm2cdmfzvmd8ap | claude | project | 1 | 504 | 40 | 544 | $0.0008
-thr-v1-4xxb1qx9sn4bjzm8vmgtzak2tx | claude | project | 2 | 604 | 45 | 649 | $0.0005
+SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+-------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0001  claude  project  2026-09-01  2026-09-01         3   1,160  $0.0017
+thr-v1-3…d8ap  claude  project  2026-09-01  2026-09-01         1     544  $0.0008
+thr-v1-4…k2tx  claude  project  2026-09-01  2026-09-01         2     649  $0.0005
+-------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (3)                                                      6   2,353  $0.0030
 
 COST (list-price estimate)
 Estimate  $0.0030
@@ -481,6 +499,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -512,6 +531,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -543,6 +563,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -560,10 +581,13 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-1jrcj9ma1ddd9v8447dhhbqx8h | claude | project | 3 | 1,105 | 55 | 1,160 | $0.0017
-thr-v1-3zw06f2nedcgvm2cdmfzvmd8ap | claude | project | 1 | 504 | 40 | 544 | $0.0008
-thr-v1-4xxb1qx9sn4bjzm8vmgtzak2tx | claude | project | 2 | 604 | 45 | 649 | $0.0005
+SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
+-------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+00000000…0001  claude  project  2026-09-01  2026-09-01         3   1,160  $0.0017
+thr-v1-3…d8ap  claude  project  2026-09-01  2026-09-01         1     544  $0.0008
+thr-v1-4…k2tx  claude  project  2026-09-01  2026-09-01         2     649  $0.0005
+-------------  ------  -------  ----------  ----------  --------  ------  -------  ------
+TOTAL (3)                                                      6   2,353  $0.0030
 
 COST (list-price estimate)
 Estimate  $0.0030
@@ -645,6 +669,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -676,6 +701,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -707,6 +733,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false

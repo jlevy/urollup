@@ -53,20 +53,32 @@ REQUEST SIZES (inclusive input tokens)
 Count 2  p50 49,672  p90 900,774  p99 900,774  max 900,774
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 2 | 950,446 | 4,401 | 954,847 | -
+VALUE    REQUESTS    INPUT  OUTPUT    TOTAL  COST
+-------  --------  -------  ------  -------  ----
+unknown         2  950,446   4,401  954,847     -
+-------  --------  -------  ------  -------  ----
+TOTAL           2  950,446   4,401  954,847     -
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-xhigh | 2 | 950,446 | 4,401 | 954,847 | -
+VALUE  REQUESTS    INPUT  OUTPUT    TOTAL  COST
+-----  --------  -------  ------  -------  ----
+xhigh         2  950,446   4,401  954,847     -
+-----  --------  -------  ------  -------  ----
+TOTAL         2  950,446   4,401  954,847     -
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-claude-opus-5 | 2 | 950,446 | 4,401 | 954,847 | -
+VALUE          REQUESTS    INPUT  OUTPUT    TOTAL  COST
+-------------  --------  -------  ------  -------  ----
+claude-opus-5         2  950,446   4,401  954,847     -
+-------------  --------  -------  ------  -------  ----
+TOTAL                 2  950,446   4,401  954,847     -
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-project | 2 | 950,446 | 4,401 | 954,847 | -
+VALUE    REQUESTS    INPUT  OUTPUT    TOTAL  COST
+-------  --------  -------  ------  -------  ----
+project         2  950,446   4,401  954,847     -
+-------  --------  -------  ------  -------  ----
+TOTAL           2  950,446   4,401  954,847     -
 ? 0
 ```
 
@@ -274,8 +286,11 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
-2026-09-01 | 2 | 4 | 936,920 | 13,522 | 4,401 | 954,847 | -
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT    TOTAL  COST
+----------  --------  --------  ----------  -----------  ------  -------  ----
+2026-09-01         2         4     936,920       13,522   4,401  954,847     -
+----------  --------  --------  ----------  -----------  ------  -------  ----
+TOTAL              2         4     936,920       13,522   4,401  954,847     -
 
 COST (list-price estimate)
 Estimate  -
@@ -369,9 +384,12 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-0e4s65x8t7fxxeertq8bxabfm0 | claude | project | 1 | 900,774 | 4,218 | 904,992 | -
-thr-v1-6h6b9j6v2ytqbj5kyswsdhrkzd | claude | project | 1 | 49,672 | 183 | 49,855 | -
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS   TOKENS  COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  -------  ----  ------
+00000000…0001                claude  project  2026-09-01  2026-09-01         1  904,992     -
+00000000…0001/a0000000…0001  claude  project  2026-09-01  2026-09-01         1   49,855     -
+---------------------------  ------  -------  ----------  ----------  --------  -------  ----  ------
+TOTAL (2)                                                                    2  954,847     -
 
 COST (list-price estimate)
 Estimate  -
@@ -454,6 +472,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 904992,
         "complete": false
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -484,6 +503,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 49855,
         "complete": false
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -501,9 +521,12 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-0e4s65x8t7fxxeertq8bxabfm0 | claude | project | 1 | 900,774 | 4,218 | 904,992 | -
-thr-v1-6h6b9j6v2ytqbj5kyswsdhrkzd | claude | project | 1 | 49,672 | 183 | 49,855 | -
+SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS   TOKENS  COST  STATUS
+---------------------------  ------  -------  ----------  ----------  --------  -------  ----  ------
+00000000…0001                claude  project  2026-09-01  2026-09-01         1  904,992     -
+00000000…0001/a0000000…0001  claude  project  2026-09-01  2026-09-01         1   49,855     -
+---------------------------  ------  -------  ----------  ----------  --------  -------  ----  ------
+TOTAL (2)                                                                    2  954,847     -
 
 COST (list-price estimate)
 Estimate  -
@@ -586,6 +609,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 904992,
         "complete": false
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -616,6 +640,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 49855,
         "complete": false
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false

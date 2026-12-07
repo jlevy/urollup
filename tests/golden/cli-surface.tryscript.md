@@ -30,14 +30,14 @@ urollup 0.1.0
 
 ```console
 $ urollup --help
-Trustworthy token and usage rollups from Claude Code and Codex session logs
+Trustworthy token, cost and usage rollups from Claude Code, Codex and Antigravity session logs
 
 Usage: urollup [OPTIONS] <COMMAND>
 
 Commands:
-  report    Session report: totals, coverage, request sizes, separate breakdowns and diagnostics
-  daily     Calendar rollup by day
-  sessions  One row per session
+  report    Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
+  daily     Calendar rollup by day (default: --all)
+  sessions  One row per session (default: --all)
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -80,7 +80,10 @@ $ urollup daily --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
+DATE  REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL  COST
+----  --------  --------  ----------  -----------  ------  -----  ----
+
+No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check default log directories).
 
 COST (list-price estimate)
 Estimate  -
@@ -98,7 +101,10 @@ $ urollup sessions --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+SESSION  AGENT  PROJECT  FIRST  LAST  REQUESTS  TOKENS  COST  STATUS
+-------  -----  -------  -----  ----  --------  ------  ----  ------
+
+No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check default log directories).
 
 COST (list-price estimate)
 Estimate  -
@@ -118,26 +124,29 @@ own; it never combines dimensions.
 
 ```console
 $ urollup report -h
-Session report: totals, coverage, request sizes, separate breakdowns and diagnostics
+Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
 
 Usage: urollup report [OPTIONS]
 
 Options:
-      --color <COLOR>         Colorize human output: auto, always or never [default: auto] [possible values: auto, always, never]
-      --current               Select the session running this command from an exact agent environment signal
-      --no-progress           Disable the interactive progress indicator
-      --session <SELECTOR>    Select a native ID, analytical thr- ID, or transcript path; repeatable
-      --all                   Select every discovered session
-      --scope <SCOPE>         Include only selected threads or also their spawned subagent descendants [possible values: self, descendants]
-      --format <FORMAT>       Output as a terminal table or JSON document [default: table] [possible values: table, json]
-      --timezone <ZONE>       IANA timezone for calendar grouping; defaults to the system timezone
-      --group-by <DIMENSION>  One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: project, account, model, effort]
-      --source <PATH>         Add a source root or JSONL artifact; repeatable
-      --no-default-sources    Read only paths named by --source
-      --max-ram <SIZE>        Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
-      --max-rows <N>          Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
-      --require-priced        Exit with status 3 if any counted request or token lacks a matching list-price rate
-  -h, --help                  Print help (see more with '--help')
+      --color <COLOR>            Colorize human output: auto, always or never [default: auto] [possible values: auto, always, never]
+      --current                  Select the session running this command from an exact agent environment signal
+      --no-progress              Disable the interactive progress indicator
+      --session <SELECTOR>       Select a native ID, analytical thr- ID, or transcript path; repeatable
+      --all                      Select every discovered session
+      --scope <SCOPE>            Include only selected threads or also their spawned subagent descendants [possible values: self, descendants]
+      --format <FORMAT>          Output as a terminal table or JSON document [default: table] [possible values: table, json]
+      --timezone <ZONE>          IANA timezone for calendar grouping; defaults to the system timezone
+      --agent <AGENT>            Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
+      --since <DATE_OR_INSTANT>  Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
+      --until <DATE_OR_INSTANT>  Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
+      --group-by <DIMENSION>     One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: project, account, model, effort]
+      --source <PATH>            Add a source root or JSONL artifact; repeatable
+      --no-default-sources       Read only paths named by --source
+      --max-ram <SIZE>           Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
+      --max-rows <N>             Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
+      --require-priced           Exit with status 3 if any counted request or token lacks a matching list-price rate
+  -h, --help                     Print help (see more with '--help')
 ? 0
 ```
 
@@ -180,14 +189,14 @@ A bare invocation is a usage error too: it prints help on stderr, not stdout.
 
 ```console
 $ urollup
-! Trustworthy token and usage rollups from Claude Code and Codex session logs
+! Trustworthy token, cost and usage rollups from Claude Code, Codex and Antigravity session logs
 !
 ! Usage: urollup [OPTIONS] <COMMAND>
 !
 ! Commands:
-!   report    Session report: totals, coverage, request sizes, separate breakdowns and diagnostics
-!   daily     Calendar rollup by day
-!   sessions  One row per session
+!   report    Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
+!   daily     Calendar rollup by day (default: --all)
+!   sessions  One row per session (default: --all)
 !   help      Print this message or the help of the given subcommand(s)
 !
 ! Options:

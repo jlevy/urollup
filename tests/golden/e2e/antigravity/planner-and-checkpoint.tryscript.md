@@ -53,21 +53,33 @@ REQUEST SIZES (inclusive input tokens)
 Count 2  p50 9,200  p90 9,700  p99 9,700  max 9,700
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 2 | 18,900 | 750 | 19,650 | -
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL  COST
+-------  --------  ------  ------  ------  ----
+unknown         2  18,900     750  19,650     -
+-------  --------  ------  ------  ------  ----
+TOTAL           2  18,900     750  19,650     -
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 2 | 18,900 | 750 | 19,650 | -
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL  COST
+-------  --------  ------  ------  ------  ----
+unknown         2  18,900     750  19,650     -
+-------  --------  ------  ------  ------  ----
+TOTAL           2  18,900     750  19,650     -
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-gemini-4-neon-high | 1 | 9,200 | 300 | 9,500 | -
-unknown | 1 | 9,700 | 450 | 10,150 | -
+VALUE               REQUESTS   INPUT  OUTPUT   TOTAL  COST
+------------------  --------  ------  ------  ------  ----
+gemini-4-neon-high         1   9,200     300   9,500     -
+unknown                    1   9,700     450  10,150     -
+------------------  --------  ------  ------  ------  ----
+TOTAL                      2  18,900     750  19,650     -
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 2 | 18,900 | 750 | 19,650 | -
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL  COST
+-------  --------  ------  ------  ------  ----
+unknown         2  18,900     750  19,650     -
+-------  --------  ------  ------  ------  ----
+TOTAL           2  18,900     750  19,650     -
 ? 0
 ```
 
@@ -277,8 +289,11 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
-2026-11-15 | 2 | 1,700 | 17,200 | - | 750 | 19,650 | -
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL  COST
+----------  --------  --------  ----------  -----------  ------  ------  ----
+2026-11-15         2     1,700      17,200            -     750  19,650     -
+----------  --------  --------  ----------  -----------  ------  ------  ----
+TOTAL              2     1,700      17,200            -     750  19,650     -
 
 COST (list-price estimate)
 Estimate  -
@@ -369,8 +384,11 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-4fqmzrxr24450d10g95hf43s2w | antigravity | unknown | 2 | 18,900 | 750 | 19,650 | -
+SESSION        AGENT        PROJECT  FIRST       LAST        REQUESTS  TOKENS  COST  STATUS
+-------------  -----------  -------  ----------  ----------  --------  ------  ----  ------
+00000000…0001  antigravity  unknown  2026-11-15  2026-11-15         2  19,650     -
+-------------  -----------  -------  ----------  ----------  --------  ------  ----  ------
+TOTAL (1)                                                           2  19,650     -
 
 COST (list-price estimate)
 Estimate  -
@@ -449,6 +467,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 19650,
         "complete": false
       },
+      "first_date": "2026-11-15",
       "last_date": "2026-11-15",
       "undated_requests": 0,
       "partial": false
@@ -466,8 +485,11 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-4fqmzrxr24450d10g95hf43s2w | antigravity | unknown | 2 | 18,900 | 750 | 19,650 | -
+SESSION        AGENT        PROJECT  FIRST       LAST        REQUESTS  TOKENS  COST  STATUS
+-------------  -----------  -------  ----------  ----------  --------  ------  ----  ------
+00000000…0001  antigravity  unknown  2026-11-15  2026-11-15         2  19,650     -
+-------------  -----------  -------  ----------  ----------  --------  ------  ----  ------
+TOTAL (1)                                                           2  19,650     -
 
 COST (list-price estimate)
 Estimate  -
@@ -546,6 +568,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 19650,
         "complete": false
       },
+      "first_date": "2026-11-15",
       "last_date": "2026-11-15",
       "undated_requests": 0,
       "partial": false

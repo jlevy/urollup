@@ -52,21 +52,33 @@ REQUEST SIZES (inclusive input tokens)
 Count 2  p50 8,103  p90 398,102  p99 398,102  max 398,102
 
 ACCOUNT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 2 | 406,205 | 7,770 | 413,975 | $1.1497
+VALUE    REQUESTS    INPUT  OUTPUT    TOTAL     COST
+-------  --------  -------  ------  -------  -------
+unknown         2  406,205   7,770  413,975  $1.1497
+-------  --------  -------  ------  -------  -------
+TOTAL           2  406,205   7,770  413,975  $1.1497
 
 EFFORT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-unknown | 2 | 406,205 | 7,770 | 413,975 | $1.1497
+VALUE    REQUESTS    INPUT  OUTPUT    TOTAL     COST
+-------  --------  -------  ------  -------  -------
+unknown         2  406,205   7,770  413,975  $1.1497
+-------  --------  -------  ------  -------  -------
+TOTAL           2  406,205   7,770  413,975  $1.1497
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-claude-opus-4-5 | 1 | 150,000 | 7,200 | 157,200 | $0.93
-claude-sonnet-4-5 | 2 | 256,205 | 570 | 256,775 | $0.2197
+VALUE              REQUESTS    INPUT  OUTPUT    TOTAL     COST
+-----------------  --------  -------  ------  -------  -------
+claude-opus-4-5           1  150,000   7,200  157,200    $0.93
+claude-sonnet-4-5         2  256,205     570  256,775  $0.2197
+-----------------  --------  -------  ------  -------  -------
+TOTAL                     -  406,205   7,770  413,975  $1.1497
 
 PROJECT BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-project | 2 | 406,205 | 7,770 | 413,975 | $1.1497
+VALUE    REQUESTS    INPUT  OUTPUT    TOTAL     COST
+-------  --------  -------  ------  -------  -------
+project         2  406,205   7,770  413,975  $1.1497
+-------  --------  -------  ------  -------  -------
+TOTAL           2  406,205   7,770  413,975  $1.1497
 ? 0
 ```
 
@@ -305,8 +317,11 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
-2026-09-01 | 2 | 150,005 | 248,100 | 8,100 | 7,770 | 413,975 | $1.1497
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT    TOTAL     COST
+----------  --------  --------  ----------  -----------  ------  -------  -------
+2026-09-01         2   150,005     248,100        8,100   7,770  413,975  $1.1497
+----------  --------  --------  ----------  -----------  ------  -------  -------
+TOTAL              2   150,005     248,100        8,100   7,770  413,975  $1.1497
 
 COST (list-price estimate)
 Estimate  $1.1497
@@ -400,8 +415,11 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-7cgdxjpjx6dsmaqqxsvzhqwnab | claude | project | 2 | 406,205 | 7,770 | 413,975 | $1.1497
+SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS   TOKENS     COST  STATUS
+-------------  ------  -------  ----------  ----------  --------  -------  -------  ------
+00000000…0001  claude  project  2026-09-01  2026-09-01         2  413,975  $1.1497
+-------------  ------  -------  ----------  ----------  --------  -------  -------  ------
+TOTAL (1)                                                      2  413,975  $1.1497
 
 COST (list-price estimate)
 Estimate  $1.1497
@@ -484,6 +502,7 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
@@ -501,8 +520,11 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
-thr-v1-7cgdxjpjx6dsmaqqxsvzhqwnab | claude | project | 2 | 406,205 | 7,770 | 413,975 | $1.1497
+SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS   TOKENS     COST  STATUS
+-------------  ------  -------  ----------  ----------  --------  -------  -------  ------
+00000000…0001  claude  project  2026-09-01  2026-09-01         2  413,975  $1.1497
+-------------  ------  -------  ----------  ----------  --------  -------  -------  ------
+TOTAL (1)                                                      2  413,975  $1.1497
 
 COST (list-price estimate)
 Estimate  $1.1497
@@ -585,6 +607,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
