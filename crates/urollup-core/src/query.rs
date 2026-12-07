@@ -194,7 +194,7 @@ fn parse_time_bound(
             detail: "expected YYYY-MM-DD or RFC 3339 timestamp".to_owned(),
         });
     }
-    if trimmed.contains(['T', 't']) {
+    if trimmed.contains(['T', 't', ' ']) {
         return trimmed.parse::<Timestamp>().map_err(|error| QueryError::InvalidTimeBound {
             flag,
             value: raw.to_owned(),
@@ -283,7 +283,7 @@ impl QueryMetadata {
         self
     }
 
-    /// Attaches an explicit half-open time window and its user-supplied labels.
+    /// Attaches an explicit half-open time window and its trimmed user-supplied labels.
     #[must_use]
     pub fn with_time_window(
         mut self,
@@ -291,8 +291,8 @@ impl QueryMetadata {
         until: Option<String>,
         window: TimeWindow,
     ) -> Self {
-        self.since = since;
-        self.until = until;
+        self.since = since.map(|value| value.trim().to_owned());
+        self.until = until.map(|value| value.trim().to_owned());
         self.window = window;
         self
     }

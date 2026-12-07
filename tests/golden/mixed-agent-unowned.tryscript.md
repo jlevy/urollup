@@ -75,10 +75,10 @@ SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COS
 -------------  ------  -------  ----------  ----------  --------  ------  -------  ------
 unowned        claude  -        2026-09-05  2026-09-05         1   2,310  $0.0026
 unowned        codex   -        2026-09-05  2026-09-05         1  12,600  $0.0152
-00000000…0002  claude  project  2026-09-05  2026-09-05         1     555  $0.0008
+00000000…0001  claude  project  2026-09-05  2026-09-05         1   1,170  $0.0015
 019f0000…0001  codex   project  2026-09-05  2026-09-05         1   8,400  $0.0102
 019f0000…0002  codex   project  2026-09-05  2026-09-05         1   5,300  $0.0067
-00000000…0001  claude  project  2026-09-05  2026-09-05         1   1,170  $0.0015
+00000000…0002  claude  project  2026-09-05  2026-09-05         1     555  $0.0008
 -------------  ------  -------  ----------  ----------  --------  ------  -------  ------
 TOTAL (6)                                                      6  30,335  $0.0369
 
@@ -202,8 +202,8 @@ $ urollup sessions --all --format json --timezone UTC
       "partial": false
     },
     {
-      "thread": "thr-v1-1ctftnp1tgm3qwb85vbdshjahb",
-      "session": "00000000-0000-4000-8000-001700000002",
+      "thread": "thr-v1-552thqtbre5b2fbhx3xrwcvz1e",
+      "session": "00000000-0000-4000-8000-001700000001",
       "agent": "claude",
       "project": "project",
       "requests": {
@@ -212,19 +212,19 @@ $ urollup sessions --all --format json --timezone UTC
         "unknown": 0
       },
       "tokens": {
-        "uncached_input": 15,
-        "cache_read": 500,
-        "cache_write": 0,
-        "cache_write_5m": 0,
+        "uncached_input": 20,
+        "cache_read": 1000,
+        "cache_write": 100,
+        "cache_write_5m": 100,
         "cache_write_1h": 0,
-        "output": 40,
-        "total": 555
+        "output": 50,
+        "total": 1170
       },
       "cost": {
         "known_amounts": {
-          "USD": "0.000795"
+          "USD": "0.001485"
         },
-        "priced_tokens": 555,
+        "priced_tokens": 1170,
         "unpriced_tokens": 0,
         "complete": true
       },
@@ -298,8 +298,8 @@ $ urollup sessions --all --format json --timezone UTC
       "partial": false
     },
     {
-      "thread": "thr-v1-552thqtbre5b2fbhx3xrwcvz1e",
-      "session": "00000000-0000-4000-8000-001700000001",
+      "thread": "thr-v1-1ctftnp1tgm3qwb85vbdshjahb",
+      "session": "00000000-0000-4000-8000-001700000002",
       "agent": "claude",
       "project": "project",
       "requests": {
@@ -308,19 +308,19 @@ $ urollup sessions --all --format json --timezone UTC
         "unknown": 0
       },
       "tokens": {
-        "uncached_input": 20,
-        "cache_read": 1000,
-        "cache_write": 100,
-        "cache_write_5m": 100,
+        "uncached_input": 15,
+        "cache_read": 500,
+        "cache_write": 0,
+        "cache_write_5m": 0,
         "cache_write_1h": 0,
-        "output": 50,
-        "total": 1170
+        "output": 40,
+        "total": 555
       },
       "cost": {
         "known_amounts": {
-          "USD": "0.001485"
+          "USD": "0.000795"
         },
-        "priced_tokens": 1170,
+        "priced_tokens": 555,
         "unpriced_tokens": 0,
         "complete": true
       },
@@ -535,8 +535,8 @@ Selection session  Scope descendants  Timezone UTC
 SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
 -------------  ------  -------  ----------  ----------  --------  ------  -------  ------
 unowned        claude  -        2026-09-05  2026-09-05         1   2,310  $0.0026
-00000000…0002  claude  project  2026-09-05  2026-09-05         1     555  $0.0008
 00000000…0001  claude  project  2026-09-05  2026-09-05         1   1,170  $0.0015
+00000000…0002  claude  project  2026-09-05  2026-09-05         1     555  $0.0008
 -------------  ------  -------  ----------  ----------  --------  ------  -------  ------
 TOTAL (3)                                                      3   4,035  $0.0049
 

@@ -121,12 +121,18 @@ fn write_table_rule(output: &mut String, widths: &[usize]) {
     output.push('\n');
 }
 
+/// Truncates a label to at most `max_chars` Unicode scalar values, replacing ASCII
+/// control characters (`\n`, `\r`, `\t`, etc.) with spaces so corrupted log values cannot
+/// break table row layout. Column widths measure scalar values (`chars().count()`); wide
+/// East Asian / emoji terminal display-width alignment is deferred until a width crate is
+/// reviewed under `SUPPLY-CHAIN-SECURITY.md`.
 fn truncate_label(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
+    let sanitized: String = text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+    let count = sanitized.chars().count();
     if count <= max_chars || max_chars <= 1 {
-        return text.to_owned();
+        return sanitized;
     }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
+    let mut out: String = sanitized.chars().take(max_chars - 1).collect();
     out.push('…');
     out
 }
@@ -450,6 +456,8 @@ fn write_empty_hint(output: &mut String, query: &urollup_core::query::QueryMetad
     if query.since.is_some() || query.until.is_some() || !query.agents.is_empty() {
         let _ =
             writeln!(output, "No matching sessions or requests found for the requested filter.");
+    } else if query.selection != "all" {
+        let _ = writeln!(output, "No counted requests found in the selected session(s).");
     } else {
         let _ = writeln!(
             output,
@@ -776,5 +784,19 @@ mod tests {
             "00000000…0002  claude  project  2026-09-04  2026-09-05         1       5     -"
         ));
         assert!(table.contains("TOTAL (3)"));
+    }
+
+    #[test]
+    fn empty_hint_distinguishes_selected_session_and_truncation_sanitizes_control_chars() {
+        let timezone = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let mut out = String::new();
+        super::write_empty_hint(
+            &mut out,
+            &QueryMetadata::new("report", "session", Scope::Descendants, &timezone),
+        );
+        assert!(out.contains("No counted requests found in the selected session(s)."));
+        assert!(!out.contains("No Claude Code"));
+
+        assert_eq!(super::truncate_label("bad\nname\twith\rctrl", 40), "bad name with ctrl");
     }
 }

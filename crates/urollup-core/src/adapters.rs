@@ -29,33 +29,62 @@ pub mod claude_project;
 pub mod codex_rollout;
 pub mod discovery;
 
+fn is_windows_drive(segment: &str) -> bool {
+    matches!(segment.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':'])
+}
+
+fn is_home_prefix(prefix: &[&str]) -> bool {
+    match prefix {
+        ["Users" | "home", _] | ["root"] => true,
+        [drive, "Users", _] if is_windows_drive(drive) => true,
+        _ => false,
+    }
+}
+
 /// Derives a logical project name from a recorded working directory path without touching
 /// the local filesystem (`uro-f5ss`).
 ///
 /// Recognizes nested git worktree directories (`<repo>/.claude/worktrees/<name>`,
 /// `<repo>/.codex/worktrees/<name>`, `<repo>/.git/worktrees/<name>`, and
-/// `<repo>/.worktrees/<name>`) and returns `<repo>` rather than the worktree leaf name,
-/// keeping the thread's recorded `cwd` untouched.
+/// `<repo>/.worktrees/<name>`) as well as Codex's standard
+/// `$CODEX_HOME/worktrees/<id>/<repo>` layout under a user home directory, returning
+/// `<repo>` while keeping the thread's recorded `cwd` untouched.
 pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
-    let segments: Vec<&str> = cwd
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
-        .collect();
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in cwd.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|last| !is_windows_drive(last)) {
+                    segments.pop();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
     for index in 1..segments.len() {
         let seg = segments[index];
+        if seg == ".codex"
+            && segments.get(index + 1) == Some(&"worktrees")
+            && is_home_prefix(&segments[..index])
+            && let Some(&repo) = segments.get(index + 3)
+            && !is_windows_drive(repo)
+        {
+            return Some(repo);
+        }
         let is_two_part_worktree = matches!(seg, ".claude" | ".codex" | ".git")
             && segments.get(index + 1) == Some(&"worktrees")
             && index + 2 < segments.len();
         let is_one_part_worktree = seg == ".worktrees" && index + 1 < segments.len();
         if is_two_part_worktree || is_one_part_worktree {
             let repo = segments[index - 1];
-            if !repo.ends_with(':') {
+            if !is_windows_drive(repo) {
                 return Some(repo);
             }
         }
     }
     let last = *segments.last()?;
-    (!last.ends_with(':')).then_some(last)
+    (!is_windows_drive(last)).then_some(last)
 }
 
 /// The normalized result of ingesting one or more roots of one dialect.
@@ -802,8 +831,30 @@ mod tests {
             project_name_from_cwd(r"C:\Users\dev\urollup\.claude\worktrees\win-wt\src"),
             Some("urollup")
         );
+        // A3: Codex's standard $CODEX_HOME/worktrees/<id>/<repo> layout under a home directory.
+        assert_eq!(
+            project_name_from_cwd("/Users/alice/.codex/worktrees/8f3a/urollup"),
+            Some("urollup")
+        );
+        assert_eq!(
+            project_name_from_cwd("/home/alice/.codex/worktrees/8f3a/urollup/crates/core"),
+            Some("urollup")
+        );
+        assert_eq!(project_name_from_cwd("/root/.codex/worktrees/8f3a/urollup"), Some("urollup"));
+        assert_eq!(
+            project_name_from_cwd(r"C:\Users\alice\.codex\worktrees\8f3a\urollup\src"),
+            Some("urollup")
+        );
+        // A4: Normalize `..` segments and accept POSIX basenames containing `:`.
+        assert_eq!(project_name_from_cwd("/Users/dev/urollup/sub/.."), Some("urollup"));
+        assert_eq!(
+            project_name_from_cwd("/Users/dev/urollup/sub/../.claude/worktrees/wt"),
+            Some("urollup")
+        );
+        assert_eq!(project_name_from_cwd("/work/proj:"), Some("proj:"));
         assert_eq!(project_name_from_cwd("/"), None);
         assert_eq!(project_name_from_cwd(r"C:\"), None);
+        assert_eq!(project_name_from_cwd(r"C:\.."), None);
         assert_eq!(project_name_from_cwd(""), None);
     }
 }

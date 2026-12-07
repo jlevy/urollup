@@ -118,6 +118,14 @@ pub struct LedgerTotals {
 
 /// Computes grand totals.
 pub fn ledger_totals(ledger: &Ledger) -> Result<LedgerTotals, TokenOverflow> {
+    ledger_totals_filtered(ledger, |_| true)
+}
+
+/// Computes grand totals restricted to requests matching `include`.
+pub fn ledger_totals_filtered(
+    ledger: &Ledger,
+    include: impl Fn(&Request) -> bool,
+) -> Result<LedgerTotals, TokenOverflow> {
     let mut totals = LedgerTotals {
         total: UsageTotals::default(),
         owned: UsageTotals::default(),
@@ -127,7 +135,7 @@ pub fn ledger_totals(ledger: &Ledger) -> Result<LedgerTotals, TokenOverflow> {
         copy_only: UsageTotals::default(),
         completeness: Completeness::Complete,
     };
-    for request in ledger.requests.values() {
+    for request in ledger.requests.values().filter(|request| include(request)) {
         match request.counting {
             Counting::Counted => {
                 totals.total.add(request)?;
@@ -179,6 +187,16 @@ pub fn selection_totals(
     ledger: &Ledger,
     threads: &BTreeSet<AnalyticalId>,
 ) -> Result<SelectionTotals, TokenOverflow> {
+    selection_totals_filtered(ledger, threads, |_| true)
+}
+
+/// Computes totals for the requests a thread selection counts, restricted to requests
+/// matching `include`.
+pub fn selection_totals_filtered(
+    ledger: &Ledger,
+    threads: &BTreeSet<AnalyticalId>,
+    include: impl Fn(&Request) -> bool,
+) -> Result<SelectionTotals, TokenOverflow> {
     let mut totals = SelectionTotals {
         counted: UsageTotals::default(),
         owned: UsageTotals::default(),
@@ -189,7 +207,7 @@ pub fn selection_totals(
         completeness: Completeness::Complete,
     };
     let mut reasons = BTreeSet::new();
-    for request in ledger.requests.values() {
+    for request in ledger.requests.values().filter(|request| include(request)) {
         if matches!(request.ownership, Ownership::Unknown) && request.counting == Counting::Counted
         {
             totals.unknown_owner_excluded.add(request)?;

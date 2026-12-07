@@ -386,8 +386,8 @@ Selection all  Scope self  Timezone UTC
 
 SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
 ---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0001/aaside_q…0001  claude  project  2026-09-01  2026-09-01         1     735  $0.0007
 00000000…0001                claude  project  2026-09-01  2026-09-01         2  36,987  $0.0135
+00000000…0001/aaside_q…0001  claude  project  2026-09-01  2026-09-01         1     735  $0.0007
 ---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
 TOTAL (2)                                                                    3  37,722  $0.0142
 
@@ -445,38 +445,6 @@ $ urollup sessions --all --format json --timezone UTC
   },
   "rows": [
     {
-      "thread": "thr-v1-01xc4q47fw48wvrq96dg7ste2f",
-      "session": "00000000-0000-4000-8000-000400000001/aaside_question-0000000000040001",
-      "agent": "claude",
-      "project": "project",
-      "requests": {
-        "owned": 1,
-        "ambiguous": 0,
-        "unknown": 0
-      },
-      "tokens": {
-        "uncached_input": 5,
-        "cache_read": 700,
-        "cache_write": 0,
-        "cache_write_5m": 0,
-        "cache_write_1h": 0,
-        "output": 30,
-        "total": 735
-      },
-      "cost": {
-        "known_amounts": {
-          "USD": "0.000675"
-        },
-        "priced_tokens": 735,
-        "unpriced_tokens": 0,
-        "complete": true
-      },
-      "first_date": "2026-09-01",
-      "last_date": "2026-09-01",
-      "undated_requests": 0,
-      "partial": false
-    },
-    {
       "thread": "thr-v1-50ahyfdthb1cyyaa81sg3q9st6",
       "session": "00000000-0000-4000-8000-000400000001",
       "agent": "claude",
@@ -507,6 +475,38 @@ $ urollup sessions --all --format json --timezone UTC
       "last_date": "2026-09-01",
       "undated_requests": 0,
       "partial": false
+    },
+    {
+      "thread": "thr-v1-01xc4q47fw48wvrq96dg7ste2f",
+      "session": "00000000-0000-4000-8000-000400000001/aaside_question-0000000000040001",
+      "agent": "claude",
+      "project": "project",
+      "requests": {
+        "owned": 1,
+        "ambiguous": 0,
+        "unknown": 0
+      },
+      "tokens": {
+        "uncached_input": 5,
+        "cache_read": 700,
+        "cache_write": 0,
+        "cache_write_5m": 0,
+        "cache_write_1h": 0,
+        "output": 30,
+        "total": 735
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.000675"
+        },
+        "priced_tokens": 735,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-01",
+      "last_date": "2026-09-01",
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": []
@@ -523,8 +523,8 @@ Selection all  Scope self  Timezone UTC
 
 SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
 ---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0001/aaside_q…0001  claude  project  2026-09-01  2026-09-01         1     735  $0.0007
 00000000…0001                claude  project  2026-09-01  2026-09-01         2  36,987  $0.0135
+00000000…0001/aaside_q…0001  claude  project  2026-09-01  2026-09-01         1     735  $0.0007
 ---------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
 TOTAL (2)                                                                    3  37,722  $0.0142
 
@@ -582,38 +582,6 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
   },
   "rows": [
     {
-      "thread": "thr-v1-01xc4q47fw48wvrq96dg7ste2f",
-      "session": "00000000-0000-4000-8000-000400000001/aaside_question-0000000000040001",
-      "agent": "claude",
-      "project": "project",
-      "requests": {
-        "owned": 1,
-        "ambiguous": 0,
-        "unknown": 0
-      },
-      "tokens": {
-        "uncached_input": 5,
-        "cache_read": 700,
-        "cache_write": 0,
-        "cache_write_5m": 0,
-        "cache_write_1h": 0,
-        "output": 30,
-        "total": 735
-      },
-      "cost": {
-        "known_amounts": {
-          "USD": "0.000675"
-        },
-        "priced_tokens": 735,
-        "unpriced_tokens": 0,
-        "complete": true
-      },
-      "first_date": "2026-09-01",
-      "last_date": "2026-09-01",
-      "undated_requests": 0,
-      "partial": false
-    },
-    {
       "thread": "thr-v1-50ahyfdthb1cyyaa81sg3q9st6",
       "session": "00000000-0000-4000-8000-000400000001",
       "agent": "claude",
@@ -637,6 +605,38 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
           "USD": "0.0134775"
         },
         "priced_tokens": 36987,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-01",
+      "last_date": "2026-09-01",
+      "undated_requests": 0,
+      "partial": false
+    },
+    {
+      "thread": "thr-v1-01xc4q47fw48wvrq96dg7ste2f",
+      "session": "00000000-0000-4000-8000-000400000001/aaside_question-0000000000040001",
+      "agent": "claude",
+      "project": "project",
+      "requests": {
+        "owned": 1,
+        "ambiguous": 0,
+        "unknown": 0
+      },
+      "tokens": {
+        "uncached_input": 5,
+        "cache_read": 700,
+        "cache_write": 0,
+        "cache_write_5m": 0,
+        "cache_write_1h": 0,
+        "output": 30,
+        "total": 735
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.000675"
+        },
+        "priced_tokens": 735,
         "unpriced_tokens": 0,
         "complete": true
       },

@@ -1390,19 +1390,33 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
         || (!explicit_selection && args.sources.is_empty() && !command.defaults_to_all());
     let wants_all = args.all
         || (!explicit_selection && (command.defaults_to_all() || !args.sources.is_empty()));
-    let current = wants_current
-        .then(|| CurrentEnvironment::from_process().detect(&BTreeSet::new()))
-        .transpose()
-        .map_err(|error| Failure::selection(&error))?;
-    if let Some(detected) = &current
-        && !allowed_agents.is_empty()
-        && !allowed_agents.contains(&detected.agent)
-    {
-        return Err(Failure::usage(format!(
-            "current session is from {}, which is excluded by --agent",
-            detected.agent.token()
-        )));
-    }
+    let current = if wants_current {
+        let env = CurrentEnvironment::from_process();
+        match env.detect(&allowed_agents) {
+            Ok(detected) => Some(detected),
+            Err(SelectionError::CurrentNotDetected) if !allowed_agents.is_empty() => {
+                match env.detect(&BTreeSet::new()) {
+                    Ok(detected) => {
+                        return Err(Failure::usage(format!(
+                            "current session is from {}, which is excluded by --agent",
+                            detected.agent.token()
+                        )));
+                    }
+                    Err(SelectionError::AmbiguousCurrent(agents)) => {
+                        let names: Vec<_> = agents.iter().map(|agent| agent.token()).collect();
+                        return Err(Failure::usage(format!(
+                            "current session signals are from {}, which are excluded by --agent",
+                            names.join(", ")
+                        )));
+                    }
+                    Err(other) => return Err(Failure::selection(&other)),
+                }
+            }
+            Err(error) => return Err(Failure::selection(&error)),
+        }
+    } else {
+        None
+    };
     let scope = args.scope.map_or_else(
         || {
             if wants_current || !args.sessions.is_empty() {

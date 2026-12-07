@@ -27,11 +27,15 @@ target/release/urollup daily --all --format json --timezone America/Los_Angeles
 target/release/urollup sessions --all --format json --timezone America/Los_Angeles
 ```
 
-Each `sessions` JSON row also has `last_date`, the date in the chosen timezone of its
-latest counted request with a timestamp, and `undated_requests`, its counted requests
-without one. `daily` buckets requests by the same rule.
-A row with no dated request omits `last_date`. A session with a `last_date` before today
-and no undated requests had no counted owned usage today.
+Each `sessions` JSON row also has `first_date` and `last_date`, the earliest and latest
+dates in the chosen timezone of its counted requests with timestamps, and
+`undated_requests`, its counted requests without one.
+`daily` buckets requests by the same rule.
+Use `--since` and `--until` (inclusive local `YYYY-MM-DD` dates in the report timezone,
+or half-open RFC 3339 timestamps) to restrict `report`, `daily` and `sessions` to a time
+window, and `--agent claude|codex|antigravity` to filter by agent.
+A row with no dated request omits `first_date` and `last_date`. A session with a
+`last_date` before today and no undated requests had no counted owned usage today.
 A request that two sessions both prove they own is ambiguous: it is counted on its
 agent’s unowned row (`thread: null`) and dates neither session, so a whole-history row
 can differ from a `--session` run, which reads only the selected session’s file family.
@@ -88,7 +92,7 @@ diagnostic detail; keep it local unless you have reviewed it for the intended re
 | Token totals and model breakdown | Available in `report` | Joint dimensions and metric coverage |
 | Daily totals | Available in the selected timezone | Group by day together with agent/provider/model |
 | Weeks and months | No native command yet; daily token sums can be rebucketed externally | Native calendar queries and explicit week start |
-| Claude versus Codex | Session rows identify agent; explicit roots can isolate one agent | First-class agent filter/grouping |
+| Claude, Codex and Antigravity | Session rows identify agent; `--agent` filters discovery and reports | First-class agent grouping across joint dimensions |
 | Provider and account | Provider grouping absent; `report --group-by account` is accepted, but every row is `unknown` because no adapter records an account | Recorded or explicitly mapped provider basis; unknown account retained |
 | Cache-read and cache-write tokens | Available; `report` also exposes cache-read/write request counts and known/unknown cache coverage (`cache`) | Per-dimension cache breakdowns |
 | Tool calls and usage durations | Not exposed by current reports | Native evidence, tool counts and separate time measures |
@@ -112,8 +116,10 @@ JSON output uses these token fields and omits a field that no counted request re
 | `provider_only` | Provider-specific additive tokens; the Claude and Codex adapters report none |
 | `total` | Sum of the disjoint categories: uncached input, cache reads, the three write lifetimes, output and `provider_only`; `cache_write` and `reasoning` are already inside it |
 
-Tables show at most one cache-write total, and the `sessions` table folds every input
-category into one column; the write lifetimes appear only in JSON.
+Tables show at most one cache-write total: `report` breakdowns fold input categories
+into an `INPUT` column, `daily` breaks out `UNCACHED`, `CACHE READ`, `CACHE WRITE` and
+`OUTPUT`, and `sessions` shows `FIRST`, `LAST`, `REQUESTS`, `TOKENS`, `COST` and
+`STATUS`; the write lifetimes appear only in JSON.
 
 Claude input counters exclude cache reads and writes.
 Codex input counters are read as including cache reads and cache writes, an inference

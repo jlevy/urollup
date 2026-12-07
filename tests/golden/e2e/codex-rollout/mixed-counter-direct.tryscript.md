@@ -439,8 +439,8 @@ Selection all  Scope self  Timezone UTC
 
 SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS   TOKENS     COST  STATUS
 -------------  -----  -------  ----------  ----------  --------  -------  -------  ------
-019f0000…0001  codex  project  2026-09-18  2026-09-18         5  115,500  $0.0974
 019f0000…0002  codex  project  2026-09-18  2026-09-18         2   24,200  $0.0889
+019f0000…0001  codex  project  2026-09-18  2026-09-18         5  115,500  $0.0974
 -------------  -----  -------  ----------  ----------  --------  -------  -------  ------
 TOTAL (2)                                                     7  139,700  $0.1863
 
@@ -498,38 +498,6 @@ $ urollup sessions --all --format json --timezone UTC
   },
   "rows": [
     {
-      "thread": "thr-v1-262jyyetjxsmg2wc05d3txhh68",
-      "session": "019f0000-0000-7000-8000-001700000001",
-      "agent": "codex",
-      "project": "project",
-      "requests": {
-        "owned": 5,
-        "ambiguous": 0,
-        "unknown": 0
-      },
-      "tokens": {
-        "uncached_input": 21000,
-        "cache_read": 90000,
-        "cache_write": 0,
-        "cache_write_unspecified": 0,
-        "output": 4500,
-        "reasoning": 1450,
-        "total": 115500
-      },
-      "cost": {
-        "known_amounts": {
-          "USD": "0.0974"
-        },
-        "priced_tokens": 115500,
-        "unpriced_tokens": 0,
-        "complete": true
-      },
-      "first_date": "2026-09-18",
-      "last_date": "2026-09-18",
-      "undated_requests": 0,
-      "partial": false
-    },
-    {
       "thread": "thr-v1-4bs081r5c7z8t920qtmrps06f0",
       "session": "019f0000-0000-7000-8000-001700000002",
       "agent": "codex",
@@ -560,6 +528,38 @@ $ urollup sessions --all --format json --timezone UTC
       "last_date": "2026-09-18",
       "undated_requests": 0,
       "partial": false
+    },
+    {
+      "thread": "thr-v1-262jyyetjxsmg2wc05d3txhh68",
+      "session": "019f0000-0000-7000-8000-001700000001",
+      "agent": "codex",
+      "project": "project",
+      "requests": {
+        "owned": 5,
+        "ambiguous": 0,
+        "unknown": 0
+      },
+      "tokens": {
+        "uncached_input": 21000,
+        "cache_read": 90000,
+        "cache_write": 0,
+        "cache_write_unspecified": 0,
+        "output": 4500,
+        "reasoning": 1450,
+        "total": 115500
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.0974"
+        },
+        "priced_tokens": 115500,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-18",
+      "last_date": "2026-09-18",
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": []
@@ -576,8 +576,8 @@ Selection all  Scope self  Timezone UTC
 
 SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS   TOKENS     COST  STATUS
 -------------  -----  -------  ----------  ----------  --------  -------  -------  ------
-019f0000…0001  codex  project  2026-09-18  2026-09-18         5  115,500  $0.0974
 019f0000…0002  codex  project  2026-09-18  2026-09-18         2   24,200  $0.0889
+019f0000…0001  codex  project  2026-09-18  2026-09-18         5  115,500  $0.0974
 -------------  -----  -------  ----------  ----------  --------  -------  -------  ------
 TOTAL (2)                                                     7  139,700  $0.1863
 
@@ -635,38 +635,6 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
   },
   "rows": [
     {
-      "thread": "thr-v1-262jyyetjxsmg2wc05d3txhh68",
-      "session": "019f0000-0000-7000-8000-001700000001",
-      "agent": "codex",
-      "project": "project",
-      "requests": {
-        "owned": 5,
-        "ambiguous": 0,
-        "unknown": 0
-      },
-      "tokens": {
-        "uncached_input": 21000,
-        "cache_read": 90000,
-        "cache_write": 0,
-        "cache_write_unspecified": 0,
-        "output": 4500,
-        "reasoning": 1450,
-        "total": 115500
-      },
-      "cost": {
-        "known_amounts": {
-          "USD": "0.0974"
-        },
-        "priced_tokens": 115500,
-        "unpriced_tokens": 0,
-        "complete": true
-      },
-      "first_date": "2026-09-18",
-      "last_date": "2026-09-18",
-      "undated_requests": 0,
-      "partial": false
-    },
-    {
       "thread": "thr-v1-4bs081r5c7z8t920qtmrps06f0",
       "session": "019f0000-0000-7000-8000-001700000002",
       "agent": "codex",
@@ -690,6 +658,38 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
           "USD": "0.0889"
         },
         "priced_tokens": 24200,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
+      "first_date": "2026-09-18",
+      "last_date": "2026-09-18",
+      "undated_requests": 0,
+      "partial": false
+    },
+    {
+      "thread": "thr-v1-262jyyetjxsmg2wc05d3txhh68",
+      "session": "019f0000-0000-7000-8000-001700000001",
+      "agent": "codex",
+      "project": "project",
+      "requests": {
+        "owned": 5,
+        "ambiguous": 0,
+        "unknown": 0
+      },
+      "tokens": {
+        "uncached_input": 21000,
+        "cache_read": 90000,
+        "cache_write": 0,
+        "cache_write_unspecified": 0,
+        "output": 4500,
+        "reasoning": 1450,
+        "total": 115500
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.0974"
+        },
+        "priced_tokens": 115500,
         "unpriced_tokens": 0,
         "complete": true
       },

@@ -712,4 +712,81 @@ fn agent_and_time_window_flags_filter_and_validate() {
         stdout.contains("No matching sessions or requests found"),
         "expected empty-run hint, got:\n{stdout}"
     );
+
+    // A2: Nested CLAUDE_CODE_SESSION_ID + CODEX_THREAD_ID disambiguates via --current --agent codex,
+    // while excluding the only active current agent exits 2 with an explicit message.
+    let clear_agent_env = |cmd: &mut Command| {
+        for var in [
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "PI_SESSION_ID",
+            "PI_SESSION_FILE",
+            "UROLLUP_JOBS",
+            "UROLLUP_STATS",
+            "UROLLUP_MAX_RAM",
+        ] {
+            cmd.env_remove(var);
+        }
+    };
+
+    let mut dis_cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    clear_agent_env(&mut dis_cmd);
+    let disambiguated = dis_cmd
+        .args([
+            "report",
+            "--current",
+            "--agent",
+            "codex",
+            "--source",
+            claude,
+            "--source",
+            codex,
+            "--no-default-sources",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+        ])
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-001100000001")
+        .env("CODEX_THREAD_ID", "019f0000-0000-7000-8000-000500000001")
+        .output()
+        .expect("urollup runs");
+    assert_eq!(
+        disambiguated.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&disambiguated.stderr)
+    );
+    let dis_json: serde_json::Value = serde_json::from_slice(&disambiguated.stdout).unwrap();
+    assert_eq!(dis_json["query"]["agents"], serde_json::json!(["codex"]));
+    assert!(dis_json["totals"]["requests"]["owned"].as_u64().unwrap_or(0) > 0);
+
+    let mut excl_cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    clear_agent_env(&mut excl_cmd);
+    let excluded = excl_cmd
+        .args([
+            "report",
+            "--current",
+            "--agent",
+            "codex",
+            "--source",
+            claude,
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+        ])
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-001100000001")
+        .output()
+        .expect("urollup runs");
+    assert_eq!(excluded.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&excluded.stderr)
+            .contains("current session is from claude, which is excluded by --agent"),
+        "stderr: {}",
+        String::from_utf8_lossy(&excluded.stderr)
+    );
 }
