@@ -108,28 +108,84 @@ where
     W: Fn(&T) -> u64,
     R: Fn(&T) -> Result<U, E> + Sync,
 {
-    let first_failure = AtomicUsize::new(usize::MAX);
-    let results = run_in_parallel(items, workers, weight, |index, item| {
-        if index > first_failure.load(Ordering::Relaxed) {
-            return None;
+    let worker_count = workers.get().min(items.len());
+    if worker_count <= 1 {
+        // Push one at a time and return on the first error so a failing or refused run
+        // never allocates uncharged slots for skipped items.
+        let mut values = Vec::new();
+        for item in items {
+            values.push(read(item)?);
         }
-        let result = read(item);
-        if result.is_err() {
-            first_failure.fetch_min(index, Ordering::Relaxed);
-        }
-        Some(result)
-    })?;
-    let mut values = Vec::with_capacity(results.len());
-    for result in results {
-        match result {
-            Some(Ok(value)) => values.push(value),
-            Some(Err(error)) => return Err(error),
-            // An item is only skipped after an earlier item failed, and that failure was
-            // returned above, so this is never reached; it fails rather than truncates.
-            None => return Err(ParallelReadError.into()),
-        }
+        return Ok(values);
     }
-    Ok(values)
+    let weights: Vec<u64> = items.iter().map(weight).collect();
+    let order = heaviest_first(&weights);
+    let next = AtomicUsize::new(0);
+    let first_failure = AtomicUsize::new(usize::MAX);
+    let (read, order, next, first_failure) = (&read, &order, &next, &first_failure);
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(move || {
+                let mut done = Vec::new();
+                while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if index > first_failure.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let Some(item) = items.get(index) else {
+                        continue;
+                    };
+                    let result = read(item);
+                    if result.is_err() {
+                        first_failure.fetch_min(index, Ordering::Relaxed);
+                    }
+                    done.push((index, result));
+                }
+                done
+            }));
+        }
+        let mut finished = Vec::with_capacity(handles.len());
+        let mut panicked = false;
+        for handle in handles {
+            match handle.join() {
+                Ok(done) => finished.push(done),
+                Err(_) => panicked = true,
+            }
+        }
+        if panicked {
+            return Err(ParallelReadError.into());
+        }
+        // Check for failures before allocating the ordered result vector so an aborted
+        // run returns the earliest error without allocating slots for every item.
+        if first_failure.load(Ordering::Relaxed) != usize::MAX {
+            let mut earliest: Option<(usize, E)> = None;
+            for done in finished {
+                for (index, result) in done {
+                    if let Err(error) = result {
+                        if earliest.as_ref().is_none_or(|(seen, _)| index < *seen) {
+                            earliest = Some((index, error));
+                        }
+                    }
+                }
+            }
+            return Err(earliest.map_or_else(|| ParallelReadError.into(), |(_, error)| error));
+        }
+        let mut results: Vec<Option<U>> = Vec::new();
+        results.resize_with(items.len(), || None);
+        for done in finished {
+            for (index, result) in done {
+                match result {
+                    Ok(value) => {
+                        if let Some(slot) = results.get_mut(index) {
+                            *slot = Some(value);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        results.into_iter().collect::<Option<Vec<U>>>().ok_or_else(|| ParallelReadError.into())
+    })
 }
 
 /// Applies a fallible `read` to every item on at most `workers` threads and consumes

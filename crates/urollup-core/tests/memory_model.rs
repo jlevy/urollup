@@ -1791,6 +1791,10 @@ enum CodexShape {
     /// Rate limits without usage: `counts` token counts per rollout that report no usage
     /// and a new snapshot each, and one counted token count at the end.
     Snapshots { rollouts: usize, counts: usize },
+    /// Worker-observed rollouts with asymmetric rate-limit snapshot counts (review B1 on
+    /// PR #40), so `normalize`'s `limit_observations.append` doubles while the worker's
+    /// buffer is still live.
+    AsymmetricWorkerLimits { counts: [usize; 3] },
 }
 
 impl CodexShape {
@@ -1805,6 +1809,9 @@ impl CodexShape {
             }
             Self::Snapshots { rollouts, counts } => {
                 format!("{rollouts} rollouts ×{counts} snapshots")
+            }
+            Self::AsymmetricWorkerLimits { counts } => {
+                format!("observed rollouts ×{counts:?} limit snapshots")
             }
         }
     }
@@ -1824,6 +1831,7 @@ fn codex_shaped(shape: CodexShape) -> tempfile::TempDir {
         | CodexShape::WorkerDiagnostics { rollouts, .. }
         | CodexShape::LongStrings { rollouts, .. }
         | CodexShape::Snapshots { rollouts, .. } => rollouts,
+        CodexShape::AsymmetricWorkerLimits { counts } => counts.len(),
     };
     for rollout in 0..rollouts {
         let thread = format!("019f0000-0000-7000-8000-{rollout:012}");
@@ -1872,6 +1880,20 @@ fn codex_shaped(shape: CodexShape) -> tempfile::TempDir {
                     );
                 }
                 lines.push(count(usage(100, 10, 110), usage(100, 10, 110)));
+            }
+            CodexShape::AsymmetricWorkerLimits { counts } => {
+                lines.push(json!({"type": "token_usage_record",
+                    "payload": {"thread_id": thread, "response_id": format!("resp-{rollout}"),
+                        "usage": usage(100, 10, 110)}}));
+                for step in 0..counts[rollout] {
+                    lines.push(
+                        json!({"timestamp": "2026-09-02T17:00:02.000Z", "type": "event_msg",
+                        "payload": {"type": "token_count", "info": null,
+                            "rate_limits": {"limit_id": "codex",
+                                "primary": {"used_percent": step, "window_minutes": 300},
+                                "secondary": {"used_percent": rollout, "window_minutes": 10080}}}}),
+                    );
+                }
             }
         }
         let name = format!("sessions/2026/09/02/rollout-2026-09-02T17-00-00-{thread}.jsonl");
@@ -2402,6 +2424,7 @@ fn main() {
         CodexShape::WorkerDiagnostics { rollouts: 4, estimates: 2_000 },
         CodexShape::LongStrings { rollouts: 4, turns: 500, length: 2_048 },
         CodexShape::Snapshots { rollouts: 4, counts: 2_000 },
+        CodexShape::AsymmetricWorkerLimits { counts: [2_049, 1, 2_049] },
     ] {
         let corpus = codex_shaped(shape);
         check_ingest_with(&mut report, Agent::Codex, &shape.label(), corpus.path(), true);

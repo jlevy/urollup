@@ -781,7 +781,7 @@ fn codex_thresholds_hold_in_fresh_processes_at_one_and_eight_workers() {
     assert!(at[0].starts_with("ok "), "{at:#?}");
     assert_eq!(below.len(), 1, "{below:#?}");
     assert!(below[0].starts_with("refused estimated memory"), "{below:#?}");
-    assert!(below[0].contains("Codex"), "{below:#?}");
+    assert!(below[0].contains("while reading Codex rollouts"), "{below:#?}");
 }
 
 /// Every process intern a Codex ingest makes is charged to its ledger: in a fresh

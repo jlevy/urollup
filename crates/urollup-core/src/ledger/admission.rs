@@ -574,10 +574,9 @@ impl MemoryAdmission {
     #[doc(hidden)]
     #[must_use]
     pub fn with_heap_mirror(self, mirror: &'static HeapMirror) -> Self {
+        let phase = *lock(&self.shared.phase);
         mirror.heap.store(self.charged(), Ordering::Relaxed);
-        mirror
-            .decoding
-            .store(matches!(*lock(&self.shared.phase), Phase::Decode(_)), Ordering::Relaxed);
+        mirror.enter(phase);
         self.shared.mirror.get_or_init(|| mirror);
         self
     }

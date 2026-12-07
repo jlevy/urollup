@@ -3121,6 +3121,7 @@ fn construction_estimate(rollouts: &[DecodedRollout], manifest: &SnapshotManifes
                 counts.turn_contexts += count(observed.root_turns.len());
                 counts.limit_rows += count(observed.limit_observations.len());
                 counts.built_observations += observed.observations.heap()
+                    + observed.limit_observations.heap()
                     + observed.diagnostics.heap()
                     + observed.gaps.heap();
                 // `normalize` appends the rollout's diagnostics and gaps to its own vectors,
