@@ -914,6 +914,9 @@ fn a_plain_codex_home_refuses_below_its_threshold_while_decoding() {
     use urollup_core::ledger::admission::{CapacityError, Phase};
     use urollup_core::selection::Agent;
     for root in [codex_families(4, 200, 0, false, false), codex_usage_rollouts(8, 100)] {
+        // Warm process interns before searching for the threshold so cold interns do not
+        // inflate the binary search above the subsequent `threshold - 1` check.
+        drop(ingest_codex_with(root.path(), &MemoryAdmission::unlimited(), 1, 0).expect("ingests"));
         let threshold =
             threshold(0, |admission| ingest_codex_with(root.path(), admission, 1, 0).is_ok());
         let error = ingest_codex_with(root.path(), &budget(threshold - 1), 1, 0)
