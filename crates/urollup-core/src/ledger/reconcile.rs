@@ -932,13 +932,10 @@ fn reconcile_limit_observations(
             ("provider limit thread", observation.owner_thread.as_ref(), IdPrefix::Thread),
             ("provider limit request", observation.owner_request.as_ref(), IdPrefix::Request),
         ] {
-            if let Some(owner) = owner {
-                if owner.prefix() != prefix {
-                    return Err(ReconcileError::WrongEntityPrefix {
-                        entity,
-                        prefix: owner.prefix(),
-                    });
-                }
+            if let Some(owner) = owner
+                && owner.prefix() != prefix
+            {
+                return Err(ReconcileError::WrongEntityPrefix { entity, prefix: owner.prefix() });
             }
         }
         observation.owner_thread =
@@ -1532,11 +1529,12 @@ fn resolve_candidate_sets(
         if let Some((_, winner)) = counted {
             let mut evidence = Vec::new();
             for id in &members {
-                if let Some(request) = requests.get_mut(id) {
-                    if *id != winner && request.counting == Counting::Counted {
-                        request.counting = Counting::Unresolved { counted: winner.clone() };
-                        evidence.extend(request.evidence().iter().copied());
-                    }
+                if let Some(request) = requests.get_mut(id)
+                    && *id != winner
+                    && request.counting == Counting::Counted
+                {
+                    request.counting = Counting::Unresolved { counted: winner.clone() };
+                    evidence.extend(request.evidence().iter().copied());
                 }
             }
             diagnostics.push(Diagnostic::new(

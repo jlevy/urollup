@@ -11,7 +11,7 @@ NPM ?= npm
 UV ?= uv
 # The MSRV (`rust-version` in Cargo.toml) and the cargo-deny release CI installs. The
 # supply-chain policy verifies both literals against the CI workflow and the installer.
-MSRV ?= 1.85.0
+MSRV ?= 1.89.0
 CARGO_DENY_VERSION := 0.22.0
 NODE_INSTALL_STAMP := node_modules/.package-lock.json
 CCUSAGE_DIR := tests/parity/ccusage

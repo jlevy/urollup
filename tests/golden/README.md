@@ -32,23 +32,25 @@ Nothing in a golden run may read those, so
 nothing:
 
 - **Allowlist:** only `PATH` and the temporary-directory and shell variables each
-  platform needs survive; every `CLAUDE_*`, `CODEX_*`, `PI_*`, `UROLLUP_*`, `GIT_*` and
-  credential variable is dropped.
+  platform needs survive; every `CLAUDE_*`, `CODEX_*`, `ANTIGRAVITY_*`, `PI_*`,
+  `UROLLUP_*`, `GIT_*` and credential variable is dropped.
 - **Hermetic HOME:** `HOME`, the Windows profile variables and the XDG base directories
   point inside a fresh `urollup-golden-*` temporary root, and `UROLLUP_CAPTURE_DIR`
   points beside it, so a capture (milestone 0.3) cannot reach a platform data directory.
 - **Canaries:** that HOME holds a synthetic log in every default discovery root
   (`~/.claude/projects`, `$XDG_CONFIG_HOME/claude/projects`, `~/.codex/sessions`,
-  `~/.codex/archived_sessions`, `~/.pi/agent/sessions`) and a default source manifest,
-  each naming `urollup-home-canary` in its path, model and working directory.
+  `~/.codex/archived_sessions`, `~/.gemini/antigravity/brain`, `~/.pi/agent/sessions`)
+  and a default source manifest, each naming `urollup-home-canary` in its path, model
+  and working directory.
   A run that reads default roots therefore prints the token instead of quietly reading
   whatever HOME holds, and the corpus lint refuses the token in any committed file.
 - **Write guard:** the runners snapshot that HOME and fail on anything a run created,
   changed or removed there, and the results checker also fails on a write into the
   working directory.
 - **Per case:** each session or case names its own roots through the native variables
-  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_SESSION_DIR`), pointing every
-  agent it does not use at an empty root, and fixes `--timezone`. The
+  (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTIGRAVITY_APP_DATA_DIR`,
+  `PI_CODING_AGENT_SESSION_DIR`), pointing every agent it does not use at an empty root,
+  and fixes `--timezone`. The
   [ccusage reconciliation harness](../../docs/project/specs/active/plan-2026-09-13-urollup-cli-and-web.md#ccusage-reconciliation-harness)
   isolates its runs the same way, over the same fixture roots.
 

@@ -192,13 +192,14 @@ const fn agent_name(agent: Agent) -> &'static str {
     match agent {
         Agent::Claude => "Claude Code",
         Agent::Codex => "Codex",
+        Agent::Antigravity => "Antigravity",
         Agent::Pi => "Pi",
     }
 }
 
 const fn source_noun(agent: Agent) -> &'static str {
     match agent {
-        Agent::Claude => "transcripts",
+        Agent::Claude | Agent::Antigravity => "transcripts",
         Agent::Codex => "rollouts",
         Agent::Pi => "sessions",
     }
@@ -391,7 +392,7 @@ struct Refused<'a> {
 #[derive(Debug)]
 pub struct MemoryAdmission {
     shared: Arc<Shared>,
-    rows: [AtomicUsize; 3],
+    rows: [AtomicUsize; 4],
     row_ceiling: Option<ObservationCapacity>,
 }
 
@@ -1189,7 +1190,8 @@ const fn row_index(agent: Agent) -> usize {
     match agent {
         Agent::Claude => 0,
         Agent::Codex => 1,
-        Agent::Pi => 2,
+        Agent::Antigravity => 2,
+        Agent::Pi => 3,
     }
 }
 

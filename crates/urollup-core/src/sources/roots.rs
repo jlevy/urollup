@@ -65,6 +65,14 @@ pub struct Discovery {
 
 /// Walks `roots` and groups the `.jsonl`, `.jsonl.zst` and `.jsonl.gz` files under them.
 pub fn discover(roots: &[PathBuf]) -> Discovery {
+    discover_pruning(roots, |_| false)
+}
+
+/// Walks `roots`, skipping any subdirectory whose filename satisfies `skip_dir`.
+pub fn discover_pruning(
+    roots: &[PathBuf],
+    skip_dir: impl Fn(&std::ffi::OsStr) -> bool,
+) -> Discovery {
     let mut discovery = Discovery::default();
     let mut canonical_roots = Vec::new();
     let mut declared = Vec::new();
@@ -94,6 +102,7 @@ pub fn discover(roots: &[PathBuf]) -> Discovery {
             found: &mut found,
             seen_files: &mut seen_files,
             seen_dirs: &mut seen_dirs,
+            skip_dir: &skip_dir,
         };
         if canonical_root.is_file() {
             if Representation::of_path(root).is_some() {
@@ -120,6 +129,7 @@ struct Walk<'a> {
     found: &'a mut BTreeMap<String, LogicalSource>,
     seen_files: &'a mut BTreeSet<PathBuf>,
     seen_dirs: &'a mut BTreeSet<PathBuf>,
+    skip_dir: &'a dyn Fn(&std::ffi::OsStr) -> bool,
 }
 
 /// Walks one root: every real path first, then the symlinks it holds, so a file reached
@@ -145,6 +155,9 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
                 if file_type.is_symlink() {
                     links.push(path);
                 } else if file_type.is_dir() {
+                    if path.file_name().is_some_and(state.skip_dir) {
+                        continue;
+                    }
                     match fs::canonicalize(&path) {
                         Ok(canonical) => {
                             if state.seen_dirs.insert(canonical) {

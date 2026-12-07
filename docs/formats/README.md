@@ -9,8 +9,9 @@ failure behavior, and regression coverage.
 | --- | --- | --- |
 | Claude Code `claude-project` | Persistent transcripts and subagent metadata | [Claude Code](claude-code.md) |
 | Codex `codex-rollout` | Persistent and archived rollouts, including compressed files | [Codex](codex.md) |
+| Gemini Antigravity `antigravity` | Persistent transcripts and read-only `conversation_summaries.db` enrichment | [Gemini Antigravity](antigravity.md) |
 | Claude stream and Codex exec stream | Researched; not current runtime adapters | [Design source rules](../urollup-design.md#34-dialect-reconciliation-rules) and [source review](../project/research/research-2026-09-14-agent-tool-source-reviews.md) |
-| Pi and Gemini CLI | Planned for Phase 2, outside the frozen Codex/Claude alpha | [Product plan](../project/specs/active/plan-2026-09-13-urollup-cli-and-web.md) |
+| Pi and Gemini CLI | Planned for Phase 2, outside the frozen alpha | [Product plan](../project/specs/active/plan-2026-09-13-urollup-cli-and-web.md) |
 
 [Accounting incidents](accounting-incidents.md) explains the confirmed bugs and one
 inferred correction, their causes, and the tests that prevent recurrence.

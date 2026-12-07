@@ -31,6 +31,10 @@ jiff = { version = "1.0.2", default-features = false, features = [
   "tzdb-zoneinfo",
 ] }
 memchr = "2.8.3"
+# Bundled SQLite, compiled from C with `cc`, for read-only Gemini Antigravity
+# `conversation_summaries.db` workspace and subagent hierarchy enrichment
+# (SUPPLY-CHAIN-SECURITY.md, Antigravity Metadata Reader).
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.0"

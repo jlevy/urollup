@@ -478,7 +478,8 @@ fn a_failed_or_interrupted_read_leaves_the_loop_where_it_was() {
             }
         }
         // Every read interrupted once before it succeeds.
-        let every = |index: usize| if index % 2 == 0 { Step::Interrupted } else { Step::Full };
+        let every =
+            |index: usize| if index.is_multiple_of(2) { Step::Interrupted } else { Step::Full };
         same_reads_as_before(&stream, &every, &format!("{name}, every read interrupted once"));
     }
 }

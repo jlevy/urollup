@@ -124,7 +124,7 @@ function relative(root, dir) {
 /** Which native discovery roots a case directory is laid out as (design §2.1). */
 export function inferRoots(dir) {
   const has = (name) => existsSync(path.join(dir, name)) && statSync(path.join(dir, name)).isDirectory();
-  return { claude: has("projects"), codex: has("sessions") || has("archived_sessions") };
+  return { claude: has("projects"), codex: has("sessions") || has("archived_sessions"), antigravity: has("brain") };
 }
 
 /** Discovery variables for a case: its own roots, and an empty root for every other agent. */
@@ -132,6 +132,7 @@ export function caseEnvironment(roots, caseDir, emptyRoot) {
   return {
     CLAUDE_CONFIG_DIR: roots.claude ? caseDir : emptyRoot,
     CODEX_HOME: roots.codex ? caseDir : emptyRoot,
+    ANTIGRAVITY_APP_DATA_DIR: roots.antigravity ? caseDir : emptyRoot,
     PI_CODING_AGENT_SESSION_DIR: path.join(emptyRoot, "sessions"),
   };
 }
@@ -631,8 +632,8 @@ export function checkE2E({ config, fixturesRoot, goldenSessions, runUrollup, emp
       fail(`${fixtureCase.id}/expected.json: ${error.message}`);
       continue;
     }
-    if (!fixtureCase.roots.claude && !fixtureCase.roots.codex) {
-      fail(`${fixtureCase.id} has neither projects/ (Claude Code) nor sessions/ or archived_sessions/ (Codex), so no discovery root names it`);
+    if (!fixtureCase.roots.claude && !fixtureCase.roots.codex && !fixtureCase.roots.antigravity) {
+      fail(`${fixtureCase.id} has neither projects/ (Claude Code), sessions/ or archived_sessions/ (Codex), nor brain/ (Antigravity), so no discovery root names it`);
       continue;
     }
     if (active.length === 0) {

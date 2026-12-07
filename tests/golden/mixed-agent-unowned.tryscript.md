@@ -5,6 +5,7 @@ path:
 env:
   CLAUDE_CONFIG_DIR: $GOLDEN_FIXTURES/claude-project/ambiguous-owner
   CODEX_HOME: $GOLDEN_FIXTURES/codex-rollout/ambiguous-owner
+  ANTIGRAVITY_APP_DATA_DIR: $GOLDEN_EMPTY_ROOT
   PI_CODING_AGENT_SESSION_DIR: $GOLDEN_EMPTY_ROOT/sessions
 ---
 # Unowned Usage Keeps Its Agent

@@ -1,0 +1,154 @@
+{
+  "format": "urollup-fixture-expected/v1",
+  "case": "planner-and-checkpoint",
+  "dialect": "antigravity",
+  "summary": "An Antigravity conversation with a PLANNER_RESPONSE and a CHECKPOINT compaction call, plus twin transcript_full.jsonl and chunks/ copies that must not double count.",
+  "rules": [
+    "docs/formats/antigravity.md"
+  ],
+  "agent": {
+    "name": "Gemini Antigravity",
+    "versions": "Antigravity brain/<conversation-id>/.system_generated/logs/transcript.jsonl shape observed in 2026-12."
+  },
+  "files": [
+    {
+      "path": "brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/chunks/transcript/00000000.jsonl",
+      "lines": 4,
+      "thread": "00000000-0000-4000-8000-00a100000001"
+    },
+    {
+      "path": "brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl",
+      "lines": 4,
+      "thread": "00000000-0000-4000-8000-00a100000001"
+    },
+    {
+      "path": "brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript_full.jsonl",
+      "lines": 4,
+      "thread": "00000000-0000-4000-8000-00a100000001"
+    }
+  ],
+  "decode": {
+    "malformed": [],
+    "pending_tail": []
+  },
+  "threads": [
+    {
+      "id": "00000000-0000-4000-8000-00a100000001",
+      "kind": "session",
+      "parent": null,
+      "relationship": null,
+      "own": {
+        "requests": 2,
+        "tokens": {
+          "uncached_input": 1700,
+          "cache_read": 17200,
+          "cache_write": null,
+          "output": 750,
+          "reasoning": null
+        }
+      }
+    }
+  ],
+  "requests": [
+    {
+      "key": {
+        "conversation_id": "00000000-0000-4000-8000-00a100000001",
+        "step_index": 1
+      },
+      "identity_basis": "native",
+      "ownership": "owned",
+      "owner_thread": "00000000-0000-4000-8000-00a100000001",
+      "owner_candidates": [],
+      "model": "gemini-4-neon-high",
+      "model_basis": "served",
+      "timestamp": "2026-11-15T10:00:05.000Z",
+      "tokens": {
+        "uncached_input": 1200,
+        "cache_read": 8000,
+        "cache_write": null,
+        "output": 300,
+        "reasoning": null
+      },
+      "selected": [
+        "brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl:2"
+      ],
+      "evidence": [
+        "brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl:2"
+      ]
+    },
+    {
+      "key": {
+        "conversation_id": "00000000-0000-4000-8000-00a100000001",
+        "step_index": 2
+      },
+      "identity_basis": "native",
+      "ownership": "owned",
+      "owner_thread": "00000000-0000-4000-8000-00a100000001",
+      "owner_candidates": [],
+      "model": null,
+      "model_basis": "unknown",
+      "timestamp": "2026-11-15T10:01:00.000Z",
+      "tokens": {
+        "uncached_input": 500,
+        "cache_read": 9200,
+        "cache_write": null,
+        "output": 450,
+        "reasoning": null
+      },
+      "selected": [
+        "brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl:3"
+      ],
+      "evidence": [
+        "brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl:3"
+      ]
+    }
+  ],
+  "copies": [],
+  "totals": {
+    "requests": {
+      "unique": 2,
+      "owned": 2,
+      "ambiguous": 0,
+      "unknown": 0
+    },
+    "unresolved": {
+      "requests": 0
+    },
+    "tokens": {
+      "uncached_input": 1700,
+      "cache_read": 17200,
+      "cache_write": null,
+      "output": 750,
+      "reasoning": null
+    }
+  },
+  "diagnostics": [],
+  "limit_observations": [],
+  "naive": [
+    {
+      "rule": "Summing transcript.jsonl, transcript_full.jsonl and chunks/ copies together (3x overcount)",
+      "requests": 6,
+      "tokens": {
+        "uncached_input": 5100,
+        "cache_read": 51600,
+        "cache_write": null,
+        "output": 2250,
+        "reasoning": null
+      }
+    },
+    {
+      "rule": "Counting PLANNER_RESPONSE only and dropping CHECKPOINT compaction usage",
+      "requests": 1,
+      "tokens": {
+        "uncached_input": 1200,
+        "cache_read": 8000,
+        "cache_write": null,
+        "output": 300,
+        "reasoning": null
+      }
+    }
+  ],
+  "notes": [
+    "input_tokens is uncached input (exclusive of cache_read_tokens), proven by cache_read_tokens exceeding input_tokens."
+  ]
+}

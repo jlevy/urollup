@@ -191,7 +191,7 @@ A fresh machine needs these before `make check`, at the versions the Makefile pi
 
 ```bash
 rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt  # rust-toolchain.toml
-rustup toolchain install 1.85.0 --profile minimal                              # MSRV
+rustup toolchain install 1.89.0 --profile minimal                              # MSRV
 cargo install cargo-deny --locked --version 0.22.0                             # make audit
 uv --config-file uv.toml sync --locked                                         # softschema, flowmark
 npm ci --ignore-scripts                                                        # tryscript, taplo

@@ -5,6 +5,7 @@ path:
 env:
   CLAUDE_CONFIG_DIR: .
   CODEX_HOME: $GOLDEN_EMPTY_ROOT
+  ANTIGRAVITY_APP_DATA_DIR: $GOLDEN_EMPTY_ROOT
   PI_CODING_AGENT_SESSION_DIR: $GOLDEN_EMPTY_ROOT/sessions
 ---
 # E2E: claude-project/advisor-iterations

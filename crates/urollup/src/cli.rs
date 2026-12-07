@@ -17,7 +17,7 @@ use clap::builder::styling::{AnsiColor, Style as AnsiStyle, Styles};
 use clap::{Args, ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use urollup_core::adapters::discovery::DiscoveryEnvironment;
 use urollup_core::adapters::{
-    self, AdapterError, Decoding, Ingested, claude_project, codex_rollout,
+    self, AdapterError, Decoding, Ingested, antigravity, claude_project, codex_rollout,
 };
 use urollup_core::ledger::admission::{Hold, MemoryAdmission};
 use urollup_core::ledger::capacity::{
@@ -376,6 +376,7 @@ fn report_failure(stderr: &mut dyn Write, failure: &Failure, color: bool) -> Exi
 struct Corpus {
     claude: Ingested,
     codex: Ingested,
+    antigravity: Ingested,
     index: SessionIndex,
 }
 
@@ -417,32 +418,49 @@ impl Corpus {
             let missing_is_error = selected.missing_is_error();
             (selected.roots, missing_is_error)
         };
+        let (mut antigravity_roots, antigravity_missing_is_error) = if args.no_default_sources {
+            (Vec::new(), false)
+        } else {
+            let selected = environment.antigravity_dirs();
+            let missing_is_error = selected.missing_is_error();
+            (selected.roots, missing_is_error)
+        };
         for source in &args.sources {
             for explicit in classify_explicit_source(source, &admission)? {
                 match explicit {
                     ExplicitDialect::Claude(root) => claude_roots.push(root),
                     ExplicitDialect::Codex(root) => codex_roots.push(root),
+                    ExplicitDialect::Antigravity(root) => antigravity_roots.push(root),
                 }
             }
         }
         let mut claude_discovery = roots::discover(&claude_roots);
         let codex_roots = codex_rollout::rollout_roots(&codex_roots);
         let mut codex_discovery = roots::discover(&codex_roots);
+        let mut antigravity_discovery = antigravity::discover_roots(&antigravity_roots);
         // Every worker slot, the coordinating one included, carries the decoders of the
         // compressed sources discovery found.
-        let slot = adapters::worker_slot(&[&claude_discovery, &codex_discovery]);
+        let slot =
+            adapters::worker_slot(&[&claude_discovery, &codex_discovery, &antigravity_discovery]);
         admission
             .raise_hold(Hold::Coordinating, slot)
             .map_err(|error| Failure::adapter(&error.into()))?;
-        narrow_discoveries(&mut claude_discovery, &mut codex_discovery, query, &admission)?;
+        narrow_discoveries(
+            &mut claude_discovery,
+            &mut codex_discovery,
+            &mut antigravity_discovery,
+            &antigravity_roots,
+            query,
+            &admission,
+        )?;
         stats.phase("discovery", started);
         let decoding = Decoding { admission: &admission, workers, slot };
         // The threads decode runs on, which a budget can make fewer than the workers asked
         // for; with this ledger's unlimited budget, the same count.
         stats.workers = Some(decoding.threads());
 
-        // Codex is the larger corpus. Index and drop its discovery tables before Claude
-        // starts, so the peak is one ingest working set plus the other's compact ledger.
+        // Codex is the larger corpus. Index and drop each dialect's discovery tables before
+        // the next starts, so the peak is one ingest working set plus compact ledgers.
         let mut index = SessionIndex::default();
         let mut index_elapsed = Duration::ZERO;
 
@@ -474,14 +492,30 @@ impl Corpus {
         claude.release_discovery();
         index_elapsed += started.elapsed();
 
+        let started = Instant::now();
+        let mut antigravity = antigravity::ingest_discovery_with_admission(
+            antigravity_discovery,
+            &antigravity_roots,
+            antigravity_missing_is_error,
+            &decoding,
+        )
+        .map_err(|error| Failure::adapter(&error))?;
+        stats.phase("antigravity_ingest", started);
+        stats.agent("antigravity", &antigravity);
+        let started = Instant::now();
+        index.add(Agent::Antigravity, &antigravity).map_err(|error| Failure::selection(&error))?;
+        antigravity.release_discovery();
+        index_elapsed += started.elapsed();
+
         stats.record("session_index", index_elapsed);
-        Ok(Self { claude, codex, index })
+        Ok(Self { claude, codex, antigravity, index })
     }
 
-    fn sources(&self) -> [QuerySource<'_>; 2] {
+    fn sources(&self) -> [QuerySource<'_>; 3] {
         [
             QuerySource { agent: Agent::Claude, ingested: &self.claude },
             QuerySource { agent: Agent::Codex, ingested: &self.codex },
+            QuerySource { agent: Agent::Antigravity, ingested: &self.antigravity },
         ]
     }
 }
@@ -636,6 +670,7 @@ impl Stats {
 enum SourceFamily {
     Claude(PathBuf),
     Codex(String),
+    Antigravity(String),
 }
 
 #[derive(Clone, Debug)]
@@ -693,6 +728,8 @@ impl CatalogSource {
 fn narrow_discoveries(
     claude: &mut Discovery,
     codex: &mut Discovery,
+    antigravity: &mut Discovery,
+    antigravity_roots: &[PathBuf],
     query: &SelectionQuery,
     admission: &MemoryAdmission,
 ) -> Result<bool, Failure> {
@@ -709,6 +746,8 @@ fn narrow_discoveries(
         selectors.iter().any(|(agent, _)| agent.is_none_or(|agent| agent == Agent::Claude));
     let needs_codex =
         selectors.iter().any(|(agent, _)| agent.is_none_or(|agent| agent == Agent::Codex));
+    let needs_antigravity =
+        selectors.iter().any(|(agent, _)| agent.is_none_or(|agent| agent == Agent::Antigravity));
     let claude_catalog: Vec<_> = if needs_claude {
         claude
             .sources
@@ -720,11 +759,17 @@ fn narrow_discoveries(
     };
     let codex_catalog: Vec<_> =
         if needs_codex { codex_catalog_sources(codex, admission)? } else { Vec::new() };
+    let antigravity_catalog: Vec<_> = if needs_antigravity {
+        antigravity_catalog_sources(antigravity, antigravity_roots)?
+    } else {
+        Vec::new()
+    };
     let mut selected_families = BTreeSet::new();
     for (agent, selector) in selectors {
         let matching: Vec<_> = claude_catalog
             .iter()
             .chain(&codex_catalog)
+            .chain(&antigravity_catalog)
             .filter(|source| source.matches(selector, agent))
             .flat_map(|source| source.families.iter().cloned())
             .collect();
@@ -745,6 +790,11 @@ fn narrow_discoveries(
         retain_catalog_families(codex, codex_catalog, &selected_families);
     } else {
         codex.sources.clear();
+    }
+    if needs_antigravity {
+        retain_catalog_families(antigravity, antigravity_catalog, &selected_families);
+    } else {
+        antigravity.sources.clear();
     }
     Ok(true)
 }
@@ -942,6 +992,60 @@ fn codex_catalog_sources(
         .collect()
 }
 
+fn antigravity_catalog_sources(
+    discovery: &Discovery,
+    app_data_roots: &[PathBuf],
+) -> Result<Vec<CatalogSource>, Failure> {
+    let parent_links = antigravity::summary_parent_links(app_data_roots, discovery);
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut conv_ids = Vec::with_capacity(discovery.sources.len());
+    for source in &discovery.sources {
+        let conv_id = antigravity::conversation_id_for_source(source);
+        adjacency.entry(conv_id.clone()).or_default();
+        if let Some(parent) = parent_links.get(&conv_id) {
+            adjacency.entry(conv_id.clone()).or_default().insert(parent.clone());
+            adjacency.entry(parent.clone()).or_default().insert(conv_id.clone());
+        }
+        conv_ids.push((conv_id, source));
+    }
+
+    let mut component_by_conv = BTreeMap::new();
+    let mut remaining: BTreeSet<_> = adjacency.keys().cloned().collect();
+    while let Some(start) = remaining.first().cloned() {
+        let mut members = BTreeSet::new();
+        let mut queue = VecDeque::from([start]);
+        while let Some(conv) = queue.pop_front() {
+            if !members.insert(conv.clone()) {
+                continue;
+            }
+            remaining.remove(&conv);
+            queue.extend(adjacency.get(&conv).into_iter().flatten().cloned());
+        }
+        let family = members.first().expect("a component has its starting conversation").clone();
+        component_by_conv.extend(members.into_iter().map(|conv| (conv, family.clone())));
+    }
+
+    conv_ids
+        .into_iter()
+        .map(|(conv_id, source)| {
+            let analytical_selector = derive_agent_thread_id(Agent::Antigravity, &conv_id)
+                .map_err(|error| Failure::runtime(error.to_string()))?
+                .to_string();
+            Ok(CatalogSource {
+                agent: Agent::Antigravity,
+                families: vec![SourceFamily::Antigravity(
+                    component_by_conv.get(&conv_id).cloned().unwrap_or_else(|| conv_id.clone()),
+                )],
+                native_selector: OsString::from(conv_id),
+                analytical_selector,
+                session_selectors: None,
+                paths: source_paths(source),
+                unread: false,
+            })
+        })
+        .collect()
+}
+
 fn source_paths(source: &DiscoveredSource) -> Vec<PathBuf> {
     source.files.files().map(|(path, _)| path.to_owned()).collect()
 }
@@ -999,6 +1103,7 @@ fn session_links(line: &[u8]) -> BTreeSet<String> {
 enum ExplicitDialect {
     Claude(PathBuf),
     Codex(PathBuf),
+    Antigravity(PathBuf),
 }
 
 fn classify_explicit_source(
@@ -1011,6 +1116,9 @@ fn classify_explicit_source(
     }
     if source.join("sessions").is_dir() || source.join("archived_sessions").is_dir() {
         standard_roots.push(ExplicitDialect::Codex(source.to_owned()));
+    }
+    if source.join("brain").is_dir() {
+        standard_roots.push(ExplicitDialect::Antigravity(source.to_owned()));
     }
     if !standard_roots.is_empty() {
         return Ok(standard_roots);
@@ -1051,9 +1159,10 @@ fn classify_explicit_source(
     match dialect {
         Some(Agent::Claude) => Ok(vec![ExplicitDialect::Claude(source.to_owned())]),
         Some(Agent::Codex) => Ok(vec![ExplicitDialect::Codex(source.to_owned())]),
+        Some(Agent::Antigravity) => Ok(vec![ExplicitDialect::Antigravity(source.to_owned())]),
         Some(Agent::Pi) => Err(Failure::usage("Pi source input is not supported yet")),
         None => Err(Failure::runtime(format!(
-            "source {} contains no readable Claude Code or Codex JSONL records",
+            "source {} contains no readable Claude Code, Codex or Antigravity JSONL records",
             source.display()
         ))),
     }
@@ -1106,6 +1215,19 @@ fn classify_records(lines: &mut PeekLines<'_>, max_line_bytes: u64) -> Option<Ag
             )
         ) {
             return Some(Agent::Claude);
+        }
+        if matches!(
+            kind,
+            Some(
+                "PLANNER_RESPONSE"
+                    | "USER_INPUT"
+                    | "SYSTEM_MESSAGE"
+                    | "GENERIC"
+                    | "ERROR_MESSAGE"
+                    | "CHECKPOINT"
+            )
+        ) {
+            return Some(Agent::Antigravity);
         }
     }
     None
@@ -1854,10 +1976,13 @@ mod tests {
             scope: Some(Scope::Descendants),
             ..SelectionQuery::default()
         };
+        let mut analytical_ag = roots::Discovery::default();
         assert!(
             narrow_discoveries(
                 &mut analytical_claude,
                 &mut analytical_codex,
+                &mut analytical_ag,
+                &[],
                 &analytical_query,
                 &unlimited()
             )
@@ -1867,6 +1992,7 @@ mod tests {
 
         let mut claude = original;
         let mut codex = roots::Discovery::default();
+        let mut ag = roots::Discovery::default();
         let query = SelectionQuery {
             current: Some(CurrentSession {
                 agent: Agent::Claude,
@@ -1876,7 +2002,10 @@ mod tests {
             ..SelectionQuery::default()
         };
 
-        assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+        assert!(
+            narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                .unwrap()
+        );
         assert_eq!(claude.sources.len(), 2);
 
         let ingested = claude_project::ingest_discovery(claude, false).unwrap();
@@ -1967,8 +2096,10 @@ mod tests {
             };
             let mut claude = discovery;
             let mut codex = roots::Discovery::default();
+            let mut ag = roots::Discovery::default();
             assert!(
-                narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap(),
+                narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                    .unwrap(),
                 "{selector} narrows discovery"
             );
             let mut files: Vec<_> = claude
@@ -2138,7 +2269,11 @@ mod tests {
                 scope: Some(Scope::Descendants),
                 ..SelectionQuery::default()
             };
-            assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+            let mut ag = roots::Discovery::default();
+            assert!(
+                narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                    .unwrap()
+            );
             assert_eq!(codex.sources.len(), 2);
             let ingested = codex_rollout::ingest_discovery(codex, true).unwrap();
             let mut index = SessionIndex::default();
@@ -2162,7 +2297,11 @@ mod tests {
             ..SelectionQuery::default()
         };
 
-        assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+        let mut ag = roots::Discovery::default();
+        assert!(
+            narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                .unwrap()
+        );
         assert_eq!(codex.sources.len(), 1);
         codex_rollout::ingest_discovery(codex, true).unwrap();
     }
@@ -2219,7 +2358,11 @@ mod tests {
             ..SelectionQuery::default()
         };
 
-        assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+        let mut ag = roots::Discovery::default();
+        assert!(
+            narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                .unwrap()
+        );
         assert_eq!(codex.sources.len(), 3, "spawn and fork links form one support family");
         let ingested = codex_rollout::ingest_discovery(codex, true).unwrap();
         let mut index = SessionIndex::default();
@@ -2356,7 +2499,11 @@ mod tests {
             scope: Some(Scope::Descendants),
             ..SelectionQuery::default()
         };
-        assert!(narrow_discoveries(&mut claude, &mut codex, &query, &unlimited()).unwrap());
+        let mut ag = roots::Discovery::default();
+        assert!(
+            narrow_discoveries(&mut claude, &mut codex, &mut ag, &[], &query, &unlimited())
+                .unwrap()
+        );
         let kept: Vec<String> =
             codex.sources.iter().map(|source| codex_thread_from_locator(&source.locator)).collect();
         assert_eq!(
@@ -2450,16 +2597,28 @@ mod tests {
         let phases: Vec<_> = stats.phases.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             phases,
-            ["discovery", "codex_ingest", "claude_ingest", "session_index", "query_render"]
+            [
+                "discovery",
+                "codex_ingest",
+                "claude_ingest",
+                "antigravity_ingest",
+                "session_index",
+                "query_render",
+            ]
         );
-        let [codex, claude] = stats.agents.as_slice() else {
+        let [codex, claude, antigravity] = stats.agents.as_slice() else {
             panic!("expected one row per agent: {:?}", stats.agents);
         };
-        assert_eq!((claude.agent, codex.agent), ("claude", "codex"));
+        assert_eq!(
+            (claude.agent, codex.agent, antigravity.agent),
+            ("claude", "codex", "antigravity")
+        );
         assert!(claude.sources > 0 && claude.requests > 0, "{claude:?}");
         assert!(claude.observations >= u64::try_from(claude.requests).unwrap(), "{claude:?}");
         assert_eq!(codex.sources, 0);
         assert_eq!(codex.observations, 0);
+        assert_eq!(antigravity.sources, 0);
+        assert_eq!(antigravity.observations, 0);
     }
 
     #[test]

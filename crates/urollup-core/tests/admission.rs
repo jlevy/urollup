@@ -1016,7 +1016,7 @@ fn claude_sessions(
     let assistant = |session: usize, record: usize, recorded: &str| {
         let model =
             if dense { format!("claude-{session}-{record}") } else { "claude-a".to_owned() };
-        let quota = if record % 5 == 0 {
+        let quota = if record.is_multiple_of(5) {
             let used = if dense { record } else { 1 };
             json!({"status": "allowed", "rateLimitType": "five_hour", "used": used})
         } else {

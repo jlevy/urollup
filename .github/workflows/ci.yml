@@ -253,7 +253,7 @@ jobs:
       - run: cargo test --locked -p urollup --no-default-features
 
   msrv:
-    name: MSRV (1.85)
+    name: MSRV (1.89)
     needs: supply-chain
     runs-on: ubuntu-24.04
     steps:
@@ -262,9 +262,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # toolchain pinned below
         with:
-          toolchain: 1.85.0
+          toolchain: 1.89.0
       # Compile success alone misses behavioral and test-only MSRV regressions.
-      - run: make msrv MSRV=1.85.0
+      - run: make msrv MSRV=1.89.0
 
   deny:
     name: Dependency audit
@@ -299,7 +299,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # toolchain pinned below
         with:
-          toolchain: 1.85.0
+          toolchain: 1.89.0
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # toolchain pinned below
         with:
           toolchain: 1.100.0

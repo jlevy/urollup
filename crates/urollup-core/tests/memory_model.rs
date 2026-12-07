@@ -378,6 +378,9 @@ fn workers(count: usize) -> NonZeroUsize {
 fn roots(agent: Agent, root: &Path) -> Vec<PathBuf> {
     match agent {
         Agent::Codex => codex_rollout::rollout_roots(&[root.to_owned()]),
+        Agent::Antigravity => {
+            urollup_core::adapters::antigravity::transcript_roots(&[root.to_owned()])
+        }
         Agent::Claude | Agent::Pi => vec![root.to_owned()],
     }
 }
@@ -390,6 +393,17 @@ fn ingest(agent: Agent, root: &Path, count: usize) -> Ingested {
         }
         Agent::Codex => {
             codex_rollout::ingest_discovery_with_workers(discovery, true, workers(count))
+        }
+        Agent::Antigravity => {
+            let discovery = urollup_core::adapters::antigravity::filter_discovery(discovery);
+            let admission = MemoryAdmission::unlimited();
+            let slot = urollup_core::adapters::worker_slot(&[&discovery]);
+            urollup_core::adapters::antigravity::ingest_discovery_with_admission(
+                discovery,
+                &[root.to_owned()],
+                true,
+                &Decoding { admission: &admission, workers: workers(count), slot },
+            )
         }
         Agent::Pi => unreachable!("Pi has no adapter"),
     }
@@ -446,7 +460,7 @@ fn ingest_tracked(agent: Agent, roots: &[PathBuf], count: usize) -> Tracked {
     let discovery = discover(roots);
     let hold = match agent {
         Agent::Codex => codex_rollout::discovery_heap(&discovery),
-        Agent::Claude | Agent::Pi => discovery.heap(),
+        Agent::Claude | Agent::Antigravity | Agent::Pi => discovery.heap(),
     };
     let slot_term = slot_heap(&discovery) * count.min(discovery.sources.len()).max(1) as u64;
     let admission = MemoryAdmission::unlimited().with_heap_mirror(&MIRROR);
@@ -465,6 +479,9 @@ fn ingest_tracked(agent: Agent, roots: &[PathBuf], count: usize) -> Tracked {
             claude_project::ingest_discovery_with_admission(discovery, true, &decoding)
         }
         Agent::Codex => codex_rollout::ingest_discovery_with_admission(discovery, true, &decoding),
+        Agent::Antigravity => urollup_core::adapters::antigravity::ingest_discovery_with_admission(
+            discovery, roots, true, &decoding,
+        ),
         Agent::Pi => unreachable!("Pi has no adapter"),
     }
     .expect("the corpus ingests");

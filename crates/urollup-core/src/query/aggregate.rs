@@ -423,22 +423,19 @@ fn breakdowns(
         let mut rows: BTreeMap<String, Accumulator> = BTreeMap::new();
         for selected in requests {
             let ownership = ownership_class(&selected.request.ownership);
-            if group == GroupBy::Model {
-                if let Some(usage) = &selected.request.usage {
-                    if !usage.revision.model_usage.is_empty() {
-                        for component in &usage.revision.model_usage {
-                            let value = component
-                                .model
-                                .as_ref()
-                                .map_or("unknown", |model| model.name.as_str())
-                                .to_owned();
-                            rows.entry(value)
-                                .or_default()
-                                .add(ownership, component.usage.into())?;
-                        }
-                        continue;
-                    }
+            if group == GroupBy::Model
+                && let Some(usage) = &selected.request.usage
+                && !usage.revision.model_usage.is_empty()
+            {
+                for component in &usage.revision.model_usage {
+                    let value = component
+                        .model
+                        .as_ref()
+                        .map_or("unknown", |model| model.name.as_str())
+                        .to_owned();
+                    rows.entry(value).or_default().add(ownership, component.usage.into())?;
                 }
+                continue;
             }
             let value = group_value(group, selected.request, index);
             rows.entry(value).or_default().add(ownership, selected.measures())?;

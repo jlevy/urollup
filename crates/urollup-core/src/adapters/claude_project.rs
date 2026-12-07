@@ -838,20 +838,19 @@ fn decode_scoped(
     tool_uses.shrink_to_fit();
     strings.freeze();
     let mut subagent_meta = None;
-    if facts.thread.agent.is_some() {
-        if let (Some(identity), Some(meta)) = (entry.source.as_ref(), read_subagent_meta(&path)?) {
-            let agent_type = meta.agent_type.as_ref();
-            let kept =
-                agent_type.map_or(0, |agent_type| model::allocation(count(agent_type.len())));
-            decoding.charge(Component::Payloads, kept, &path)?;
-            subagent_meta = Some(SubagentMeta {
-                child: facts.thread,
-                tool_use: meta.tool_use_id.as_deref().map(digest),
-                agent_type: meta.agent_type,
-                source_id: identity.id.clone(),
-                evidence: EvidenceRef::new(0, 0, 0),
-            });
-        }
+    if facts.thread.agent.is_some()
+        && let (Some(identity), Some(meta)) = (entry.source.as_ref(), read_subagent_meta(&path)?)
+    {
+        let agent_type = meta.agent_type.as_ref();
+        let kept = agent_type.map_or(0, |agent_type| model::allocation(count(agent_type.len())));
+        decoding.charge(Component::Payloads, kept, &path)?;
+        subagent_meta = Some(SubagentMeta {
+            child: facts.thread,
+            tool_use: meta.tool_use_id.as_deref().map(digest),
+            agent_type: meta.agent_type,
+            source_id: identity.id.clone(),
+            evidence: EvidenceRef::new(0, 0, 0),
+        });
     }
     decoding.charge_source_rows(&entry, facts.version.as_deref(), &path)?;
     let threads = transcript_rows(&facts, &records, &strings, subagent_meta.as_ref(), &entry)?;

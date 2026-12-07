@@ -323,6 +323,26 @@ and MSRV 1.85: `anstream` 1.0.0, `anstyle` 1.0.14, `anstyle-parse` 1.0.0,
 `crc32fast` 1.5.5, `find-msvc-tools` 0.1.15, `jiff-core` 1.0.1, `memchr` 2.8.3,
 `zerocopy`/`zerocopy-derive` 0.8.64.
 
+## Reviewed Versions (2026-12-06 Gemini Antigravity Adapter & SQLite Support)
+
+Added for bead `uro-sf4r` so the Antigravity adapter can read the optional
+`conversation_summaries.db` SQLite database in read-only mode (including active WAL
+files) to recover project workspaces and parent-subagent spawn relationships.
+`rusqlite` 0.40.x (`libsqlite3-sys` 0.38.x, SQLite < 3.54.0) is affected by
+`RUSTSEC-2026-0459` / `CVE-2026-119375`; `rusqlite` 0.43.0 (`libsqlite3-sys` 0.40.0,
+bundled SQLite 3.54+) fixes the advisory, clears the 2026-11-22 cool-off cutoff, and
+raises the workspace MSRV to Rust 1.89.0 (published 2025-08-07).
+
+| Item | Version | Published | Note |
+| --- | --- | --- | --- |
+| Rust MSRV (`rust-version`, `Makefile`, CI) | 1.89.0 | Channel manifest 2025-08-07 | Required by patched `rusqlite` 0.43.0 |
+| rusqlite (`bundled`, `default-features = false`) | 0.43.0 | 2026-11-15 | Read-only SQLite access for Antigravity `conversation_summaries.db` |
+| libsqlite3-sys (transitive, bundled SQLite) | 0.40.0 | 2026-11-11 | Fixes `RUSTSEC-2026-0459` / `CVE-2026-119375` |
+| fallible-iterator (transitive) | 0.3.0 | 2023-05-22 | Required by `rusqlite` |
+| fallible-streaming-iterator (transitive) | 0.1.9 | 2018-05-02 | Required by `rusqlite` |
+| smallvec (transitive) | 1.16.6 | 2026-11-18 | Required by `rusqlite` |
+| vcpkg (build transitive) | 0.2.15 | 2021-06-19 | Build helper of `libsqlite3-sys` |
+
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.
 -->

@@ -84,11 +84,11 @@ test("a golden root holds canary logs under HOME and empty discovery roots besid
   const golden = openGoldenEnvironment({ baseEnv: AMBIENT, platform: "linux" });
   t.after(golden.cleanup);
   const files = [...snapshotTree(golden.dirs.home).keys()].filter((file) => !file.endsWith("/"));
-  for (const root of [".claude/projects/", ".config/claude/projects/", ".codex/sessions/", ".codex/archived_sessions/", ".pi/agent/sessions/"]) {
+  for (const root of [".claude/projects/", ".config/claude/projects/", ".codex/sessions/", ".codex/archived_sessions/", ".pi/agent/sessions/", ".gemini/antigravity/brain/"]) {
     assert.ok(files.some((file) => file.startsWith(root)), `no canary under ${root}: ${files.join(", ")}`);
   }
   assert.ok(path.basename(golden.dirs.root).startsWith("urollup-golden-"));
-  for (const sub of ["projects", "sessions", "archived_sessions"]) {
+  for (const sub of ["projects", "sessions", "archived_sessions", "brain"]) {
     assert.deepEqual(readdirSync(path.join(golden.dirs.emptyRoot, sub)), []);
   }
   assert.deepEqual(golden.homeWrites(), []);

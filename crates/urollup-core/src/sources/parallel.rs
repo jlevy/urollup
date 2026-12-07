@@ -161,10 +161,10 @@ where
             let mut earliest: Option<(usize, E)> = None;
             for done in finished {
                 for (index, result) in done {
-                    if let Err(error) = result {
-                        if earliest.as_ref().is_none_or(|(seen, _)| index < *seen) {
-                            earliest = Some((index, error));
-                        }
+                    if let Err(error) = result
+                        && earliest.as_ref().is_none_or(|(seen, _)| index < *seen)
+                    {
+                        earliest = Some((index, error));
                     }
                 }
             }

@@ -444,7 +444,7 @@ pub fn format_memory(bytes: u64, rounding: Rounding) -> String {
             larger = Some(name);
             continue;
         }
-        if bytes % unit == 0 {
+        if bytes.is_multiple_of(unit) {
             return format!("{} {name}", bytes / unit);
         }
         let scaled = u128::from(bytes) * 10;
@@ -506,13 +506,13 @@ fn format_byte_budget(bytes: u64) -> String {
     const MIB: u64 = 1 << 20;
     const GB: u64 = 1_000_000_000;
     const MB: u64 = 1_000_000;
-    if bytes > 0 && bytes % GIB == 0 {
+    if bytes > 0 && bytes.is_multiple_of(GIB) {
         format!("{} GiB", bytes / GIB)
-    } else if bytes > 0 && bytes % MIB == 0 {
+    } else if bytes > 0 && bytes.is_multiple_of(MIB) {
         format!("{} MiB", bytes / MIB)
-    } else if bytes > 0 && bytes % GB == 0 {
+    } else if bytes > 0 && bytes.is_multiple_of(GB) {
         format!("{} GB", bytes / GB)
-    } else if bytes > 0 && bytes % MB == 0 {
+    } else if bytes > 0 && bytes.is_multiple_of(MB) {
         format!("{} MB", bytes / MB)
     } else {
         format!("{bytes} bytes")

@@ -329,7 +329,7 @@ pub mod sizes {
 /// key. Unit tests on each adapter's observation builders assert both.
 pub const fn key_bound(agent: Agent) -> u64 {
     match agent {
-        Agent::Codex => 1,
+        Agent::Codex | Agent::Antigravity => 1,
         Agent::Claude => 3,
         Agent::Pi => 0,
     }
@@ -340,6 +340,7 @@ pub const fn decoded_record(agent: Agent) -> u64 {
     let size = match agent {
         Agent::Codex => crate::adapters::codex_rollout::DECODED_RECORD_BYTES,
         Agent::Claude => crate::adapters::claude_project::DECODED_RECORD_BYTES,
+        Agent::Antigravity => crate::adapters::antigravity::DECODED_RECORD_BYTES,
         Agent::Pi => 0,
     };
     3 * size
@@ -424,7 +425,7 @@ pub const fn request_structure(agent: Agent) -> RequestStructure {
             crate::adapters::claude_project::OWNER_STATE_PER_RECORD
                 + crate::adapters::claude_project::ELIGIBLE_ENTRY_BYTES
         }
-        Agent::Pi => 0,
+        Agent::Antigravity | Agent::Pi => 0,
     };
     RequestStructure {
         construction: 3 * sizes::OBSERVATION + construction_state,

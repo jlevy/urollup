@@ -24,7 +24,7 @@ import zlib from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const FIXTURE_DIR = path.join("crates", "urollup-core", "tests", "fixtures");
-export const DIALECTS = ["claude-project", "codex-rollout"];
+export const DIALECTS = ["antigravity", "claude-project", "codex-rollout"];
 export const EXPECTED_FORMAT = "urollup-fixture-expected/v1";
 export const TOKEN_KEYS = ["uncached_input", "cache_read", "cache_write", "output", "reasoning"];
 const OWNERSHIP = ["owned", "ambiguous", "unknown"];
@@ -178,6 +178,8 @@ function isCount(value) {
   return Number.isInteger(value) && value >= 0;
 }
 
+const NULLABLE_TOKEN_KEYS = new Set(["cache_write", "reasoning"]);
+
 /** Problems with a token object, or [] when it is valid. */
 export function tokenProblems(tokens, where) {
   if (tokens === null || typeof tokens !== "object") {
@@ -186,8 +188,9 @@ export function tokenProblems(tokens, where) {
   const problems = [];
   for (const key of TOKEN_KEYS) {
     const value = tokens[key];
-    if (key === "reasoning" ? !(value === null || isCount(value)) : !isCount(value)) {
-      problems.push(`${where}: tokens.${key} must be a non-negative integer${key === "reasoning" ? " or null" : ""}`);
+    const nullable = NULLABLE_TOKEN_KEYS.has(key);
+    if (nullable ? !(value === null || isCount(value)) : !isCount(value)) {
+      problems.push(`${where}: tokens.${key} must be a non-negative integer${nullable ? " or null" : ""}`);
     }
   }
   return problems;
@@ -195,21 +198,23 @@ export function tokenProblems(tokens, where) {
 
 function addTokens(rows) {
   const sum = Object.fromEntries(TOKEN_KEYS.map((key) => [key, 0]));
-  let reasoningRecorded = false;
+  const recorded = new Set();
   for (const tokens of rows) {
     for (const key of TOKEN_KEYS) {
-      if (key === "reasoning") {
-        if (tokens.reasoning !== null) {
-          reasoningRecorded = true;
-          sum.reasoning += tokens.reasoning;
+      if (NULLABLE_TOKEN_KEYS.has(key)) {
+        if (tokens[key] !== null) {
+          recorded.add(key);
+          sum[key] += tokens[key];
         }
       } else {
         sum[key] += tokens[key];
       }
     }
   }
-  if (!reasoningRecorded) {
-    sum.reasoning = null;
+  for (const key of NULLABLE_TOKEN_KEYS) {
+    if (!recorded.has(key)) {
+      sum[key] = null;
+    }
   }
   return sum;
 }

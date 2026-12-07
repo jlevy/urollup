@@ -1143,10 +1143,10 @@ impl SourceDecoder {
         if request_bearing && admission.is_some_and(|budget| !budget.reserve_row(Agent::Codex)) {
             return RecordDisposition::Stop;
         }
-        if let Some(admission) = admission {
-            if !self.charge(admission, &kind, request_bearing, &before) {
-                return RecordDisposition::Stop;
-            }
+        if let Some(admission) = admission
+            && !self.charge(admission, &kind, request_bearing, &before)
+        {
+            return RecordDisposition::Stop;
         }
         // The `src-` ID lives on the manifest entry; evidence carries a local index.
         if can_emit_observation(&kind) {
@@ -2146,10 +2146,10 @@ fn observe_parsed_source(
             RecordKind::TokenCount { role, .. } if scope == CounterScope::All
                 || (scope == CounterScope::Mixed && role == CounterRole::Counted)
         );
-        if let NativeBoundary::At(boundary) = native_boundary {
-            if record.ordinal.is_some_and(|ordinal| ordinal >= boundary) {
-                active_thread = file_thread;
-            }
+        if let NativeBoundary::At(boundary) = native_boundary
+            && record.ordinal.is_some_and(|ordinal| ordinal >= boundary)
+        {
+            active_thread = file_thread;
         }
         // A paginated prefix need not contain a foreign session header: an explicit
         // ordinal boundary alone assigns the unnamed lines before it to the parent, unless
@@ -2432,10 +2432,10 @@ fn observe_parsed_source(
                             thread_ids,
                             &turns,
                         )?;
-                        if observation.role == ObservationRole::Original {
-                            if let Some(usage) = &payload.usage {
-                                accounted = accounted.checked_add(&codex_usage(usage)?)?;
-                            }
+                        if observation.role == ObservationRole::Original
+                            && let Some(usage) = &payload.usage
+                        {
+                            accounted = accounted.checked_add(&codex_usage(usage)?)?;
                         }
                         observations.push(observation);
                     }
@@ -2614,15 +2614,17 @@ fn observe_parsed_source(
                     last_total = Some(total_usage);
                     // Without an inherited total, a decrease after an inconsistent step is
                     // the counter rules' own reset, which counts the step's last usage.
-                    if check_next && restarts && copy_owner.is_none() && counter.is_none() {
-                        if let Some(baseline) = inherited_total {
-                            let tracker = RunningTotal::inheriting(baseline);
-                            if tracker.clone().observe(&total_usage, None)?.event
-                                == CounterEvent::Reset
-                            {
-                                counter = Some(tracker);
-                                check_next = false;
-                            }
+                    if check_next
+                        && restarts
+                        && copy_owner.is_none()
+                        && counter.is_none()
+                        && let Some(baseline) = inherited_total
+                    {
+                        let tracker = RunningTotal::inheriting(baseline);
+                        if tracker.clone().observe(&total_usage, None)?.event == CounterEvent::Reset
+                        {
+                            counter = Some(tracker);
+                            check_next = false;
                         }
                     }
                     // An unmarked fork's first own step is checked as a declared boundary's

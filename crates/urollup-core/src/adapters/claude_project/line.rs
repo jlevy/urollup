@@ -1384,10 +1384,10 @@ impl<'de> Visitor<'de> for ContentSeed {
                 bits.first_text = block.text;
                 first = false;
             }
-            if block.tool_use {
-                if let Some(id) = block.id {
-                    bits.tool_use_ids.push(id);
-                }
+            if block.tool_use
+                && let Some(id) = block.id
+            {
+                bits.tool_use_ids.push(id);
             }
         }
         Ok(bits)

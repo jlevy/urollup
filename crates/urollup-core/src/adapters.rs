@@ -22,6 +22,7 @@ use crate::sources::manifest::{ManifestEntry, Representation, SnapshotManifest};
 use crate::sources::reader::SourceReadError;
 use crate::sources::roots::Discovery;
 
+pub mod antigravity;
 pub mod claude_project;
 pub mod codex_rollout;
 pub mod discovery;

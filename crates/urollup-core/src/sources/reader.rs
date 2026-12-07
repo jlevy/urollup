@@ -306,28 +306,26 @@ where
     let reading = Reading { spec, options, admission };
     let mut read = reading.scan_file(path, representation, opened, &mut visit, hooks)?;
     let mut skipped = None;
-    if read.scan.fingerprint.is_none() {
-        if let Some(mut substitute) =
+    if read.scan.fingerprint.is_none()
+        && let Some(mut substitute) =
             reading.read_twin_with_record(files, &read.file.path, &mut visit, hooks)?
-        {
-            changes.retain(|change| {
-                !matches!(change, SourceChange::ReadFromOtherRepresentation { .. })
-            });
-            changes.push(SourceChange::ReadFromOtherRepresentation {
-                primary: primary.to_owned(),
-                representation: substitute.representation,
-            });
-            // A file that ended before its first record is unfinished, but one whose data
-            // is damaged or oversized lost what it held, whatever its twin holds.
-            let mut failures = std::mem::take(&mut read.scan.failures);
-            failures.retain(|failure| {
-                !matches!(failure, CoverageFailure::IncompleteCompressedFrame { .. })
-            });
-            failures.append(&mut substitute.scan.failures);
-            substitute.scan.failures = failures;
-            skipped = Some(read.file.path);
-            read = substitute;
-        }
+    {
+        changes
+            .retain(|change| !matches!(change, SourceChange::ReadFromOtherRepresentation { .. }));
+        changes.push(SourceChange::ReadFromOtherRepresentation {
+            primary: primary.to_owned(),
+            representation: substitute.representation,
+        });
+        // A file that ended before its first record is unfinished, but one whose data
+        // is damaged or oversized lost what it held, whatever its twin holds.
+        let mut failures = std::mem::take(&mut read.scan.failures);
+        failures.retain(|failure| {
+            !matches!(failure, CoverageFailure::IncompleteCompressedFrame { .. })
+        });
+        failures.append(&mut substitute.scan.failures);
+        substitute.scan.failures = failures;
+        skipped = Some(read.file.path);
+        read = substitute;
     }
     let Scanned { file, representation, opened, snapshot_len, modified, captured_at, mut scan } =
         read;
