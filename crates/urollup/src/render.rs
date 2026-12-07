@@ -236,9 +236,15 @@ pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZero
             }
         }
         if other_count > 0 {
+            let other_requests_cell =
+                if group == "model" && sum_requests != total_requests && other_count > 1 {
+                    "-".to_owned()
+                } else {
+                    number(other_requests)
+                };
             table.push(vec![
                 format!("other ({} more)", number(other_count)),
-                number(other_requests),
+                other_requests_cell,
                 optional_number(other_input.value),
                 optional_number(other_output.value),
                 optional_number(other_total.value),
@@ -928,5 +934,29 @@ mod tests {
         assert!(top2.contains("other (2 more)"));
         assert!(top2.contains("$0.25")); // 0.10 + 0.15 rolled into other
         assert!(top2.contains("$1.00")); // total conserved
+
+        // Multi-model requests where model breakdown rows overlap on shared requests must
+        // suppress the summed request count on `other (K more)` just like `TOTAL`.
+        let mut model_breakdowns = BTreeMap::new();
+        model_breakdowns.insert(
+            "model".to_owned(),
+            vec![
+                row("m-top", 2, 500, "0.50"),
+                row("m-a", 1, 200, "0.20"),
+                row("m-b", 1, 100, "0.10"),
+            ],
+        );
+        let multi_doc = ReportDocument {
+            breakdowns: model_breakdowns,
+            totals: AggregateTotals {
+                requests: RequestCounts { owned: 2, ..RequestCounts::default() },
+                tokens: TokenCounts { total: Some(800), ..TokenCounts::default() },
+                unresolved: urollup_core::query::SideTotals::default(),
+                possible: urollup_core::query::SideTotals::default(),
+            },
+            ..doc
+        };
+        let multi_top1 = super::report(&multi_doc, false, NonZeroUsize::new(1));
+        assert!(multi_top1.contains("other (2 more)         -"));
     }
 }

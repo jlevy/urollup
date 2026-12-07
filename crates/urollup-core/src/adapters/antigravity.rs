@@ -339,7 +339,7 @@ pub fn ingest_discovery_with_admission(
     } else {
         let wanted: BTreeSet<String> =
             discovery.sources.iter().map(conversation_id_for_source).collect();
-        load_summary_metadata(app_data_roots, &wanted, Some(decoding.admission))?
+        load_summary_metadata(app_data_roots, &wanted, true, Some(decoding.admission))?
     };
     let summaries = loaded.summaries;
     let mut extra_diagnostics = loaded.diagnostics;
@@ -820,7 +820,7 @@ pub fn summary_parent_links(
     }
     let wanted: BTreeSet<String> =
         discovery.sources.iter().map(conversation_id_for_source).collect();
-    let Ok(loaded) = load_summary_metadata(app_data_roots, &wanted, None) else {
+    let Ok(loaded) = load_summary_metadata(app_data_roots, &wanted, false, None) else {
         return BTreeMap::new();
     };
     loaded
@@ -844,12 +844,16 @@ struct LoadedSummaries {
     gaps: Vec<CoverageGap>,
 }
 
+/// Maximum ancestor lookups per summary DB to bound work on untrusted/deeply branched DBs.
+const MAX_ANCESTOR_LOOKUPS: usize = 10_000;
+
 /// Discovers and reads optional `conversation_summaries.db` files strictly contained inside
 /// `app_data_roots` (never escaping `--source .../brain` to a parent directory, and
 /// rejecting symlinks whose canonical target leaves their declared root).
 fn load_summary_metadata(
     app_data_roots: &[PathBuf],
     wanted_conversations: &BTreeSet<String>,
+    resolve_ancestors: bool,
     admission: Option<&MemoryAdmission>,
 ) -> Result<LoadedSummaries, AdapterError> {
     if wanted_conversations.is_empty() {
@@ -880,7 +884,13 @@ fn load_summary_metadata(
     let mut failed_dbs: u64 = 0;
 
     for db_path in db_paths {
-        match read_summary_db(&db_path, wanted_conversations, admission, &mut summaries) {
+        match read_summary_db(
+            &db_path,
+            wanted_conversations,
+            resolve_ancestors,
+            admission,
+            &mut summaries,
+        ) {
             Ok(()) => {}
             Err(SummaryDbError::Capacity(error)) => return Err(error.into()),
             Err(SummaryDbError::Sqlite) => {
@@ -921,6 +931,7 @@ impl From<rusqlite::Error> for SummaryDbError {
 fn read_summary_db(
     path: &Path,
     wanted_conversations: &BTreeSet<String>,
+    resolve_ancestors: bool,
     admission: Option<&MemoryAdmission>,
     summaries: &mut BTreeMap<String, SummaryMetadata>,
 ) -> Result<(), SummaryDbError> {
@@ -997,31 +1008,44 @@ fn read_summary_db(
 
     // Resolve ancestor metadata for subagents whose own workspace is a worktree (or empty)
     // and whose parent conversation was not part of the discovered transcript set.
-    let mut pending: BTreeSet<String> = summaries
-        .values()
-        .filter(|meta| meta.project.is_none())
-        .filter_map(|meta| {
-            meta.parent_conversation_id.as_deref().or(meta.worktree_parent_id.as_deref())
-        })
-        .filter(|id| !summaries.contains_key(*id))
-        .map(str::to_owned)
-        .collect();
-    if !pending.is_empty() {
+    if !resolve_ancestors {
+        return Ok(());
+    }
+    let mut pending: BTreeSet<String> = BTreeSet::new();
+    for meta in summaries.values().filter(|meta| meta.project.is_none()) {
+        for candidate in
+            [meta.parent_conversation_id.as_deref(), meta.worktree_parent_id.as_deref()]
+                .into_iter()
+                .flatten()
+        {
+            if !summaries.contains_key(candidate) {
+                pending.insert(candidate.to_owned());
+            }
+        }
+    }
+    if !pending.is_empty() && conversation_id_is_indexed(&conn)? {
         let mut by_id = conn.prepare(
             "SELECT substr(parent_conversation_id, 1, 65537), \
                     substr(workspace_uris, 1, 65537) \
              FROM conversation_summaries \
-             WHERE conversation_id = ?1",
+             WHERE conversation_id = ?1 \
+             LIMIT 1",
         )?;
+        let mut queried: BTreeSet<String> = BTreeSet::new();
+        let mut lookups = 0_usize;
         for _ in 0..MAX_PROJECT_INHERITANCE_DEPTH {
-            if pending.is_empty() {
+            if pending.is_empty() || lookups >= MAX_ANCESTOR_LOOKUPS {
                 break;
             }
             let mut next_pending = BTreeSet::new();
             for ancestor_id in pending {
-                if summaries.contains_key(&ancestor_id) {
+                if lookups >= MAX_ANCESTOR_LOOKUPS {
+                    break;
+                }
+                if summaries.contains_key(&ancestor_id) || !queried.insert(ancestor_id.clone()) {
                     continue;
                 }
+                lookups = lookups.saturating_add(1);
                 let mut ancestor_rows = by_id.query([ancestor_id.as_str()])?;
                 let Some(row) = ancestor_rows.next()? else { continue };
                 let parent: Option<String> = row.get(0)?;
@@ -1044,15 +1068,19 @@ fn read_summary_db(
                     project,
                     agent_name: None,
                 };
-                if meta.project.is_none()
-                    && let Some(next_id) = meta
-                        .parent_conversation_id
-                        .as_deref()
-                        .or(meta.worktree_parent_id.as_deref())
-                    && !summaries.contains_key(next_id)
-                    && next_id != ancestor_id
-                {
-                    next_pending.insert(next_id.to_owned());
+                if meta.project.is_none() {
+                    for next_id in
+                        [meta.parent_conversation_id.as_deref(), meta.worktree_parent_id.as_deref()]
+                            .into_iter()
+                            .flatten()
+                    {
+                        if next_id != ancestor_id
+                            && !summaries.contains_key(next_id)
+                            && !queried.contains(next_id)
+                        {
+                            next_pending.insert(next_id.to_owned());
+                        }
+                    }
                 }
                 if let Some(admission) = admission {
                     let entry_bytes = summary_entry_heap(&ancestor_id, &meta);
@@ -1066,6 +1094,28 @@ fn read_summary_db(
         }
     }
     Ok(())
+}
+
+/// Verifies SQLite executes `WHERE conversation_id = ?1 LIMIT 1` via an index/PK `SEARCH`
+/// rather than a full-table `SCAN`, preventing quadratic lookup costs on untrusted DBs.
+fn conversation_id_is_indexed(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "EXPLAIN QUERY PLAN \
+         SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+    )?;
+    let mut rows = stmt.query(["probe"])?;
+    let mut saw_search = false;
+    while let Some(row) = rows.next()? {
+        let detail: String = row.get(3)?;
+        let upper = detail.to_ascii_uppercase();
+        if upper.contains("SCAN") {
+            return Ok(false);
+        }
+        if upper.contains("SEARCH") {
+            saw_search = true;
+        }
+    }
+    Ok(saw_search)
 }
 
 fn open_readonly_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -1133,17 +1183,30 @@ fn resolve_summary_project<'a>(
     summaries: &'a BTreeMap<String, SummaryMetadata>,
     conv_id: &str,
 ) -> Option<&'a str> {
-    let mut current = conv_id;
+    let mut stack = vec![(conv_id, 0_usize)];
     let mut visited = BTreeSet::new();
-    for _ in 0..MAX_PROJECT_INHERITANCE_DEPTH {
-        if !visited.insert(current) {
-            return None;
+    while let Some((current, depth)) = stack.pop() {
+        if depth > MAX_PROJECT_INHERITANCE_DEPTH || !visited.insert(current) {
+            continue;
         }
-        let meta = summaries.get(current)?;
+        let Some(meta) = summaries.get(current) else {
+            continue;
+        };
         if let Some(project) = meta.project.as_deref() {
             return Some(project);
         }
-        current = meta.parent_conversation_id.as_deref().or(meta.worktree_parent_id.as_deref())?;
+        if depth == MAX_PROJECT_INHERITANCE_DEPTH {
+            continue;
+        }
+        // Push worktree fallback first so `parent_conversation_id` is popped and tried first.
+        if let Some(worktree_parent) = meta.worktree_parent_id.as_deref()
+            && Some(worktree_parent) != meta.parent_conversation_id.as_deref()
+        {
+            stack.push((worktree_parent, depth + 1));
+        }
+        if let Some(parent) = meta.parent_conversation_id.as_deref() {
+            stack.push((parent, depth + 1));
+        }
     }
     None
 }
@@ -1715,5 +1778,61 @@ mod tests {
         let efforts: BTreeSet<Option<&str>> =
             ingested.ledger.requests.values().map(|r| r.effort.map(Name::as_str)).collect();
         assert_eq!(efforts, BTreeSet::from([None, Some("low"), Some("medium"), Some("xhigh")]));
+    }
+
+    #[test]
+    fn inherits_project_from_undiscovered_ancestors_in_summary_db_and_falls_back_to_worktree() {
+        let root = tempdir().expect("tempdir");
+        let ancestor = "11111111-1111-4111-8111-000000000301";
+        let mid = "11111111-1111-4111-8111-000000000302";
+        let leaf = "11111111-1111-4111-8111-000000000303";
+        let missing_parent = "11111111-1111-4111-8111-000000000399";
+
+        // Only `leaf` has a transcript on disk; `mid` and `ancestor` exist only in SQLite.
+        write_transcript(
+            root.path(),
+            leaf,
+            "transcript.jsonl",
+            &[
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-neon-high","input_tokens":50,"cache_read_tokens":200,"output_tokens":25}"#,
+            ],
+        );
+
+        let db = Connection::open(root.path().join("conversation_summaries.db")).expect("db");
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT
+            );",
+        )
+        .expect("schema");
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (ancestor, "", r#"["file:///Users/example/work/inherited-repo"]"#, "root"),
+        )
+        .expect("insert ancestor");
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (mid, ancestor, "[]", "mid"),
+        )
+        .expect("insert mid");
+        // `leaf` points `parent_conversation_id` at a missing row, and its worktree URI points
+        // at `mid`, proving both SQLite ancestor lookup and fallback to `worktree_parent_id`.
+        let leaf_uri = format!(
+            r#"["file:///Users/example/.gemini/antigravity/worktrees/{mid}/subagent-worker-xyz"]"#
+        );
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (leaf, missing_parent, leaf_uri, "worker"),
+        )
+        .expect("insert leaf");
+        drop(db);
+
+        let ingested = ingest_root(root.path()).expect("ingests");
+        assert_eq!(ingested.threads.len(), 1);
+        let thread = ingested.threads.values().next().expect("leaf thread");
+        assert_eq!(thread.project, Basis::Observed("inherited-repo".to_owned()));
     }
 }

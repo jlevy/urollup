@@ -3852,7 +3852,8 @@ Queries and output:
 | --- | --- | --- | --- |
 | `--format` | Choose table, JSON, JSONL, CSV or Markdown output, or `summary` or `bundle` for `export` and `merge` | [§6.4](#64-queries-output-formats-and-streams), [§5.1](#51-portable-inputs-and-artifacts) | 1 (0.1–0.5) |
 | `--output` | Write the result to a file or bundle, published atomically | [§6.4](#64-queries-output-formats-and-streams) | 1 |
-| `--group-by` | Group rows by properties such as project, account, model, effort, purpose or tool | [§4.3](#43-time-grouping-and-percentiles), [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1–0.5) |
+| `--group-by` | Group rows by properties such as agent, project, account, model, effort, purpose or tool | [§4.3](#43-time-grouping-and-percentiles), [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1–0.5) |
+| `--top` | Show only the top N rows per `report` breakdown table (rolling remaining rows into an `other` row); JSON output stays complete | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--query` | Rerun a saved `QuerySpec`, which is also the input to `check` | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.5); `check` in 2 |
 | `--sort` | Set the ordering of result rows | [§6.4](#64-queries-output-formats-and-streams) | 1 |
 | `--limit` | Cap the number of result rows | [§6.4](#64-queries-output-formats-and-streams) | 1 |

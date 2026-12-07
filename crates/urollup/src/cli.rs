@@ -1999,7 +1999,34 @@ mod tests {
                 "{command}: {}",
                 outcome.stderr
             );
+            let top_outcome = invoke(&[
+                command,
+                "--all",
+                "--no-default-sources",
+                "--timezone",
+                "UTC",
+                "--top",
+                "5",
+            ]);
+            assert_eq!(top_outcome.exit, Exit::Usage, "{command} --top: {}", top_outcome.stdout);
+            assert!(
+                top_outcome.stderr.starts_with("error: unexpected argument '--top' found"),
+                "{command}: {}",
+                top_outcome.stderr
+            );
         }
+        // `report` accepts `--group-by agent` and positive `--top`, and rejects `--top 0`.
+        let parsed =
+            Cli::try_parse_from(["urollup", "report", "--group-by", "agent", "--top", "3"])
+                .expect("agent group and positive top parse");
+        let Command::Report(ReportArgs { group_by, top, .. }) = parsed.command else {
+            panic!("expected report command");
+        };
+        assert_eq!(group_by, vec![super::GroupByArg::Agent]);
+        assert_eq!(top, NonZeroUsize::new(3));
+
+        let zero_top = invoke(&["report", "--all", "--no-default-sources", "--top", "0"]);
+        assert_eq!(zero_top.exit, Exit::Usage);
     }
 
     #[test]

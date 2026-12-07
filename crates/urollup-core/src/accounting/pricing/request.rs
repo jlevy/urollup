@@ -103,11 +103,15 @@ fn price_model(
         }
     };
     // Claude Code emits `<synthetic>` placeholder messages with zero billed tokens.
-    // Treat explicitly zero-token `<synthetic>` records as priced ($0) without fabricating
-    // a currency or rate, while leaving any nonzero or incomplete `<synthetic>` record unpriced.
+    // Treat explicitly zero-token `<synthetic>` records (including complete zero
+    // cache-write counts) as priced ($0) without fabricating a currency or rate, while
+    // leaving any nonzero or partially reported `<synthetic>` record unpriced.
+    let zero_cache_writes = usage.cache_write_unspecified == Some(0)
+        || (usage.cache_write_5m == Some(0) && usage.cache_write_1h == Some(0));
     if model_name.as_str() == "<synthetic>"
         && usage.uncached_input == Some(0)
         && usage.cache_read == Some(0)
+        && zero_cache_writes
         && usage.output == Some(0)
         && usage.total() == Ok(Some(0))
         && usage.reasoning.unwrap_or(0) == 0
@@ -238,5 +242,32 @@ mod tests {
         totals.add(&priced).unwrap();
         assert_eq!(totals.unpriced_requests, 1);
         assert_eq!(totals.unpriced_tokens, 110);
+    }
+
+    #[test]
+    fn synthetic_record_with_incomplete_cache_write_fields_remains_unpriced() {
+        let table = builtin_price_table();
+        for usage in [
+            // Omitted cache-write counters cannot prove zero cache writes.
+            TokenMeasures {
+                uncached_input: Some(0),
+                cache_read: Some(0),
+                output: Some(0),
+                ..TokenMeasures::default()
+            },
+            // Partial lifetime breakdown (5m present, 1h missing) remains incomplete.
+            TokenMeasures {
+                uncached_input: Some(0),
+                cache_read: Some(0),
+                cache_write_5m: Some(0),
+                output: Some(0),
+                ..TokenMeasures::default()
+            },
+        ] {
+            let req = single_request("<synthetic>", usage);
+            let priced =
+                price_request(&req, table, default_pricing_policy(Agent::Claude), None).unwrap();
+            assert_eq!(priced.models[0].price.unmatched, Some(UnpricedReason::NoMatchingRate));
+        }
     }
 }
