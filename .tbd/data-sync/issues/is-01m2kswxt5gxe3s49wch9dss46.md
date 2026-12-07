@@ -3,9 +3,9 @@ type: is
 id: is-01m2kswxt5gxe3s49wch9dss46
 title: "Implement price matching: dates, tiers, context bands and cache-write durations"
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 18
+version: 19
 spec_path: docs/project/specs/active/plan-2026-09-13-urollup-cli-and-web.md
 labels:
   - phase-1
@@ -26,8 +26,13 @@ dependencies:
   - type: blocks
     target: is-01m5nfwr7vgz75j01zt8p449kk
 parent_id: is-01m2ke55tfcy92ct96d9446j5p
+review: null
 created_at: 2026-09-16T00:29:35.415Z
-updated_at: 2026-10-23T23:02:38.539Z
+updated_at: 2026-12-07T08:53:06.033Z
+closed_at: 2026-12-07T08:53:06.033Z
+close_reason: "Implemented and approved in PR #47 (commit d20da93, Review B approved)"
+resolution: null
+duplicate_of: null
 ---
 Milestone 0.4: apply the price table to requests. Design §4.5 and §4.1 (Candidate, §9.1 Pricing Policy).
 

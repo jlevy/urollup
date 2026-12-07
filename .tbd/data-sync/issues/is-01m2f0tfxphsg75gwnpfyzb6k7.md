@@ -3,9 +3,9 @@ type: is
 id: is-01m2f0tfxphsg75gwnpfyzb6k7
 title: Add reviewed price table and repricing
 kind: task
-status: open
+status: closed
 priority: 2
-version: 15
+version: 16
 spec_path: docs/project/specs/active/plan-2026-09-13-urollup-cli-and-web.md
 labels:
   - phase-1
@@ -24,8 +24,13 @@ dependencies:
   - type: blocks
     target: is-01m5nfwr7vgz75j01zt8p449kk
 parent_id: is-01m2ke55tfcy92ct96d9446j5p
+review: null
 created_at: 2026-09-14T03:54:23.542Z
-updated_at: 2026-10-23T23:02:38.533Z
+updated_at: 2026-12-07T08:53:05.299Z
+closed_at: 2026-12-07T08:53:05.299Z
+close_reason: "Implemented and approved in PR #47 (commit d20da93, Review B approved)"
+resolution: null
+duplicate_of: null
 ---
 Built-in reviewed, versioned price table, --prices overrides, staleness diagnostics and golden repricing tests. See design doc (docs/urollup-design.md): Price Table.
 
