@@ -80,29 +80,27 @@ demand.
 ## Project Status
 
 urollup is in Phase 1, milestone 0.1. The Cargo workspace implements the accounting
-core, Claude Code and Codex adapters, exact session selection, and uncached `report`,
-`daily` and `sessions` commands in terminal-table and JSON formats.
+core, Claude Code, Codex and Gemini Antigravity adapters, exact session selection,
+`--agent` and `--since`/`--until` filtering, offline list-price estimates and cache
+metrics (`urollup-2026.12`, `--require-priced`), and uncached `report`, `daily` and
+`sessions` commands in aligned terminal-table and JSON formats.
 Terminal-aware color and interactive stderr progress are implemented, the fixture-backed
 ccusage reconciliation harness runs in CI, and privacy-tested local aggregate tools are
 available behind explicit consent.
 Whole-history reports run without an input-size guard.
 The ingest ceiling defaults to 25% of physical RAM (`--max-ram` / `--max-rows` /
 `UROLLUP_MAX_RAM`; 2 GiB if RAM cannot be read).
-Shared admission checks bound retained observation rows during each agent’s decode; the
-budget does not cap process RSS, physical footprint, payloads, intern tables or the
-other agent’s retained ledger.
-The accepted memory and scale policy lives on
+Shared admission checks bound retained observation rows during each agent’s decode;
+admission slices 5–6 wire Codex and Claude accounting into the memory model, while
+slices 7–8, `uro-z1h1` and `uro-erqo` are deferred post-0.1.0 per `uro-jzje`. The
+accepted memory and scale policy lives on
 [`plan-2026-09-16-scalable-ingestion.md`](docs/project/specs/active/plan-2026-09-16-scalable-ingestion.md)
 (`uro-zrr0`). The maintainer retired the representative 512 MiB and 10-second release
 gates on 2026-09-27. Require manageable whole-process memory, density-based scaling to a
 projected 100 GiB within 25% of reference-machine RAM, and safe early refusal for dense
 over-budget histories.
 Raw input larger than RAM must stream successfully within the validated retained-state
-envelope. Process-wide admission (`uro-6pi8`), scale proofs (`uro-z1h1`) and
-representative evidence (`uro-erqo`) remain required before G1, as does a real-history
-rerun now that the 2026-10-10 accounting fixes have merged (`uro-mxv0`). The current
-row-shell budget is not that process-wide safety mechanism.
-Hybrid spill (`uro-924y`) and decode throughput optimization (`uro-lsaz`) are
+envelope. Hybrid spill (`uro-924y`) and decode throughput optimization (`uro-lsaz`) are
 follow-ups, not 0.1 blockers.
 Keep the existing small synthetic regression limits.
 Phase 1 field and ID compaction is exhausted.
@@ -120,20 +118,15 @@ reverted. Do not retry those.
 Do not start `uro-nzo1` as the next cut: it is the same number-without-`Value::from`
 pattern. The historical `uro-lsaz` profile found Codex worker decode dominant.
 A larger read window did not cut WH wall.
-Next: rerun the real-history comparison on `main` now that the fixes the 2026-10-10
-rerun found have merged (`uro-mxv0`; listed in the release readiness record), then
-process-wide safety and scale validation under `uro-zrr0`. The `uro-a3fo` typed-sidecar
-refactor is complete; representative evidence (`uro-erqo`) remains open.
 Historical 653/586 MiB results recorded here are not measurements of the stabilized
 stack. `EvidenceRef` is 16 bytes and worker line buffers are bounded (`uro-as4a`,
-`uro-1sm8`). Compact `Measures` (`uro-7w0u`), packed `sequence` (`uro-24ua`), interned
-limit rows (`uro-4h93`), and once-stored `KeyGraph` IDs (`uro-t8ws`) landed.
-The implementation stack is merged at main `4c55617`, with all 15 hosted CI jobs green
-and technical review complete.
+`uro-1sm8`, `uro-kpup`). Compact `Measures` (`uro-7w0u`), packed `sequence`
+(`uro-24ua`), interned limit rows (`uro-4h93`), and once-stored `KeyGraph` IDs
+(`uro-t8ws`) landed.
 The
 [release readiness record](docs/project/specs/active/plan-2026-09-16-first-release-publishing.md#current-readiness-and-critical-path)
-owns the open correctness fixes, gates and remaining milestone work; update status there
-rather than restating it here.
+owns the current Stack #39 status, open correctness/acceptance gates and remaining
+milestone work; update status there rather than restating it here.
 Publishing waits on milestone acceptance.
 There is one exploration (a Rust log throughput spike) under
 `explorations/log-throughput/`. urollup will be a Rust CLI and local read-only web UI

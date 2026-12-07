@@ -478,11 +478,11 @@ asserts it.
 
 | Phase | Per request-bearing record | Codex | Claude |
 | --- | --- | --- | --- |
-| Construction | the observation (232 B) at 3 × while `normalize` or `reconcile_input` appends it; for Codex, a parent-totals digest or an own-response entry, whichever is larger (two 16 B hash entries while `counter_totals` builds a parent root’s set); for Claude, owner state (owner and uuid map entries, the eligibility vector and the ambiguity map, 386 B) and the eligibility vector’s stable-sort scratch (16 B per record) | 816 B | 1,098 B |
+| Construction | the observation (232 B) at 3 × while `normalize` or `reconcile_input` appends it; for Codex, a parent-totals digest or an own-response entry, whichever is larger (two 16 B hash entries while `counter_totals` builds a parent root’s set); for Claude, owner state (owner and uuid map entries, the eligibility vector, the ambiguity map, and the `shared_request_ids` map and set) and the eligibility vector’s stable-sort scratch | 816 B | 1,204 B |
 | Grouping | the observation, at its length: Codex’s `normalize` and, from slice 6, Claude’s `reconcile_input` shrink the observation vector before grouping, within the construction charge; per key, a key-graph node (30 B in three vectors at 3 ×, 16 B of slots at 1.5 ×) and one alias; 12 B of grouping order; the request (224 B) × 33/32 as presized; one evidence reference | 670 B, key bound 1 | 996 B, key bound 3 |
 | Finalize | the request at 3 × (vector, sorted copy and shrink in `Requests::from_unsorted`) plus an 8 B permutation, and the canonical-ID map’s entry for each alias (106 B) | 680 B | 892 B |
 | Retained and query | the retained request (224 B and its references) plus the 48 B query reserve | 353 B | 451 B |
-| κ | the largest phase | 816 B | 1,098 B |
+| κ | the largest phase | 816 B | 1,204 B |
 
 The model closes two gaps in today’s admission, which retains but never charges Claude
 `<synthetic>` records without a request ID and Codex session-meta, turn-context,
