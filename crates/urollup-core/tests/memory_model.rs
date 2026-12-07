@@ -1760,6 +1760,32 @@ fn antigravity_corpus(conversations: usize, records: usize, padding: usize) -> t
             &lines,
         );
     }
+    // Also populate conversation_summaries.db so SQLite enrichment and its admission
+    // charges are exercised under the counting allocator.
+    let db = rusqlite::Connection::open(root.path().join("conversation_summaries.db"))
+        .expect("summary db");
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT
+        );",
+    )
+    .expect("summary schema");
+    for conv in 0..conversations {
+        let id = format!("00000000-0000-4000-8000-{conv:012}");
+        let parent = if conv > 0 && conv % 3 == 0 {
+            format!("00000000-0000-4000-8000-{:012}", conv - 1)
+        } else {
+            String::new()
+        };
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (&id, &parent, r#"["file:///Users/example/project-alpha"]"#, "antigravity-worker"),
+        )
+        .expect("insert summary");
+    }
     root
 }
 

@@ -1117,9 +1117,13 @@ fn classify_explicit_source(
     if source.join("sessions").is_dir() || source.join("archived_sessions").is_dir() {
         standard_roots.push(ExplicitDialect::Codex(source.to_owned()));
     }
+    let is_brain_dir = source.is_dir()
+        && (source.file_name().is_some_and(|name| name == "brain")
+            || std::fs::canonicalize(source)
+                .is_ok_and(|path| path.file_name().is_some_and(|name| name == "brain")));
     if source.join("brain").is_dir()
         || source.join(".system_generated").join("logs").is_dir()
-        || (source.file_name().is_some_and(|name| name == "brain") && source.is_dir())
+        || is_brain_dir
     {
         standard_roots.push(ExplicitDialect::Antigravity(source.to_owned()));
     }

@@ -336,21 +336,16 @@ pub fn ingest_discovery_with_admission(
     }
 
     let workers = decoding.begin(Agent::Antigravity, discovery.sources.len())?;
-    let (summaries, mut extra_diagnostics, mut extra_gaps) = if discovery.sources.is_empty() {
-        (BTreeMap::new(), Vec::new(), Vec::new())
+    let loaded = if discovery.sources.is_empty() {
+        LoadedSummaries::default()
     } else {
         let wanted: BTreeSet<String> =
             discovery.sources.iter().map(conversation_id_for_source).collect();
-        load_summary_metadata(app_data_roots, &wanted)
+        load_summary_metadata(app_data_roots, &wanted, Some(decoding.admission))?
     };
-    let summary_bytes = summaries_heap(&summaries);
-    if summary_bytes > 0 {
-        let summary_path = app_data_roots.first().map_or_else(
-            || PathBuf::from("conversation_summaries.db"),
-            |root| root.join("conversation_summaries.db"),
-        );
-        decoding.charge(Component::Payloads, summary_bytes, &summary_path)?;
-    }
+    let summaries = loaded.summaries;
+    let mut extra_diagnostics = loaded.diagnostics;
+    let mut extra_gaps = loaded.gaps;
 
     let decoded = match try_read_in_parallel(
         &discovery.sources,
@@ -587,25 +582,21 @@ pub fn ingest_discovery_with_admission(
     Ok(ingested)
 }
 
-fn summaries_heap(summaries: &BTreeMap<String, SummaryMetadata>) -> u64 {
+fn summary_entry_heap(conv: &str, meta: &SummaryMetadata) -> u64 {
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    model::btree_entry(count(size_of::<String>()), count(size_of::<SummaryMetadata>()))
+        .saturating_add(model::allocation(count(conv.len())))
+        .saturating_add(
+            meta.parent_conversation_id.as_ref().map_or(0, |s| model::allocation(count(s.len()))),
+        )
+        .saturating_add(meta.project.as_ref().map_or(0, |s| model::allocation(count(s.len()))))
+        .saturating_add(meta.agent_name.as_ref().map_or(0, |s| model::allocation(count(s.len()))))
+}
+
+fn summaries_heap(summaries: &BTreeMap<String, SummaryMetadata>) -> u64 {
     let mut total: u64 = 0;
     for (conv, meta) in summaries {
-        total = total
-            .saturating_add(model::btree_entry(
-                count(size_of::<String>()),
-                count(size_of::<SummaryMetadata>()),
-            ))
-            .saturating_add(model::allocation(count(conv.len())))
-            .saturating_add(
-                meta.parent_conversation_id
-                    .as_ref()
-                    .map_or(0, |s| model::allocation(count(s.len()))),
-            )
-            .saturating_add(meta.project.as_ref().map_or(0, |s| model::allocation(count(s.len()))))
-            .saturating_add(
-                meta.agent_name.as_ref().map_or(0, |s| model::allocation(count(s.len()))),
-            );
+        total = total.saturating_add(summary_entry_heap(conv, meta));
     }
     total
 }
@@ -758,8 +749,11 @@ pub fn summary_parent_links(
     }
     let wanted: BTreeSet<String> =
         discovery.sources.iter().map(conversation_id_for_source).collect();
-    let (summaries, _, _) = load_summary_metadata(app_data_roots, &wanted);
-    summaries
+    let Ok(loaded) = load_summary_metadata(app_data_roots, &wanted, None) else {
+        return BTreeMap::new();
+    };
+    loaded
+        .summaries
         .into_iter()
         .filter_map(|(conv_id, meta)| meta.parent_conversation_id.map(|parent| (conv_id, parent)))
         .collect()
@@ -771,15 +765,23 @@ const MAX_SUMMARY_DB_ROWS: usize = 1_000_000;
 /// Maximum byte length accepted for a single metadata string from `conversation_summaries.db`.
 const MAX_SUMMARY_FIELD_BYTES: usize = 64 * 1024;
 
+#[derive(Default)]
+struct LoadedSummaries {
+    summaries: BTreeMap<String, SummaryMetadata>,
+    diagnostics: Vec<Diagnostic>,
+    gaps: Vec<CoverageGap>,
+}
+
 /// Discovers and reads optional `conversation_summaries.db` files strictly contained inside
 /// `app_data_roots` (never escaping `--source .../brain` to a parent directory, and
 /// rejecting symlinks whose canonical target leaves their declared root).
 fn load_summary_metadata(
     app_data_roots: &[PathBuf],
     wanted_conversations: &BTreeSet<String>,
-) -> (BTreeMap<String, SummaryMetadata>, Vec<Diagnostic>, Vec<CoverageGap>) {
+    admission: Option<&MemoryAdmission>,
+) -> Result<LoadedSummaries, AdapterError> {
     if wanted_conversations.is_empty() {
-        return (BTreeMap::new(), Vec::new(), Vec::new());
+        return Ok(LoadedSummaries::default());
     }
     let mut db_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for root in app_data_roots {
@@ -806,17 +808,17 @@ fn load_summary_metadata(
     let mut failed_dbs: u64 = 0;
 
     for db_path in db_paths {
-        if let Ok(rows) = read_summary_db(&db_path, wanted_conversations) {
-            for (conv_id, meta) in rows {
-                summaries.entry(conv_id).or_insert(meta);
+        match read_summary_db(&db_path, wanted_conversations, admission, &mut summaries) {
+            Ok(()) => {}
+            Err(SummaryDbError::Capacity(error)) => return Err(error.into()),
+            Err(SummaryDbError::Sqlite) => {
+                failed_dbs = failed_dbs.saturating_add(1);
+                gaps.push(CoverageGap {
+                    reason: UnobservedReason::UnreadableSource,
+                    thread: None,
+                    evidence: Vec::new(),
+                });
             }
-        } else {
-            failed_dbs = failed_dbs.saturating_add(1);
-            gaps.push(CoverageGap {
-                reason: UnobservedReason::UnreadableSource,
-                thread: None,
-                evidence: Vec::new(),
-            });
         }
     }
 
@@ -834,36 +836,52 @@ fn load_summary_metadata(
         );
     }
 
-    (summaries, diagnostics, gaps)
+    Ok(LoadedSummaries { summaries, diagnostics, gaps })
+}
+
+enum SummaryDbError {
+    Sqlite,
+    Capacity(crate::ledger::admission::CapacityError),
+}
+
+impl From<rusqlite::Error> for SummaryDbError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Sqlite
+    }
 }
 
 fn read_summary_db(
     path: &Path,
     wanted_conversations: &BTreeSet<String>,
-) -> Result<Vec<(String, SummaryMetadata)>, rusqlite::Error> {
+    admission: Option<&MemoryAdmission>,
+    summaries: &mut BTreeMap<String, SummaryMetadata>,
+) -> Result<(), SummaryDbError> {
     let conn = open_readonly_sqlite(path)?;
-    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.execute_batch(
         "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 2000;",
     )?;
-    // Verify `conversation_summaries` is a real base table (not a malicious VIEW with
-    // recursive CTEs or expressions).
-    let is_base_table: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'",
-            [],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-    if !is_base_table {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+    // Verify `conversation_summaries` is a real base table (not a malicious VIEW or
+    // VIRTUAL TABLE with recursive CTEs or extension hooks).
+    let table_sql: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'",
+        [],
+        |row| row.get(0),
+    )?;
+    let normalized_sql = table_sql.trim_start().to_ascii_uppercase();
+    if normalized_sql.starts_with("CREATE VIRTUAL TABLE") {
+        return Err(SummaryDbError::Sqlite);
     }
+    // Bound column text returned to Rust via `substr(..., 1, 65537)` so a hostile DB cannot
+    // materialize huge column blobs into Rust strings before our MAX_SUMMARY_FIELD_BYTES check.
     let mut stmt = conn.prepare(
-        "SELECT conversation_id, parent_conversation_id, workspace_uris, agent_name \
+        "SELECT substr(conversation_id, 1, 65537), \
+                substr(parent_conversation_id, 1, 65537), \
+                substr(workspace_uris, 1, 65537), \
+                substr(agent_name, 1, 65537) \
          FROM conversation_summaries",
     )?;
     let mut rows = stmt.query([])?;
-    let mut result = Vec::new();
     let mut scanned = 0_usize;
     while let Some(row) = rows.next()? {
         scanned = scanned.saturating_add(1);
@@ -871,27 +889,33 @@ fn read_summary_db(
             break;
         }
         let conv_id: String = row.get(0)?;
-        if conv_id.len() > MAX_SUMMARY_FIELD_BYTES || !wanted_conversations.contains(&conv_id) {
+        if conv_id.len() > MAX_SUMMARY_FIELD_BYTES
+            || !wanted_conversations.contains(&conv_id)
+            || summaries.contains_key(&conv_id)
+        {
             continue;
         }
         let parent: Option<String> = row.get(1)?;
         let workspaces: Option<String> = row.get(2)?;
         let agent_name: Option<String> = row.get(3)?;
-        result.push((
-            conv_id,
-            SummaryMetadata {
-                parent_conversation_id: parent
-                    .filter(|s| !s.is_empty() && s.len() <= MAX_SUMMARY_FIELD_BYTES),
-                project: workspaces
-                    .as_deref()
-                    .filter(|s| s.len() <= MAX_SUMMARY_FIELD_BYTES)
-                    .and_then(project_from_workspace_uris),
-                agent_name: agent_name
-                    .filter(|s| !s.is_empty() && s.len() <= MAX_SUMMARY_FIELD_BYTES),
-            },
-        ));
+        let meta = SummaryMetadata {
+            parent_conversation_id: parent
+                .filter(|s| !s.is_empty() && s.len() <= MAX_SUMMARY_FIELD_BYTES),
+            project: workspaces
+                .as_deref()
+                .filter(|s| s.len() <= MAX_SUMMARY_FIELD_BYTES)
+                .and_then(project_from_workspace_uris),
+            agent_name: agent_name.filter(|s| !s.is_empty() && s.len() <= MAX_SUMMARY_FIELD_BYTES),
+        };
+        if let Some(admission) = admission {
+            let entry_bytes = summary_entry_heap(&conv_id, &meta);
+            admission
+                .try_charge(Component::Payloads, entry_bytes)
+                .map_err(SummaryDbError::Capacity)?;
+        }
+        summaries.insert(conv_id, meta);
     }
-    Ok(result)
+    Ok(())
 }
 
 fn open_readonly_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -907,16 +931,25 @@ fn open_readonly_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
 }
 
 /// Percent-encodes a filesystem path for a SQLite `file:` URI, handling Windows verbatim
-/// (`\\?\C:\...`, `\\?\UNC\server\share\...`) and drive paths cleanly.
+/// (`\\?\C:\...`, `\\?\UNC\server\share\...`), UNC (`\\server\share\...` / `//...`), and
+/// drive paths cleanly without triggering SQLite's `invalid uri authority` check.
 fn encode_sqlite_uri_path(raw: &str) -> String {
     let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!("//{}", unc.replace('\\', "/"))
+        // Empty URI authority (`file://`) followed by `//server/share/...` -> `file:////...`.
+        format!("////{}", unc.replace('\\', "/"))
     } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
         let slashed = verbatim.replace('\\', "/");
         if slashed.starts_with('/') { slashed } else { format!("/{slashed}") }
     } else {
         let slashed = raw.replace('\\', "/");
-        if slashed.as_bytes().get(1) == Some(&b':') { format!("/{slashed}") } else { slashed }
+        if let Some(rest) = slashed.strip_prefix("//") {
+            // Preserve UNC / double-slash paths behind an empty URI authority (`file://`).
+            format!("////{rest}")
+        } else if slashed.as_bytes().get(1) == Some(&b':') {
+            format!("/{slashed}")
+        } else {
+            slashed
+        }
     };
     let mut encoded = String::with_capacity(normalized.len());
     for ch in normalized.chars() {
@@ -956,7 +989,10 @@ fn project_from_uri(uri: &str) -> Option<String> {
         .or_else(|| without_query.strip_prefix("file://"))
         .unwrap_or(without_query);
     let decoded = percent_decode(path_str);
-    decoded.rsplit(['/', '\\']).find(|segment| !segment.is_empty()).map(str::to_owned)
+    decoded
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
+        .map(str::to_owned)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1254,16 +1290,122 @@ mod tests {
         );
         assert_eq!(
             encode_sqlite_uri_path(r"\\?\UNC\server\share\db.sqlite"),
-            "//server/share/db.sqlite"
+            "////server/share/db.sqlite"
+        );
+        assert_eq!(
+            encode_sqlite_uri_path(r"\\server\share\db.sqlite"),
+            "////server/share/db.sqlite"
+        );
+        assert_eq!(
+            encode_sqlite_uri_path("//server/share/db.sqlite"),
+            "////server/share/db.sqlite"
         );
         assert_eq!(
             project_from_uri("file:///C:/Users/example/my%20repo?foo=1#bar"),
             Some("my repo".to_owned())
         );
+        assert_eq!(project_from_uri("file:///Users/example/repo/."), Some("repo".to_owned()));
         assert_eq!(project_from_uri(r"C:\Users\example\win-repo\"), Some("win-repo".to_owned()));
         let normalized = classify_transcript_path(Path::new(
             "/tmp/brain/conv-a/../conv-b/.system_generated/logs/transcript.jsonl",
         ));
         assert_eq!(normalized, Some(("conv-b".to_owned(), true)));
+    }
+
+    #[test]
+    fn tight_memory_budget_on_summary_metadata_returns_capacity_error() {
+        let dir = tempdir().expect("tempdir");
+        let conv = "11111111-1111-4111-8111-000000000104";
+        write_transcript(
+            dir.path(),
+            conv,
+            "transcript.jsonl",
+            &[
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-2.5-pro","input_tokens":10,"output_tokens":5}"#,
+            ],
+        );
+        let db = Connection::open(dir.path().join("conversation_summaries.db")).expect("db");
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT
+            );",
+        )
+        .expect("schema");
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (conv, "", r#"["file:///Users/example/big-project"]"#, &"a".repeat(32 * 1024)),
+        )
+        .expect("insert");
+        drop(db);
+
+        let discovery = discover_roots(&[dir.path().to_path_buf()]);
+        // Budget covers `begin` (baseline + 1 worker slot under 1.5x headroom) plus ~680 B,
+        // which fits `begin` cleanly but refuses the 32 KiB summary metadata entry.
+        let slot = model::worker_slot(false, false);
+        let budget =
+            model::BASELINE_BYTES.saturating_add(slot.saturating_mul(3) / 2).saturating_add(1024);
+        let admission = MemoryAdmission::new(
+            crate::ledger::capacity::MemoryBudget::exact(budget, "tight"),
+            crate::ledger::admission::ProcessModel::DEFAULT,
+        );
+        let decoding = Decoding {
+            admission: &admission,
+            workers: NonZeroUsize::new(1).expect("non-zero"),
+            slot,
+        };
+        let err = ingest_discovery_with_admission(
+            discovery,
+            &[dir.path().to_path_buf()],
+            true,
+            &decoding,
+        )
+        .expect_err("tight budget must refuse summary metadata");
+        assert!(
+            matches!(err, AdapterError::Capacity(_)),
+            "expected AdapterError::Capacity, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_summary_db_escaping_declared_root_is_ignored() {
+        let outside = tempdir().expect("outside tempdir");
+        let root = tempdir().expect("root tempdir");
+        let conv = "11111111-1111-4111-8111-000000000105";
+        write_transcript(
+            root.path(),
+            conv,
+            "transcript.jsonl",
+            &[
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-2.5-pro","input_tokens":10,"output_tokens":5}"#,
+            ],
+        );
+        let outside_db = outside.path().join("conversation_summaries.db");
+        let db = Connection::open(&outside_db).expect("outside db");
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT
+            );",
+        )
+        .expect("schema");
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (conv, "", r#"["file:///Users/example/escaped-project"]"#, "escaped-agent"),
+        )
+        .expect("insert");
+        drop(db);
+        std::os::unix::fs::symlink(&outside_db, root.path().join("conversation_summaries.db"))
+            .expect("symlink");
+
+        let ingested = ingest_root(root.path()).expect("ingests");
+        let thread = ingested.threads.values().next().expect("thread");
+        assert_eq!(thread.project, Basis::Unknown, "escaping symlink DB must not enrich thread");
+        assert_eq!(thread.purpose, Basis::Unknown, "escaping symlink DB must not enrich thread");
     }
 }
