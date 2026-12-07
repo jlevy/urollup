@@ -86,9 +86,9 @@ impl ColorEnvironment {
 
 /// The process exit classes milestone 0.1 can produce.
 ///
-/// The full contract in design §6.5 also defines 3 (unmet coverage), 4 (exceeded
-/// threshold) and 130 (interrupted); those variants are added with the features that
-/// produce them, so no variant exists that nothing returns.
+/// The full contract in design §6.5 also defines 4 (exceeded threshold) and 130
+/// (interrupted); those variants are added with the features that produce them, so no
+/// variant exists that nothing returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     /// Complete success.
@@ -97,6 +97,8 @@ pub enum Exit {
     Runtime,
     /// Invalid invocation or request.
     Usage,
+    /// A required coverage condition was unmet (such as `--require-priced`).
+    CoverageUnmet,
 }
 
 impl Exit {
@@ -106,6 +108,7 @@ impl Exit {
             Self::Success => 0,
             Self::Runtime => 1,
             Self::Usage => 2,
+            Self::CoverageUnmet => 3,
         }
     }
 }
@@ -212,6 +215,16 @@ struct SelectionArgs {
     /// Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
     #[arg(long, value_name = "N")]
     max_rows: Option<u64>,
+
+    #[command(flatten)]
+    pricing: PricingArgs,
+}
+
+#[derive(Clone, Debug, Default, Args)]
+struct PricingArgs {
+    /// Exit with status 3 if any counted request or token lacks a matching list-price rate
+    #[arg(long)]
+    require_priced: bool,
 }
 
 /// `report` arguments: the shared selection plus the breakdowns only `report` prints.
@@ -357,11 +370,25 @@ where
         let _ = stderr.write_all(stats.render(total).as_bytes()).and_then(|()| stderr.flush());
     }
     match result {
-        Ok(output) => finish_stdout(
-            stdout.write_all(output.as_bytes()).and_then(|()| stdout.flush()),
-            stderr,
-            stderr_color,
-        ),
+        Ok(output) => {
+            let write_exit = finish_stdout(
+                stdout.write_all(output.text.as_bytes()).and_then(|()| stdout.flush()),
+                stderr,
+                stderr_color,
+            );
+            if write_exit != Exit::Success {
+                return write_exit;
+            }
+            if let Some(message) = output.coverage_unmet {
+                report_failure(
+                    stderr,
+                    &Failure { exit: Exit::CoverageUnmet, message },
+                    stderr_color,
+                )
+            } else {
+                Exit::Success
+            }
+        }
         Err(failure) => report_failure(stderr, &failure, stderr_color),
     }
 }
@@ -1291,7 +1318,13 @@ impl Failure {
     }
 }
 
-fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<String, Failure> {
+#[derive(Debug)]
+struct CommandOutput {
+    text: String,
+    coverage_unmet: Option<String>,
+}
+
+fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandOutput, Failure> {
     let args = command.args();
     let timezone = ResolvedTimeZone::resolve(args.timezone.as_deref())
         .map_err(|error| Failure::usage(error.to_string()))?;
@@ -1329,41 +1362,52 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<String, 
     let sources = corpus.sources();
     let metadata = QueryMetadata::new(command.name(), selection_name, scope, &timezone);
 
-    let mut output = match command {
+    let (mut output, pricing) = match command {
         Command::Report(report_args) => {
             let groups = report_args.group_by.iter().copied().map(GroupBy::from).collect();
             let document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            match args.format {
+            let text = match args.format {
                 OutputFormat::Table => crate::render::report(&document, color),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
-            }
+            };
+            (text, document.pricing)
         }
         Command::Daily(_) => {
             let document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            match args.format {
+            let text = match args.format {
                 OutputFormat::Table => crate::render::daily(&document, color),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
-            }
+            };
+            (text, document.pricing)
         }
         Command::Sessions(_) => {
             let document = sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            match args.format {
+            let text = match args.format {
                 OutputFormat::Table => crate::render::sessions(&document, color),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
-            }
+            };
+            (text, document.pricing)
         }
     };
     if !output.ends_with('\n') {
         output.push('\n');
     }
+    let coverage_unmet = if args.pricing.require_priced && pricing.has_unpriced() {
+        Some(format!(
+            "pricing coverage unmet (--require-priced): {} unpriced request(s), {} partially priced request(s), {} unpriced token(s)",
+            pricing.unpriced_requests, pricing.partially_priced_requests, pricing.unpriced_tokens
+        ))
+    } else {
+        None
+    };
     stats.phase("query_render", started);
-    Ok(output)
+    Ok(CommandOutput { text: output, coverage_unmet })
 }
 
 fn selection_name(query: &SelectionQuery) -> String {
@@ -1607,6 +1651,7 @@ mod tests {
         assert_eq!(Exit::Success.code(), 0);
         assert_eq!(Exit::Runtime.code(), 1);
         assert_eq!(Exit::Usage.code(), 2);
+        assert_eq!(Exit::CoverageUnmet.code(), 3);
     }
 
     #[test]
@@ -2770,9 +2815,9 @@ mod tests {
             .expect("parse args");
             let output = execute(&cli.command, false, &mut Stats::default())
                 .expect("direct brain/ or conversation dir ingests cleanly");
-            let json: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-            assert_eq!(json["totals"]["requests"]["owned"], 1, "for {explicit:?}: {output}");
-            assert_eq!(json["totals"]["tokens"]["total"], 150, "for {explicit:?}: {output}");
+            let json: serde_json::Value = serde_json::from_str(&output.text).expect("valid json");
+            assert_eq!(json["totals"]["requests"]["owned"], 1, "for {explicit:?}: {}", output.text);
+            assert_eq!(json["totals"]["tokens"]["total"], 150, "for {explicit:?}: {}", output.text);
         }
     }
 

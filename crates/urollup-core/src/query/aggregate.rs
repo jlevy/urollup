@@ -5,6 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::Date;
 
+use crate::accounting::pricing::builtin::{
+    BUILTIN_REVIEWED_DATE, BUILTIN_TABLE_VERSION, builtin_price_table, default_pricing_policy,
+    is_table_stale,
+};
+use crate::accounting::pricing::request::{RequestPrice, price_request};
+use crate::accounting::pricing::totals::CostTotals;
 use crate::accounting::totals::{Completeness, PartialReason, ledger_totals, selection_totals};
 use crate::adapters::Ingested;
 use crate::ledger::diagnostics::{Diagnostic, DiagnosticCode};
@@ -15,10 +21,10 @@ use crate::ledger::tokens::TokenMeasures;
 use crate::selection::{Agent, IndexedSession, SessionIndex};
 
 use super::{
-    AggregateTotals, CoverageSummary, DailyDocument, DailyRow, DiagnosticSummary, GapSummary,
-    GroupBy, GroupRow, QueryError, QueryMetadata, QuerySource, REPORT_SCHEMA_VERSION,
-    ReportDocument, RequestCounts, ResolvedTimeZone, SessionRow, SessionsDocument, SideTotals,
-    SizeSummary, TokenCounts,
+    AggregateTotals, CacheSummary, CostSummary, CoverageSummary, DailyDocument, DailyRow,
+    DiagnosticSummary, GapSummary, GroupBy, GroupRow, PricingSummary, QueryError, QueryMetadata,
+    QuerySource, REPORT_SCHEMA_VERSION, ReportDocument, RequestCounts, ResolvedTimeZone,
+    SessionRow, SessionsDocument, SideTotals, SizeSummary, TokenCounts,
 };
 
 #[derive(Clone, Copy)]
@@ -28,16 +34,23 @@ enum OwnershipClass {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Accumulator {
     requests: RequestCounts,
     tokens: TokenMeasures,
+    cost: CostTotals,
 }
 
 impl Accumulator {
-    fn add(&mut self, ownership: OwnershipClass, tokens: TokenMeasures) -> Result<(), QueryError> {
+    fn add(
+        &mut self,
+        ownership: OwnershipClass,
+        tokens: TokenMeasures,
+        priced: &RequestPrice,
+    ) -> Result<(), QueryError> {
         add_request_count(&mut self.requests, ownership)?;
         self.tokens = self.tokens.checked_add(&tokens)?;
+        self.cost.add(priced)?;
         Ok(())
     }
 
@@ -47,8 +60,122 @@ impl Accumulator {
             value,
             requests: self.requests,
             tokens: TokenCounts::from_measures(self.tokens)?,
+            cost: cost_summary(&self.cost),
         })
     }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PricingAccumulator {
+    totals: CostTotals,
+    unpriced_reasons: BTreeMap<&'static str, u64>,
+    latest_date: Option<Date>,
+}
+
+impl PricingAccumulator {
+    fn add(&mut self, priced: &RequestPrice, date: Option<Date>) -> Result<(), QueryError> {
+        self.totals.add(priced)?;
+        if let Some(date) = date {
+            self.latest_date = self.latest_date.max(Some(date));
+        }
+        for model in &priced.models {
+            if let Some(reason) = model.price.unmatched {
+                let entry = self.unpriced_reasons.entry(reason.token()).or_insert(0);
+                *entry = checked_count(*entry, 1, "unpriced reasons")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn into_summary(self) -> PricingSummary {
+        PricingSummary {
+            table: BUILTIN_TABLE_VERSION.to_owned(),
+            reviewed: BUILTIN_REVIEWED_DATE.to_owned(),
+            stale: is_table_stale(self.latest_date),
+            known_amounts: self.totals.known_amounts,
+            priced_requests: self.totals.priced_requests,
+            default_assumed_requests: self.totals.default_assumed_requests,
+            partially_priced_requests: self.totals.partially_priced_requests,
+            unpriced_requests: self.totals.unpriced_requests,
+            unknown_usage_requests: self.totals.unknown_usage_requests,
+            priced_tokens: self.totals.priced_tokens,
+            unpriced_tokens: self.totals.unpriced_tokens,
+            unpriced_reasons: self
+                .unpriced_reasons
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        }
+    }
+}
+
+fn cost_summary(totals: &CostTotals) -> CostSummary {
+    CostSummary {
+        known_amounts: totals.known_amounts.clone(),
+        priced_tokens: totals.priced_tokens,
+        unpriced_tokens: totals.unpriced_tokens,
+        complete: totals.unpriced_requests == 0
+            && totals.partially_priced_requests == 0
+            && totals.unpriced_tokens == 0
+            && totals.unknown_usage_requests == 0,
+    }
+}
+
+fn price_selected(selected: &SelectedRequest<'_>) -> Result<RequestPrice, QueryError> {
+    let table = builtin_price_table();
+    let defaults = default_pricing_policy(selected.agent);
+    Ok(price_request(selected.request, table, defaults, None)?)
+}
+
+fn pricing_summary(
+    requests: &[SelectedRequest<'_>],
+    timezone: &ResolvedTimeZone,
+) -> Result<PricingSummary, QueryError> {
+    let mut acc = PricingAccumulator::default();
+    for selected in requests {
+        let priced = price_selected(selected)?;
+        let date = request_date(selected.request, timezone);
+        acc.add(&priced, date)?;
+    }
+    Ok(acc.into_summary())
+}
+
+fn cache_summary(requests: &[SelectedRequest<'_>]) -> Result<CacheSummary, QueryError> {
+    let mut summary = CacheSummary::default();
+    let mut cache_read_sum: Option<u64> = None;
+    let mut inclusive_input_sum: Option<u64> = None;
+    for selected in requests {
+        let Some(usage) = &selected.request.usage else {
+            summary.requests_with_unknown_cache =
+                checked_count(summary.requests_with_unknown_cache, 1, "cache requests")?;
+            continue;
+        };
+        let measures = TokenMeasures::from(usage.revision.usage);
+        if measures.cache_write()?.is_some_and(|w| w > 0) {
+            summary.requests_with_cache_write =
+                checked_count(summary.requests_with_cache_write, 1, "cache requests")?;
+        }
+        let Some(read) = measures.cache_read else {
+            summary.requests_with_unknown_cache =
+                checked_count(summary.requests_with_unknown_cache, 1, "cache requests")?;
+            continue;
+        };
+        summary.requests_with_known_cache =
+            checked_count(summary.requests_with_known_cache, 1, "cache requests")?;
+        if read > 0 {
+            summary.requests_with_cache_read =
+                checked_count(summary.requests_with_cache_read, 1, "cache requests")?;
+        }
+        cache_read_sum =
+            Some(checked_count(cache_read_sum.unwrap_or(0), read, "cache read tokens")?);
+        if let Some(input) = measures.inclusive_input()? {
+            inclusive_input_sum =
+                Some(checked_count(inclusive_input_sum.unwrap_or(0), input, "inclusive input")?);
+        }
+    }
+    summary.cache_read_tokens = cache_read_sum;
+    summary.inclusive_input_tokens = inclusive_input_sum;
+    Ok(summary)
 }
 
 /// Builds the full session report over selected threads.
@@ -66,10 +193,15 @@ pub fn report(
     let requests: Vec<_> = selected_requests(sources, selected, all).collect();
     let coverage =
         coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
+    let utc = ResolvedTimeZone::resolve(Some("UTC"))?;
+    let pricing = pricing_summary(&requests, &utc)?;
+    let cache = cache_summary(&requests)?;
     Ok(ReportDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
         coverage,
+        pricing,
+        cache,
         diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
         breakdowns: breakdowns(&requests, index, groups)?,
         sizes: size_summary(&requests)?,
@@ -92,11 +224,16 @@ pub fn daily(
     let coverage =
         coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
     let mut dated: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
+    let mut pricing_acc = PricingAccumulator::default();
     for selected_request in &requests {
-        let date = request_date(selected_request.request, timezone).map(|date| date.to_string());
+        let priced = price_selected(selected_request)?;
+        let req_date = request_date(selected_request.request, timezone);
+        pricing_acc.add(&priced, req_date)?;
+        let date = req_date.map(|date| date.to_string());
         dated.entry(date).or_default().add(
             ownership_class(&selected_request.request.ownership),
             selected_request.measures(),
+            &priced,
         )?;
     }
     let mut rows: Vec<_> = dated
@@ -106,6 +243,7 @@ pub fn daily(
                 date,
                 requests: row.requests,
                 tokens: TokenCounts::from_measures(row.tokens)?,
+                cost: cost_summary(&row.cost),
             })
         })
         .collect::<Result<_, QueryError>>()?;
@@ -119,6 +257,7 @@ pub fn daily(
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
         coverage,
+        pricing: pricing_acc.into_summary(),
         rows,
         diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
     })
@@ -139,7 +278,7 @@ enum SessionGroup {
 
 /// One session row's totals, the calendar extent `daily` would show for them, and the
 /// agent whose source reported its requests.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct SessionAccumulator {
     source: Option<Agent>,
     totals: Accumulator,
@@ -176,6 +315,7 @@ pub fn sessions(
         .collect();
     let mut partial_threads: BTreeSet<AnalyticalId> = BTreeSet::new();
     let mut partial_unowned: BTreeSet<Agent> = BTreeSet::new();
+    let mut pricing_acc = PricingAccumulator::default();
     // Walk one source at a time, where its agent is in scope, so the requests every
     // command selects need not each carry an agent.
     for source in sources {
@@ -210,7 +350,7 @@ pub fn sessions(
                 Counting::CopyOnly => {}
             }
         }
-        for selected_request in source_requests(source.ingested, selected, all) {
+        for selected_request in source_requests(source.agent, source.ingested, selected, all) {
             let ownership = &selected_request.request.ownership;
             let group = match ownership {
                 Ownership::Owned { thread } => SessionGroup::Thread(thread.clone()),
@@ -218,13 +358,16 @@ pub fn sessions(
                     SessionGroup::Unowned(source.agent)
                 }
             };
+            let priced = price_selected(&selected_request)?;
+            let req_date = request_date(selected_request.request, timezone);
+            pricing_acc.add(&priced, req_date)?;
             let row = groups.entry(group).or_default();
             row.source.get_or_insert(source.agent);
             if selected_request.request.usage.is_none() {
                 row.partial = true;
             }
-            row.totals.add(ownership_class(ownership), selected_request.measures())?;
-            match request_date(selected_request.request, timezone) {
+            row.totals.add(ownership_class(ownership), selected_request.measures(), &priced)?;
+            match req_date {
                 Some(date) => row.last_date = row.last_date.max(Some(date)),
                 None => {
                     row.undated_requests =
@@ -260,6 +403,7 @@ pub fn sessions(
                 project: indexed.and_then(|session| session.thread.project.value()).cloned(),
                 requests: row.totals.requests,
                 tokens: TokenCounts::from_measures(row.totals.tokens)?,
+                cost: cost_summary(&row.totals.cost),
                 last_date: row.last_date.map(|date| date.to_string()),
                 undated_requests: row.undated_requests,
                 partial,
@@ -270,6 +414,7 @@ pub fn sessions(
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
         coverage,
+        pricing: pricing_acc.into_summary(),
         rows,
         diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
     })
@@ -580,6 +725,7 @@ fn diagnostic_summaries(
 }
 
 struct SelectedRequest<'a> {
+    agent: Agent,
     request: &'a Request,
 }
 
@@ -598,11 +744,14 @@ fn selected_requests<'a>(
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
 ) -> impl Iterator<Item = SelectedRequest<'a>> {
-    sources.iter().flat_map(move |source| source_requests(source.ingested, selected, all))
+    sources
+        .iter()
+        .flat_map(move |source| source_requests(source.agent, source.ingested, selected, all))
 }
 
 /// One source's counted requests inside the selection, in ledger order.
 fn source_requests<'a>(
+    agent: Agent,
     ingested: &'a Ingested,
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
@@ -613,7 +762,7 @@ fn source_requests<'a>(
         .values()
         .filter(|request| request.counting == Counting::Counted)
         .filter(move |request| all || request_is_inside(request, selected))
-        .map(|request| SelectedRequest { request })
+        .map(move |request| SelectedRequest { agent, request })
 }
 
 /// The calendar date `daily` buckets a request under: its last, else its first, timestamp
@@ -658,22 +807,30 @@ fn breakdowns(
         let mut rows: BTreeMap<String, Accumulator> = BTreeMap::new();
         for selected in requests {
             let ownership = ownership_class(&selected.request.ownership);
+            let priced = price_selected(selected)?;
             if group == GroupBy::Model
                 && let Some(usage) = &selected.request.usage
                 && !usage.revision.model_usage.is_empty()
             {
-                for component in &usage.revision.model_usage {
+                for (component, model_price) in usage.revision.model_usage.iter().zip(priced.models)
+                {
                     let value = component
                         .model
                         .as_ref()
                         .map_or("unknown", |model| model.name.as_str())
                         .to_owned();
-                    rows.entry(value).or_default().add(ownership, component.usage.into())?;
+                    let component_price =
+                        RequestPrice { missing_usage: false, models: vec![model_price] };
+                    rows.entry(value).or_default().add(
+                        ownership,
+                        component.usage.into(),
+                        &component_price,
+                    )?;
                 }
                 continue;
             }
             let value = group_value(group, selected.request, index);
-            rows.entry(value).or_default().add(ownership, selected.measures())?;
+            rows.entry(value).or_default().add(ownership, selected.measures(), &priced)?;
         }
         let rows = rows
             .into_iter()

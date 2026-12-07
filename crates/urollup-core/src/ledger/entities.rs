@@ -232,6 +232,8 @@ pub struct ServiceTier {
 pub struct PricingContext {
     /// Recorded provider identifier; absent is unknown, not a first-party guarantee.
     pub provider: Option<Name>,
+    /// Recorded billing channel, if available independently of the provider.
+    pub billing_channel: Option<Name>,
     /// Recorded service tier, including unrecognized values.
     pub service_tier: Option<ServiceTier>,
     /// Recorded inference speed, such as Claude fast mode.
@@ -270,6 +272,7 @@ thread_local! {
 /// cache, and no successful result holds it (`ledger::admission`).
 static PLACEHOLDER_PRICING: PricingContext = PricingContext {
     provider: None,
+    billing_channel: None,
     service_tier: None,
     speed: None,
     inference_geo: None,

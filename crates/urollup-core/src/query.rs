@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use jiff::tz::TimeZone;
 use serde::Serialize;
 
+use crate::accounting::money::Decimal;
+use crate::accounting::pricing::PricingError;
 use crate::adapters::Ingested;
 use crate::ledger::tokens::{TokenMeasures, TokenOverflow};
 use crate::selection::{Agent, Scope};
@@ -86,6 +88,7 @@ fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
     }
     if stripped.starts_with('/')
         && let Ok(meta) = std::fs::metadata(stripped)
+        && meta.is_file()
         && meta.len() <= 1024 * 1024
         && let Ok(bytes) = std::fs::read(stripped)
         && let Ok(zone) = TimeZone::tzif(stripped, &bytes)
@@ -323,6 +326,77 @@ pub struct DiagnosticSummary {
     pub detail: String,
 }
 
+/// List-price cost estimate for one row or group, keeping currencies separate.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CostSummary {
+    /// Known list-price totals per uppercase ISO currency code (exact decimal strings).
+    pub known_amounts: BTreeMap<String, Decimal>,
+    /// Known tokens that matched a rate.
+    pub priced_tokens: u64,
+    /// Known tokens without a matching rate; never treated as free.
+    pub unpriced_tokens: u64,
+    /// True when every request in this row/group was fully priced (with or without explicit
+    /// valuation defaults) and had no unpriced tokens or unknown usage.
+    pub complete: bool,
+}
+
+/// Document-level list-price estimate, pricing basis, staleness, and coverage (`uro-7nhm`,
+/// `uro-unf7`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PricingSummary {
+    /// Reviewed price table revision identifier.
+    pub table: String,
+    /// ISO calendar date when the bundled price table was last reviewed.
+    pub reviewed: String,
+    /// Whether the latest dated request in this query is more than 90 days newer than `reviewed`.
+    pub stale: bool,
+    /// Known list-price totals per uppercase ISO currency code (exact decimal strings).
+    pub known_amounts: BTreeMap<String, Decimal>,
+    /// Requests fully priced from recorded pricing context without defaults.
+    pub priced_requests: u64,
+    /// Requests fully priced after applying documented valuation defaults.
+    pub default_assumed_requests: u64,
+    /// Requests with some priced tokens and some unpriced tokens or unknown usage.
+    pub partially_priced_requests: u64,
+    /// Requests with no priced tokens.
+    pub unpriced_requests: u64,
+    /// Requests with unknown native usage quantities.
+    pub unknown_usage_requests: u64,
+    /// Known tokens to which a rate was applied.
+    pub priced_tokens: u64,
+    /// Known tokens without a matching rate; never treated as zero-cost.
+    pub unpriced_tokens: u64,
+    /// Counts of unmatched model components grouped by stable unpriced reason token.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unpriced_reasons: BTreeMap<String, u64>,
+}
+
+impl PricingSummary {
+    /// Whether any counted request or token in this summary lacked full pricing coverage.
+    pub const fn has_unpriced(&self) -> bool {
+        self.unpriced_requests > 0 || self.partially_priced_requests > 0 || self.unpriced_tokens > 0
+    }
+}
+
+/// Cache-request coverage and aggregate cache volume (`uro-381f`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CacheSummary {
+    /// Counted requests with at least one cache-read token.
+    pub requests_with_cache_read: u64,
+    /// Counted requests with at least one cache-write token.
+    pub requests_with_cache_write: u64,
+    /// Counted requests with known cache-read counts (denominator for cache-read rates).
+    pub requests_with_known_cache: u64,
+    /// Counted requests with unknown cache-read counts or missing usage.
+    pub requests_with_unknown_cache: u64,
+    /// Sum of cache-read tokens across requests with known cache counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    /// Sum of inclusive input tokens across requests with known cache counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inclusive_input_tokens: Option<u64>,
+}
+
 /// One grouped report row.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct GroupRow {
@@ -334,6 +408,8 @@ pub struct GroupRow {
     pub requests: RequestCounts,
     /// Counted tokens.
     pub tokens: TokenCounts,
+    /// List-price cost estimate for this group.
+    pub cost: CostSummary,
 }
 
 /// Exact input-size percentiles over counted usage-bearing requests.
@@ -364,6 +440,10 @@ pub struct ReportDocument {
     pub query: QueryMetadata,
     /// Coverage counters.
     pub coverage: CoverageSummary,
+    /// List-price cost estimate and pricing coverage.
+    pub pricing: PricingSummary,
+    /// Cache-request coverage and volume metrics.
+    pub cache: CacheSummary,
     /// One diagnostic row per code, in stable code order.
     pub diagnostics: Vec<DiagnosticSummary>,
     /// Counted and non-additive totals.
@@ -383,6 +463,8 @@ pub struct DailyRow {
     pub requests: RequestCounts,
     /// Counted tokens.
     pub tokens: TokenCounts,
+    /// List-price cost estimate for this calendar date.
+    pub cost: CostSummary,
 }
 
 /// One session row from `sessions`.
@@ -410,6 +492,8 @@ pub struct SessionRow {
     pub requests: RequestCounts,
     /// Counted tokens.
     pub tokens: TokenCounts,
+    /// List-price cost estimate for this session row.
+    pub cost: CostSummary,
     /// Calendar date, in the report timezone, of the row's latest dated counted request:
     /// the last date `daily` would show for these requests. `None` when none is dated.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,6 +515,8 @@ pub struct DailyDocument {
     pub query: QueryMetadata,
     /// Shared coverage counters, partial reasons, and gaps.
     pub coverage: CoverageSummary,
+    /// List-price cost estimate and pricing coverage.
+    pub pricing: PricingSummary,
     /// Calendar rows in ascending date order, with the unknown bucket last.
     pub rows: Vec<DailyRow>,
     /// One diagnostic row per code relevant to the selection, in stable code order.
@@ -446,6 +532,8 @@ pub struct SessionsDocument {
     pub query: QueryMetadata,
     /// Shared coverage counters, partial reasons, and gaps.
     pub coverage: CoverageSummary,
+    /// List-price cost estimate and pricing coverage.
+    pub pricing: PricingSummary,
     /// One unowned row per agent that has unowned requests, in agent order, then thread
     /// rows in analytical-ID order.
     pub rows: Vec<SessionRow>,
@@ -477,4 +565,7 @@ pub enum QueryError {
     /// Token aggregation overflowed.
     #[error(transparent)]
     Tokens(#[from] TokenOverflow),
+    /// Pricing arithmetic overflowed.
+    #[error(transparent)]
+    Pricing(#[from] PricingError),
 }

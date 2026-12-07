@@ -1407,8 +1407,8 @@ fn build_request(
 
 /// The pricing dimensions a conflicting-context detail can name, in merge order, which
 /// admission charges with the detail's text.
-pub(crate) const PRICING_DIMENSIONS: [&str; 4] =
-    ["provider", "service_tier", "speed", "inference_geo"];
+pub(crate) const PRICING_DIMENSIONS: [&str; 5] =
+    ["provider", "billing_channel", "service_tier", "speed", "inference_geo"];
 
 /// Merges the pricing context of a request's originals; copies never contribute.
 ///
@@ -1426,13 +1426,20 @@ fn pricing_context(
     let contexts: Vec<&PricingContext> =
         carriers.iter().filter_map(|record| record.pricing.map(Pricing::context)).collect();
     let first = carriers.first()?.pricing?;
-    let [provider, service_tier, speed, inference_geo] = PRICING_DIMENSIONS;
+    let [provider, billing_channel, service_tier, speed, inference_geo] = PRICING_DIMENSIONS;
     let mut conflicts = Vec::new();
     let merged = PricingContext {
         provider: merged_dimension(
             &contexts,
             provider,
             |c| c.provider,
+            Name::as_str,
+            &mut conflicts,
+        ),
+        billing_channel: merged_dimension(
+            &contexts,
+            billing_channel,
+            |c| c.billing_channel,
             Name::as_str,
             &mut conflicts,
         ),

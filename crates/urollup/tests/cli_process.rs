@@ -566,3 +566,57 @@ fn an_inconsistent_codex_record_is_a_gap_beside_a_claude_session() {
         }])
     );
 }
+
+#[test]
+fn require_priced_exits_zero_when_fully_priced_and_three_when_unpriced() {
+    let priced_fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/claude-project/block-record-selection"
+    );
+    let unpriced_fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/antigravity/planner-and-checkpoint"
+    );
+    let run = |source: &str| {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args([
+                "report",
+                "--all",
+                "--source",
+                source,
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+                "--require-priced",
+            ])
+            .env("NO_COLOR", "1")
+            .env_remove("UROLLUP_JOBS")
+            .env_remove("UROLLUP_STATS")
+            .env_remove("UROLLUP_MAX_RAM")
+            .output()
+            .expect("urollup runs")
+    };
+
+    let ok = run(priced_fixture);
+    assert_eq!(ok.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok.stdout).expect("valid JSON");
+    assert!(ok_json["pricing"]["known_amounts"]["USD"].as_str().is_some());
+
+    let unmet = run(unpriced_fixture);
+    assert_eq!(
+        unmet.status.code(),
+        Some(3),
+        "unpriced fixture must exit 3 under --require-priced; stderr: {}",
+        String::from_utf8_lossy(&unmet.stderr)
+    );
+    let unmet_json: serde_json::Value =
+        serde_json::from_slice(&unmet.stdout).expect("stdout still carries JSON on exit 3");
+    assert!(unmet_json["pricing"]["unpriced_requests"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        String::from_utf8_lossy(&unmet.stderr).contains("pricing coverage unmet"),
+        "stderr: {}",
+        String::from_utf8_lossy(&unmet.stderr)
+    );
+}

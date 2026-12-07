@@ -90,9 +90,9 @@ diagnostic detail; keep it local unless you have reviewed it for the intended re
 | Weeks and months | No native command yet; daily token sums can be rebucketed externally | Native calendar queries and explicit week start |
 | Claude versus Codex | Session rows identify agent; explicit roots can isolate one agent | First-class agent filter/grouping |
 | Provider and account | Provider grouping absent; `report --group-by account` is accepted, but every row is `unknown` because no adapter records an account | Recorded or explicitly mapped provider basis; unknown account retained |
-| Cache-read and cache-write tokens | Available; JSON output also splits writes by recorded lifetime | Request hit counts/rates and field-availability coverage |
+| Cache-read and cache-write tokens | Available; `report` also exposes cache-read/write request counts and known/unknown cache coverage (`cache`) | Per-dimension cache breakdowns |
 | Tool calls and usage durations | Not exposed by current reports | Native evidence, tool counts and separate time measures |
-| API list-price estimate | Not implemented | Reviewed rates, request-level matching and coverage |
+| API list-price estimate | Available offline in `report`, `daily` and `sessions` with exact decimal money, pricing coverage, staleness and `--require-priced` | Custom `--prices` override files and counterfactual price dates |
 | Requery without original logs | Not implemented | Existing summary/bundle and export design |
 
 ## Cache Tokens and Cache Hits
@@ -145,11 +145,12 @@ Two useful rates answer different questions:
   with observed cache-read status.
   Requests whose status is unknown need a separate count.
 
-The current CLI exposes token sums, not the second rate’s request populations.
-Those counts cannot be recovered from token totals alone.
-An absent field is not zero; current aggregate sums also do not say how many requests
-lacked each field. `coverage.complete` describes the implemented request-accounting
-policy, not complete observation of every cache, tool, timing or pricing dimension.
+`report` exposes both rates’ underlying populations in its `cache` block
+(`requests_with_cache_read`, `requests_with_cache_write`, `requests_with_known_cache`,
+`requests_with_unknown_cache`, `cache_read_tokens`, `inclusive_input_tokens`). An absent
+field is not zero; `coverage.complete` describes the implemented request-accounting
+policy, while `pricing` reports priced, default-assumed, partial, and unpriced request
+and token populations separately.
 
 ## List-Price Valuation
 

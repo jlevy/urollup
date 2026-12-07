@@ -36,6 +36,14 @@ Output         1,470
 Reasoning      300
 Total tokens   30,335
 
+COST (list-price estimate)
+Estimate  $0.0369
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  6 default-assumed  0 partial  0 unpriced  (30,335 priced / 0 unpriced tokens)
+
+CACHE
+Requests  6 cache-read  2 cache-write  (6 known / 0 unknown cache)  Read share 77.9%
+
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
@@ -44,9 +52,9 @@ REQUEST SIZES (inclusive input tokens)
 Count 6  p50 2,230  p90 12,000  p99 12,000  max 12,000
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-claude-sonnet-4-5 | 3 | 3,865 | 170 | 4,035
-gpt-5.2-codex | 3 | 25,000 | 1,300 | 26,300
+VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+claude-sonnet-4-5 | 3 | 3,865 | 170 | 4,035 | $0.0049
+gpt-5.2-codex | 3 | 25,000 | 1,300 | 26,300 | $0.0320
 
 DIAGNOSTICS
 conflicting-owners x4: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
@@ -60,13 +68,18 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-unowned | claude | - | 1 | 2,230 | 80 | 2,310
-unowned | codex | - | 1 | 12,000 | 600 | 12,600
-thr-v1-1ctftnp1tgm3qwb85vbdshjahb | claude | project | 1 | 515 | 40 | 555
-thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 1 | 8,000 | 400 | 8,400
-thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 1 | 5,000 | 300 | 5,300
-thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 1 | 1,120 | 50 | 1,170
+THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+unowned | claude | - | 1 | 2,230 | 80 | 2,310 | $0.0026
+unowned | codex | - | 1 | 12,000 | 600 | 12,600 | $0.0152
+thr-v1-1ctftnp1tgm3qwb85vbdshjahb | claude | project | 1 | 515 | 40 | 555 | $0.0008
+thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 1 | 8,000 | 400 | 8,400 | $0.0102
+thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 1 | 5,000 | 300 | 5,300 | $0.0067
+thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 1 | 1,120 | 50 | 1,170 | $0.0015
+
+COST (list-price estimate)
+Estimate  $0.0369
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  6 default-assumed  0 partial  0 unpriced  (30,335 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -104,6 +117,21 @@ $ urollup sessions --all --format json --timezone UTC
       "tokens": {}
     }
   },
+  "pricing": {
+    "table": "urollup-2026.12",
+    "reviewed": "2026-12-06",
+    "stale": false,
+    "known_amounts": {
+      "USD": "0.036945"
+    },
+    "priced_requests": 0,
+    "default_assumed_requests": 6,
+    "partially_priced_requests": 0,
+    "unpriced_requests": 0,
+    "unknown_usage_requests": 0,
+    "priced_tokens": 30335,
+    "unpriced_tokens": 0
+  },
   "rows": [
     {
       "thread": null,
@@ -122,6 +150,14 @@ $ urollup sessions --all --format json --timezone UTC
         "cache_write_1h": 0,
         "output": 80,
         "total": 2310
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.00264"
+        },
+        "priced_tokens": 2310,
+        "unpriced_tokens": 0,
+        "complete": true
       },
       "last_date": "2026-09-05",
       "undated_requests": 0,
@@ -144,6 +180,14 @@ $ urollup sessions --all --format json --timezone UTC
         "output": 600,
         "reasoning": 200,
         "total": 12600
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.015225"
+        },
+        "priced_tokens": 12600,
+        "unpriced_tokens": 0,
+        "complete": true
       },
       "last_date": "2026-09-05",
       "undated_requests": 0,
@@ -168,6 +212,14 @@ $ urollup sessions --all --format json --timezone UTC
         "output": 40,
         "total": 555
       },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.000795"
+        },
+        "priced_tokens": 555,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -190,6 +242,14 @@ $ urollup sessions --all --format json --timezone UTC
         "output": 400,
         "reasoning": 100,
         "total": 8400
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.01015"
+        },
+        "priced_tokens": 8400,
+        "unpriced_tokens": 0,
+        "complete": true
       },
       "last_date": "2026-09-05",
       "undated_requests": 0,
@@ -214,6 +274,14 @@ $ urollup sessions --all --format json --timezone UTC
         "reasoning": 0,
         "total": 5300
       },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.00665"
+        },
+        "priced_tokens": 5300,
+        "unpriced_tokens": 0,
+        "complete": true
+      },
       "last_date": "2026-09-05",
       "undated_requests": 0,
       "partial": false
@@ -236,6 +304,14 @@ $ urollup sessions --all --format json --timezone UTC
         "cache_write_1h": 0,
         "output": 50,
         "total": 1170
+      },
+      "cost": {
+        "known_amounts": {
+          "USD": "0.001485"
+        },
+        "priced_tokens": 1170,
+        "unpriced_tokens": 0,
+        "complete": true
       },
       "last_date": "2026-09-05",
       "undated_requests": 0,
@@ -268,8 +344,13 @@ $ urollup sessions --session 00000000-0000-4000-8000-001700000001 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 2 | 3,350 | 130 | 3,480
+THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 2 | 3,350 | 130 | 3,480 | $0.0041
+
+COST (list-price estimate)
+Estimate  $0.0041
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (3,480 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -282,8 +363,13 @@ $ urollup sessions --session 00000000-0000-4000-8000-001700000002 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-1ctftnp1tgm3qwb85vbdshjahb | claude | project | 2 | 2,745 | 120 | 2,865
+THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+thr-v1-1ctftnp1tgm3qwb85vbdshjahb | claude | project | 2 | 2,745 | 120 | 2,865 | $0.0034
+
+COST (list-price estimate)
+Estimate  $0.0034
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (2,865 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -308,6 +394,14 @@ Output         120
 Reasoning      -
 Total tokens   2,865
 
+COST (list-price estimate)
+Estimate  $0.0034
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (2,865 priced / 0 unpriced tokens)
+
+CACHE
+Requests  2 cache-read  1 cache-write  (2 known / 0 unknown cache)  Read share 91.0%
+
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
@@ -316,8 +410,8 @@ REQUEST SIZES (inclusive input tokens)
 Count 2  p50 515  p90 2,230  p99 2,230  max 2,230
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-claude-sonnet-4-5 | 2 | 2,745 | 120 | 2,865
+VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+claude-sonnet-4-5 | 2 | 2,745 | 120 | 2,865 | $0.0034
 ? 0
 ```
 
@@ -326,8 +420,13 @@ $ urollup sessions --session 019f0000-0000-7000-8000-001700000001 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 2 | 20,000 | 1,000 | 21,000
+THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 2 | 20,000 | 1,000 | 21,000 | $0.0254
+
+COST (list-price estimate)
+Estimate  $0.0254
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (21,000 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -340,8 +439,13 @@ $ urollup sessions --session 019f0000-0000-7000-8000-001700000002 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 2 | 17,000 | 900 | 17,900
+THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 2 | 17,000 | 900 | 17,900 | $0.0219
+
+COST (list-price estimate)
+Estimate  $0.0219
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (17,900 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -366,6 +470,14 @@ Output         900
 Reasoning      200
 Total tokens   17,900
 
+COST (list-price estimate)
+Estimate  $0.0219
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (17,900 priced / 0 unpriced tokens)
+
+CACHE
+Requests  2 cache-read  0 cache-write  (2 known / 0 unknown cache)  Read share 76.4%
+
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
@@ -374,8 +486,8 @@ REQUEST SIZES (inclusive input tokens)
 Count 2  p50 5,000  p90 12,000  p99 12,000  max 12,000
 
 MODEL BREAKDOWN
-VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
-gpt-5.2-codex | 2 | 17,000 | 900 | 17,900
+VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+gpt-5.2-codex | 2 | 17,000 | 900 | 17,900 | $0.0219
 ? 0
 ```
 
@@ -390,10 +502,15 @@ $ urollup sessions --session 00000000-0000-4000-8000-001700000001 --session 0000
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-unowned | claude | - | 1 | 2,230 | 80 | 2,310
-thr-v1-1ctftnp1tgm3qwb85vbdshjahb | claude | project | 1 | 515 | 40 | 555
-thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 1 | 1,120 | 50 | 1,170
+THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+unowned | claude | - | 1 | 2,230 | 80 | 2,310 | $0.0026
+thr-v1-1ctftnp1tgm3qwb85vbdshjahb | claude | project | 1 | 515 | 40 | 555 | $0.0008
+thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 1 | 1,120 | 50 | 1,170 | $0.0015
+
+COST (list-price estimate)
+Estimate  $0.0049
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (4,035 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -409,10 +526,15 @@ $ urollup sessions --session 019f0000-0000-7000-8000-001700000001 --session 019f
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-unowned | codex | - | 1 | 12,000 | 600 | 12,600
-thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 1 | 8,000 | 400 | 8,400
-thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 1 | 5,000 | 300 | 5,300
+THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+unowned | codex | - | 1 | 12,000 | 600 | 12,600 | $0.0152
+thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 1 | 8,000 | 400 | 8,400 | $0.0102
+thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 1 | 5,000 | 300 | 5,300 | $0.0067
+
+COST (list-price estimate)
+Estimate  $0.0320
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (26,300 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0

@@ -80,7 +80,12 @@ $ urollup daily --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
+DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL | COST
+
+COST (list-price estimate)
+Estimate  -
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  0 default-assumed  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -93,7 +98,12 @@ $ urollup sessions --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
+THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL | COST
+
+COST (list-price estimate)
+Estimate  -
+Table     urollup-2026.12 (reviewed 2026-12-06)
+Coverage  0 priced  0 default-assumed  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -126,6 +136,7 @@ Options:
       --no-default-sources    Read only paths named by --source
       --max-ram <SIZE>        Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
       --max-rows <N>          Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
+      --require-priced        Exit with status 3 if any counted request or token lacks a matching list-price rate
   -h, --help                  Print help (see more with '--help')
 ? 0
 ```

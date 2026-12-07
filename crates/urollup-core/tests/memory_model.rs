@@ -1206,6 +1206,7 @@ fn synthetic_input(shape: Shape, observations: usize) -> ReconcileInput {
                 let name = |dimension: &str| Name::new(&format!("{dimension}-{index:024}"));
                 observation.pricing = Some(Pricing::new(PricingContext {
                     provider: Some(name("provider")),
+                    billing_channel: Some(name("channel")),
                     service_tier: Some(ServiceTier {
                         name: name("tier"),
                         basis: TierBasis::Request,
@@ -2539,6 +2540,13 @@ fn main() {
     let started = std::time::Instant::now();
     check_cold_interns(&mut report);
     check_name_structures(&mut report);
+    let (_, measured) = measure(urollup_core::accounting::pricing::builtin::builtin_price_table);
+    report.bound(
+        "intern cold",
+        "built-in price table",
+        measured.peak,
+        &[("BUILTIN_PRICE_TABLE", model::BUILTIN_PRICE_TABLE)],
+    );
     for agent in [Agent::Codex, Agent::Claude, Agent::Antigravity] {
         let structure = model::request_structure(agent);
         report.note(
