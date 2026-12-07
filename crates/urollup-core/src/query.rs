@@ -18,8 +18,8 @@ mod aggregate;
 
 pub use aggregate::{daily, report, sessions};
 
-/// The JSON schema version of milestone 0.1 report renderings.
-pub const REPORT_SCHEMA_VERSION: u8 = 1;
+/// The JSON schema version of alpha report renderings.
+pub const REPORT_SCHEMA_VERSION: u8 = 2;
 
 /// One reconciled adapter result available to a query.
 #[derive(Clone, Copy, Debug)]
@@ -39,12 +39,39 @@ pub struct ResolvedTimeZone {
 
 impl ResolvedTimeZone {
     /// Resolves an IANA timezone, or the system timezone when no name was supplied.
+    ///
+    /// When `name` is `None` and the `TZ` environment variable is set to a non-empty value
+    /// that does not resolve to a valid timezone (instead of silently falling back to
+    /// `Etc/Unknown`), returns [`QueryError::InvalidTimeZone`].
     pub fn resolve(name: Option<&str>) -> Result<Self, QueryError> {
         let zone = match name {
             Some("UTC" | "Etc/UTC" | "Etc/GMT") => TimeZone::UTC,
             Some(name) => TimeZone::get(name)
                 .map_err(|source| QueryError::InvalidTimeZone { name: name.to_owned(), source })?,
-            None => TimeZone::system(),
+            None => {
+                if let Ok(tz_env) = std::env::var("TZ") {
+                    let trimmed = tz_env.trim();
+                    if !trimmed.is_empty() {
+                        let system = TimeZone::system();
+                        // If `TZ` was explicitly set yet `TimeZone::system()` fell back to
+                        // `Etc/Unknown` (and it is not a valid POSIX TZ string), report it.
+                        if system == TimeZone::unknown()
+                            && TimeZone::posix(trimmed).is_err()
+                            && let Err(source) = TimeZone::get(trimmed)
+                        {
+                            return Err(QueryError::InvalidTimeZone {
+                                name: trimmed.to_owned(),
+                                source,
+                            });
+                        }
+                        return Ok(Self {
+                            name: system.iana_name().unwrap_or("Etc/Unknown").to_owned(),
+                            zone: system,
+                        });
+                    }
+                }
+                TimeZone::system()
+            }
         };
         let name = zone.iana_name().unwrap_or("Etc/Unknown").to_owned();
         Ok(Self { zone, name })
@@ -189,7 +216,7 @@ impl TokenCounts {
 }
 
 /// Non-counted usage shown beside, never added to, the main totals.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct SideTotals {
     /// Requests in this side measure.
     pub requests: u64,
@@ -210,8 +237,23 @@ pub struct AggregateTotals {
     pub possible: SideTotals,
 }
 
-/// Coverage counters for a report.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+/// One kind of unobserved coverage gap summed over the selection, with excluded magnitudes.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct GapSummary {
+    /// Stable reason token (for example `unverified-history-boundary`, `unreadable-source`).
+    pub reason: String,
+    /// Number of gap records of this kind.
+    pub count: u64,
+    /// Number of distinct threads affected by gaps of this kind.
+    pub threads: u64,
+    /// Excluded request count known to sit behind gaps of this kind.
+    pub excluded_requests: u64,
+    /// Excluded token measures known to sit behind gaps of this kind; never added to totals.
+    pub excluded_tokens: TokenCounts,
+}
+
+/// Shared coverage block carried by `report`, `daily`, and `sessions`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct CoverageSummary {
     /// Copy observations excluded from totals.
     pub copies_excluded: u64,
@@ -221,6 +263,23 @@ pub struct CoverageSummary {
     pub requests_without_usage: u64,
     /// Whether no known usage is missing or unresolved.
     pub complete: bool,
+    /// Stable reasons why `complete` is `false`; empty when complete.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub partial_reasons: Vec<String>,
+    /// Unobserved coverage gaps grouped by reason, with excluded magnitudes when known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<GapSummary>,
+    /// Unresolved candidate-set members touching the selection; never added to totals.
+    pub unresolved: SideTotals,
+    /// Ambiguous requests partly inside an explicit selection; never added to totals.
+    pub possible: SideTotals,
+    /// Counted requests with no known owner omitted from an explicit selection.
+    #[serde(skip_serializing_if = "is_empty_side_totals")]
+    pub unowned_excluded: SideTotals,
+}
+
+fn is_empty_side_totals(side: &SideTotals) -> bool {
+    side.requests == 0 && side.tokens == TokenCounts::default()
 }
 
 /// One stable diagnostic code with its occurrences summed over the selection.
@@ -328,6 +387,9 @@ pub struct SessionRow {
     /// Counted requests in the row without a timestamp, which `daily` puts in its
     /// unknown-date bucket.
     pub undated_requests: u64,
+    /// Whether this row's own coverage is partial (missing usage, unresolved/possible
+    /// candidates, or a thread-scoped coverage gap).
+    pub partial: bool,
 }
 
 /// Complete `daily` command result.
@@ -337,6 +399,8 @@ pub struct DailyDocument {
     pub schema_version: u8,
     /// Normalized query.
     pub query: QueryMetadata,
+    /// Shared coverage counters, partial reasons, and gaps.
+    pub coverage: CoverageSummary,
     /// Calendar rows in ascending date order, with the unknown bucket last.
     pub rows: Vec<DailyRow>,
     /// One diagnostic row per code relevant to the selection, in stable code order.
@@ -350,6 +414,8 @@ pub struct SessionsDocument {
     pub schema_version: u8,
     /// Normalized query.
     pub query: QueryMetadata,
+    /// Shared coverage counters, partial reasons, and gaps.
+    pub coverage: CoverageSummary,
     /// One unowned row per agent that has unowned requests, in agent order, then thread
     /// rows in analytical-ID order.
     pub rows: Vec<SessionRow>,

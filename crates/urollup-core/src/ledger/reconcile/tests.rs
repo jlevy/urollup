@@ -698,11 +698,7 @@ fn unobserved_gaps_and_unknown_usage_make_totals_partial() {
     no_usage.usage = None;
     let input = ReconcileInput {
         requests: vec![no_usage],
-        gaps: vec![CoverageGap {
-            reason: UnobservedReason::EphemeralThread,
-            thread: None,
-            evidence: Vec::new(),
-        }],
+        gaps: vec![CoverageGap::new(UnobservedReason::EphemeralThread, None, Vec::new())],
         source_table: test_sources(),
         ..ReconcileInput::default()
     };

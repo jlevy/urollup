@@ -153,7 +153,7 @@ fn tiny_max_rows_exits_one_with_a_capacity_diagnostic() {
         "/../urollup-core/tests/fixtures/claude-project/workflow-subagents"
     );
     for (ram, observations, maximum, label) in
-        [(None, 2, 1, "1 rows"), (Some("1G"), 2, 1, "1 rows"), (Some("1B"), 1, 0, "1 bytes")]
+        [(None, 2, 1, "1 rows"), (Some("1G"), 2, 1, "1 rows"), (Some("256B"), 2, 1, "256 bytes")]
     {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urollup"));
         command.args([
@@ -164,7 +164,7 @@ fn tiny_max_rows_exits_one_with_a_capacity_diagnostic() {
             "--format",
             "json",
             "--max-rows",
-            "1",
+            if ram == Some("256B") { "10" } else { "1" },
         ]);
         if let Some(ram) = ram {
             command.args(["--max-ram", ram]);
@@ -181,9 +181,20 @@ fn tiny_max_rows_exits_one_with_a_capacity_diagnostic() {
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             format!(
-                "error: {observations} request observations exceed the reconciliation capacity of {maximum} compact rows ({label}); pass narrower --source roots with --no-default-sources\n"
+                "error: {observations} request observations exceed the reconciliation capacity of {maximum} compact rows ({label}); raise --max-ram / --max-rows or pass narrower --source roots with --no-default-sources\n"
             ),
         );
+    }
+    // Zero-row budgets (`--max-rows 0` and `--max-ram 1B`) are usage errors (`uro-r55i`).
+    for bad in [&["--max-rows", "0"][..], &["--max-ram", "1B"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(["report", "--source", source, "--no-default-sources", "--format", "json"])
+            .args(bad)
+            .env("NO_COLOR", "1")
+            .env_remove("UROLLUP_MAX_RAM")
+            .output()
+            .expect("the urollup binary runs");
+        assert_eq!(output.status.code(), Some(2), "expected usage error for {bad:?}");
     }
 }
 

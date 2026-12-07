@@ -404,14 +404,16 @@ impl DeepSize for UnobservedReason {
             | Self::LegacyRemoteCompaction
             | Self::UnreadableSource
             | Self::UnverifiedHistoryBoundary
-            | Self::InconsistentUsage => 0,
+            | Self::InconsistentUsage
+            | Self::SkippedLink
+            | Self::MalformedLine => 0,
         }
     }
 }
 
 impl DeepSize for CoverageGap {
     fn heap(&self) -> u64 {
-        let Self { reason, thread, evidence } = self;
+        let Self { reason, thread, evidence, excluded_requests: _, excluded_tokens: _ } = self;
         fields([reason.heap(), thread.heap(), evidence.heap()])
     }
 }

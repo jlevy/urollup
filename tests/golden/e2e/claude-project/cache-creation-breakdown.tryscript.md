@@ -69,7 +69,7 @@ claude-cache-creation-breakdown-mismatch x1: Claude cache creation total 5000 di
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -80,7 +80,15 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 0,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [
     {
@@ -221,6 +229,10 @@ Selection all  Scope self  Timezone UTC
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-01 | 3 | 6 | 14,000 | 9,700 | 115 | 23,821
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 claude-cache-creation-breakdown-mismatch x1: Claude cache creation total 5000 differs from its lifetime breakdown 5500
 ? 0
@@ -231,12 +243,26 @@ claude-cache-creation-breakdown-mismatch x1: Claude cache creation total 5000 di
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -279,6 +305,10 @@ Selection all  Scope self  Timezone UTC
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-5a0r839nnebytqctcqj8tp2f72 | claude | project | 3 | 23,706 | 115 | 23,821
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 claude-cache-creation-breakdown-mismatch x1: Claude cache creation total 5000 differs from its lifetime breakdown 5500
 ? 0
@@ -289,12 +319,26 @@ claude-cache-creation-breakdown-mismatch x1: Claude cache creation total 5000 di
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -318,7 +362,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 23821
       },
       "last_date": "2026-09-01",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
@@ -342,6 +387,10 @@ Selection all  Scope self  Timezone UTC
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-5a0r839nnebytqctcqj8tp2f72 | claude | project | 3 | 23,706 | 115 | 23,821
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 claude-cache-creation-breakdown-mismatch x1: Claude cache creation total 5000 differs from its lifetime breakdown 5500
 ? 0
@@ -352,12 +401,26 @@ claude-cache-creation-breakdown-mismatch x1: Claude cache creation total 5000 di
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -381,7 +444,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 23821
       },
       "last_date": "2026-09-01",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [

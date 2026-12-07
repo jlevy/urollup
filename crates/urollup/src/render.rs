@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use clap::builder::styling::{AnsiColor, Style as AnsiStyle};
 
 use urollup_core::query::{
-    DailyDocument, ReportDocument, RequestCounts, SessionsDocument, TokenCounts,
+    CoverageSummary, DailyDocument, ReportDocument, RequestCounts, SessionsDocument, TokenCounts,
 };
 
 const STYLE_HEADING: AnsiStyle = AnsiColor::Cyan.on_default().bold();
@@ -24,26 +24,7 @@ pub(crate) fn report(document: &ReportDocument, color: bool) -> String {
     let _ = writeln!(output, "Unknown   {}", number(document.totals.requests.unknown));
     write_tokens(&mut output, &document.totals.tokens);
     let _ = writeln!(output);
-    let _ = writeln!(output, "{}", paint("COVERAGE", STYLE_HEADING, color));
-    let coverage = if document.coverage.complete {
-        paint("complete", STYLE_COMPLETE, color)
-    } else {
-        paint("partial", STYLE_PARTIAL, color)
-    };
-    let _ = writeln!(
-        output,
-        "Status {}  Copies excluded {}  Limit observations {}",
-        coverage,
-        number(document.coverage.copies_excluded),
-        number(document.coverage.limit_observations),
-    );
-    let _ = writeln!(
-        output,
-        "Unresolved {}  Possible {}  Requests without usage {}",
-        number(document.totals.unresolved.requests),
-        number(document.totals.possible.requests),
-        number(document.coverage.requests_without_usage),
-    );
+    write_coverage(&mut output, &document.coverage, color);
     let _ = writeln!(output);
     let _ = writeln!(
         output,
@@ -100,6 +81,8 @@ pub(crate) fn daily(document: &DailyDocument, color: bool) -> String {
             optional_number(row.tokens.total),
         );
     }
+    let _ = writeln!(output);
+    write_coverage(&mut output, &document.coverage, color);
     write_diagnostics(&mut output, &document.diagnostics, color);
     output
 }
@@ -119,7 +102,7 @@ pub(crate) fn sessions(document: &SessionsDocument, color: bool) -> String {
         };
         let _ = writeln!(
             output,
-            "{} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {}{}",
             row.thread.as_deref().unwrap_or("unowned"),
             row.agent,
             project,
@@ -127,8 +110,11 @@ pub(crate) fn sessions(document: &SessionsDocument, color: bool) -> String {
             input(&row.tokens),
             optional_number(row.tokens.output),
             optional_number(row.tokens.total),
+            if row.partial { " (partial)" } else { "" },
         );
     }
+    let _ = writeln!(output);
+    write_coverage(&mut output, &document.coverage, color);
     write_diagnostics(&mut output, &document.diagnostics, color);
     output
 }
@@ -148,6 +134,56 @@ fn write_tokens(output: &mut String, tokens: &TokenCounts) {
     let _ = writeln!(output, "Output         {}", optional_number(tokens.output));
     let _ = writeln!(output, "Reasoning      {}", optional_number(tokens.reasoning));
     let _ = writeln!(output, "Total tokens   {}", optional_number(tokens.total));
+}
+
+fn write_coverage(output: &mut String, coverage: &CoverageSummary, color: bool) {
+    let _ = writeln!(output, "{}", paint("COVERAGE", STYLE_HEADING, color));
+    let status = if coverage.complete {
+        paint("complete", STYLE_COMPLETE, color)
+    } else if coverage.partial_reasons.is_empty() {
+        paint("partial", STYLE_PARTIAL, color)
+    } else {
+        format!(
+            "{} ({})",
+            paint("partial", STYLE_PARTIAL, color),
+            coverage.partial_reasons.join(", ")
+        )
+    };
+    let _ = writeln!(
+        output,
+        "Status {}  Copies excluded {}  Limit observations {}",
+        status,
+        number(coverage.copies_excluded),
+        number(coverage.limit_observations),
+    );
+    let _ = writeln!(
+        output,
+        "Unresolved {}  Possible {}  Requests without usage {}",
+        number(coverage.unresolved.requests),
+        number(coverage.possible.requests),
+        number(coverage.requests_without_usage),
+    );
+    if coverage.unowned_excluded.requests > 0 {
+        let _ = writeln!(
+            output,
+            "Unowned excluded {} requests ({} tokens)",
+            number(coverage.unowned_excluded.requests),
+            optional_number(coverage.unowned_excluded.tokens.total),
+        );
+    }
+    for gap in &coverage.gaps {
+        let mut line = format!("Gap {}: {} gap(s)", gap.reason, number(gap.count));
+        if gap.threads > 0 {
+            let _ = write!(line, ", {} thread(s)", number(gap.threads));
+        }
+        if gap.excluded_requests > 0 {
+            let _ = write!(line, ", {} excluded request(s)", number(gap.excluded_requests));
+        }
+        if let Some(tokens) = gap.excluded_tokens.total {
+            let _ = write!(line, ", {} excluded tokens", number(tokens));
+        }
+        let _ = writeln!(output, "{line}");
+    }
 }
 
 fn write_diagnostics(
@@ -209,7 +245,8 @@ fn paint(text: &str, style: AnsiStyle, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use urollup_core::query::{
-        QueryMetadata, RequestCounts, ResolvedTimeZone, SessionRow, SessionsDocument, TokenCounts,
+        CoverageSummary, QueryMetadata, RequestCounts, ResolvedTimeZone, SessionRow,
+        SessionsDocument, TokenCounts,
     };
     use urollup_core::selection::Scope;
 
@@ -235,10 +272,12 @@ mod tests {
             tokens: TokenCounts { total: Some(5), ..TokenCounts::default() },
             last_date: Some("2026-09-05".to_owned()),
             undated_requests: 0,
+            partial: false,
         };
         let document = SessionsDocument {
-            schema_version: 1,
+            schema_version: 2,
             query: QueryMetadata::new("sessions", "all", Scope::SelfOnly, &timezone),
+            coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
             rows: vec![
                 row(None, None),
                 row(Some("thr-v1-unrecorded"), None),

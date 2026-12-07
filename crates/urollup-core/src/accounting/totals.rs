@@ -67,6 +67,18 @@ pub enum PartialReason {
     UnobservedGap,
 }
 
+impl PartialReason {
+    /// Stable token naming this partial-coverage reason.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::RequestWithoutUsage => "request-without-usage",
+            Self::UnresolvedUsage => "unresolved-usage",
+            Self::PossibleUsage => "possible-usage",
+            Self::UnobservedGap => "unobserved-gap",
+        }
+    }
+}
+
 /// Whether totals cover everything they describe.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Completeness {
@@ -154,6 +166,10 @@ pub struct SelectionTotals {
     pub ambiguous: UsageTotals,
     /// Ambiguous requests with only some candidates selected; never added.
     pub possible: UsageTotals,
+    /// Unresolved candidate-set members touching the selected threads; never added.
+    pub unresolved: UsageTotals,
+    /// Counted requests with no known owner omitted from the selection; never added.
+    pub unknown_owner_excluded: UsageTotals,
     /// Whether the selection's totals are complete.
     pub completeness: Completeness,
 }
@@ -168,10 +184,17 @@ pub fn selection_totals(
         owned: UsageTotals::default(),
         ambiguous: UsageTotals::default(),
         possible: UsageTotals::default(),
+        unresolved: UsageTotals::default(),
+        unknown_owner_excluded: UsageTotals::default(),
         completeness: Completeness::Complete,
     };
     let mut reasons = BTreeSet::new();
     for request in ledger.requests.values() {
+        if matches!(request.ownership, Ownership::Unknown) && request.counting == Counting::Counted
+        {
+            totals.unknown_owner_excluded.add(request)?;
+            continue;
+        }
         let inside = match &request.ownership {
             Ownership::Owned { thread } => threads.contains(thread).then_some(Placement::Owned),
             Ownership::Ambiguous { candidates } => {
@@ -200,6 +223,7 @@ pub fn selection_totals(
                 Placement::Possible => totals.possible.add(request)?,
             },
             Counting::Unresolved { .. } => {
+                totals.unresolved.add(request)?;
                 reasons.insert(PartialReason::UnresolvedUsage);
             }
             Counting::CopyOnly => {}

@@ -30,6 +30,10 @@ Selection session  Scope descendants  Timezone UTC
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-5j1sbk2y2typqdg54bfwx47x4z | claude | project | 2 | 3,202 | 110 | 3,312
 thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -46,6 +50,10 @@ Selection session  Scope descendants  Timezone UTC
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-14m8m1hawwrznm6yx254p3ccja | claude | project | 1 | 609 | 33 | 642
 thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -61,6 +69,10 @@ Selection session  Scope descendants  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 

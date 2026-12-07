@@ -36,8 +36,9 @@ Reasoning      120
 Total tokens   8,000
 
 COVERAGE
-Status partial  Copies excluded 4  Limit observations 0
+Status partial (unobserved-gap)  Copies excluded 4  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
+Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10,150 excluded tokens
 
 REQUEST SIZES (inclusive input tokens)
 Count 2  p50 1,500  p90 6,000  p99 6,000  max 6,000
@@ -59,7 +60,7 @@ VALUE | REQUESTS | INPUT | OUTPUT | TOTAL
 project | 2 | 7,500 | 500 | 8,000
 
 DIAGNOSTICS
-codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals
+codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
 ? 0
 ```
 
@@ -68,7 +69,7 @@ codex-history-boundary-unverified x3: Codex fork-boundary evidence could not pro
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -79,13 +80,41 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 4,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": false
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "unverified-history-boundary",
+        "count": 2,
+        "threads": 2,
+        "excluded_requests": 3,
+        "excluded_tokens": {
+          "uncached_input": 6100,
+          "cache_read": 3400,
+          "cache_write": 0,
+          "cache_write_unspecified": 0,
+          "output": 650,
+          "reasoning": 160,
+          "total": 10150
+        }
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [
     {
       "code": "codex-history-boundary-unverified",
       "count": 3,
-      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals"
+      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals"
     }
   ],
   "totals": {
@@ -215,8 +244,13 @@ Selection all  Scope self  Timezone UTC
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-18 | 2 | 5,000 | 2,500 | 0 | 500 | 8,000
 
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 4  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10,150 excluded tokens
+
 DIAGNOSTICS
-codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals
+codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
 ? 0
 ```
 
@@ -225,12 +259,46 @@ codex-history-boundary-unverified x3: Codex fork-boundary evidence could not pro
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 4,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "unverified-history-boundary",
+        "count": 2,
+        "threads": 2,
+        "excluded_requests": 3,
+        "excluded_tokens": {
+          "uncached_input": 6100,
+          "cache_read": 3400,
+          "cache_write": 0,
+          "cache_write_unspecified": 0,
+          "output": 650,
+          "reasoning": 160,
+          "total": 10150
+        }
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -255,7 +323,7 @@ $ urollup daily --all --format json --timezone UTC
     {
       "code": "codex-history-boundary-unverified",
       "count": 3,
-      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals"
+      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals"
     }
   ]
 }
@@ -270,12 +338,17 @@ urollup sessions
 Selection all  Scope self  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-3nnt8ce52v76mwgg06hxyx2ckk | codex | project | 1 | 1,500 | 100 | 1,600
-thr-v1-4v2gk2vh2xghps98t1xx79s9hr | codex | project | 0 | - | - | -
+thr-v1-3nnt8ce52v76mwgg06hxyx2ckk | codex | project | 1 | 1,500 | 100 | 1,600 (partial)
+thr-v1-4v2gk2vh2xghps98t1xx79s9hr | codex | project | 0 | - | - | - (partial)
 thr-v1-5v7d5swdnhm3953anp902kf4fc | codex | project | 1 | 6,000 | 400 | 6,400
 
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 4  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10,150 excluded tokens
+
 DIAGNOSTICS
-codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals
+codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
 ? 0
 ```
 
@@ -284,12 +357,46 @@ codex-history-boundary-unverified x3: Codex fork-boundary evidence could not pro
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 4,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "unverified-history-boundary",
+        "count": 2,
+        "threads": 2,
+        "excluded_requests": 3,
+        "excluded_tokens": {
+          "uncached_input": 6100,
+          "cache_read": 3400,
+          "cache_write": 0,
+          "cache_write_unspecified": 0,
+          "output": 650,
+          "reasoning": 160,
+          "total": 10150
+        }
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -312,7 +419,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 1600
       },
       "last_date": "2026-09-18",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": true
     },
     {
       "thread": "thr-v1-4v2gk2vh2xghps98t1xx79s9hr",
@@ -325,7 +433,8 @@ $ urollup sessions --all --format json --timezone UTC
         "unknown": 0
       },
       "tokens": {},
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": true
     },
     {
       "thread": "thr-v1-5v7d5swdnhm3953anp902kf4fc",
@@ -347,14 +456,15 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 6400
       },
       "last_date": "2026-09-18",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
     {
       "code": "codex-history-boundary-unverified",
       "count": 3,
-      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals"
+      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals"
     }
   ]
 }
@@ -369,12 +479,17 @@ urollup sessions
 Selection all  Scope self  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
-thr-v1-3nnt8ce52v76mwgg06hxyx2ckk | codex | project | 1 | 1,500 | 100 | 1,600
-thr-v1-4v2gk2vh2xghps98t1xx79s9hr | codex | project | 0 | - | - | -
+thr-v1-3nnt8ce52v76mwgg06hxyx2ckk | codex | project | 1 | 1,500 | 100 | 1,600 (partial)
+thr-v1-4v2gk2vh2xghps98t1xx79s9hr | codex | project | 0 | - | - | - (partial)
 thr-v1-5v7d5swdnhm3953anp902kf4fc | codex | project | 1 | 6,000 | 400 | 6,400
 
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 4  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10,150 excluded tokens
+
 DIAGNOSTICS
-codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals
+codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
 ? 0
 ```
 
@@ -383,12 +498,46 @@ codex-history-boundary-unverified x3: Codex fork-boundary evidence could not pro
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 4,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "unverified-history-boundary",
+        "count": 2,
+        "threads": 2,
+        "excluded_requests": 3,
+        "excluded_tokens": {
+          "uncached_input": 6100,
+          "cache_read": 3400,
+          "cache_write": 0,
+          "cache_write_unspecified": 0,
+          "output": 650,
+          "reasoning": 160,
+          "total": 10150
+        }
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -411,7 +560,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 1600
       },
       "last_date": "2026-09-18",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": true
     },
     {
       "thread": "thr-v1-4v2gk2vh2xghps98t1xx79s9hr",
@@ -424,7 +574,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unknown": 0
       },
       "tokens": {},
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": true
     },
     {
       "thread": "thr-v1-5v7d5swdnhm3953anp902kf4fc",
@@ -446,14 +597,15 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 6400
       },
       "last_date": "2026-09-18",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
     {
       "code": "codex-history-boundary-unverified",
       "count": 3,
-      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; inspect the rollout's subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's and its token_count totals"
+      "detail": "Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals"
     }
   ]
 }

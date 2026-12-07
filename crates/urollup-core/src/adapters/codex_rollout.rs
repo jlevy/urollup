@@ -884,6 +884,10 @@ pub fn ingest_discovery_with_capacity(
     )
 }
 
+/// Newest tested Codex CLI version for format-drift warnings (`uro-4z5o`).
+const NEWEST_TESTED_CODEX_VERSION: (u64, u64, u64) = (0, 160, 0);
+const NEWEST_TESTED_CODEX_LABEL: &str = "0.160.0";
+
 /// Reads discovered Codex rollouts under the invocation's admission ledger.
 ///
 /// The decode checkpoint charges the worker slots and releases the coordinating slot;
@@ -904,15 +908,19 @@ pub fn ingest_discovery_with_admission(
     missing_is_error: bool,
     decoding: &Decoding<'_>,
 ) -> Result<Ingested, AdapterError> {
-    if let (true, Some(root)) = (missing_is_error, discovery.missing_roots.first()) {
-        return Err(AdapterError::MissingRoot(root.clone()));
+    let mut dangling_roots: u64 = 0;
+    for root in &discovery.missing_roots {
+        // A dangling symlink (e.g., `archived_sessions` pointing at an unmounted volume)
+        // degrades to a coverage gap and diagnostic (`uro-a1tn`) instead of aborting,
+        // while a truly nonexistent explicit root still errors.
+        if std::fs::symlink_metadata(root).is_ok() {
+            dangling_roots = dangling_roots.saturating_add(1);
+        } else if missing_is_error {
+            return Err(AdapterError::MissingRoot(root.clone()));
+        }
     }
-    if let Some(unreadable) = discovery.unreadable.first() {
-        return Err(AdapterError::UnreadablePath {
-            path: unreadable.path.clone(),
-            kind: unreadable.kind,
-        });
-    }
+    let (unreadable_diag, unreadable_gaps) =
+        super::unreadable_path_losses(&discovery.unreadable, "Codex");
 
     let threads = decoding.begin(Agent::Codex, discovery.sources.len())?;
     let thread_ids = Arc::new(thread_ids_from_locators(
@@ -948,7 +956,17 @@ pub fn ingest_discovery_with_admission(
 
     // The coordinating thread interns as it observes waiting rollouts and reconciles.
     let thread_ids = Arc::unwrap_or_clone(thread_ids);
-    decoding.admission.scope(|| normalize(rollouts, manifest, thread_ids, decoding))
+    decoding.admission.scope(|| {
+        normalize(
+            rollouts,
+            manifest,
+            thread_ids,
+            decoding,
+            dangling_roots,
+            unreadable_diag,
+            unreadable_gaps,
+        )
+    })
 }
 
 /// Reads one rollout, independently of every other source, and charges its source rows
@@ -1383,7 +1401,9 @@ pub fn rollout_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         let candidates = [root.join("sessions"), root.join("archived_sessions")];
         let mut found_layout = false;
         for candidate in candidates {
-            if candidate.is_dir() {
+            // Keep dangling symlinks (e.g., an unmounted archive volume) so discovery
+            // reports them as a gap instead of silently dropping them (`uro-a1tn`).
+            if candidate.is_dir() || std::fs::symlink_metadata(&candidate).is_ok() {
                 expanded.push(candidate);
                 found_layout = true;
             }
@@ -1830,32 +1850,40 @@ fn exceeds(total: &TokenMeasures, accounted: &TokenMeasures) -> bool {
 }
 
 /// Explains a [`DiagnosticCode::CodexHistoryBoundaryUnverified`] without naming a path or
-/// any value from the rollout.
+/// any value from the rollout (`uro-akgu`).
 const UNVERIFIED_BOUNDARY_DETAIL: &str = concat!(
     "Codex fork-boundary evidence could not prove which usage is this thread's own, so that ",
-    "usage is excluded as a coverage gap; inspect the rollout's ",
-    "subagent_history_start_ordinal, its record ordinals, its turn IDs against its parent's ",
-    "and its token_count totals",
+    "usage is excluded as a coverage gap; check partial rows in `urollup sessions` and ",
+    "inspect the rollout's fork boundary metadata (when present), turn IDs against its ",
+    "parent's, and token_count totals",
 );
 
 /// Explains an unseeded child counter that starts a new epoch above its inherited total.
 const UNSEEDED_COUNTER_DETAIL: &str =
     "Codex cumulative usage did not continue the inherited total and opened a new counter epoch";
 
-/// Usage objects whose input is below their cache categories, which the rollout excludes.
+/// Why a Codex usage object could not be normalized.
+#[derive(Clone, Copy, Debug)]
+enum CodexUsageError {
+    InputBelowCache(InputBelowCache),
+    ImplausibleCount,
+}
+
+/// Usage objects whose input is below their cache categories or exceed plausibility bounds,
+/// which the rollout excludes.
 #[derive(Default)]
 struct InconsistentUsage {
     /// The first few records, as diagnostic and gap samples.
     evidence: Vec<EvidenceRef>,
     occurrences: u64,
-    /// The first excluded line, with its counts when its own usage was inconsistent, which
+    /// The first excluded line, with its cause when its own usage was inconsistent, which
     /// the diagnostic names.
-    first: Option<(u64, Option<InputBelowCache>)>,
+    first: Option<(u64, Option<CodexUsageError>)>,
 }
 
 impl InconsistentUsage {
     /// Excludes a record or step whose own usage is inconsistent.
-    fn add(&mut self, evidence: EvidenceRef, line: u64, error: InputBelowCache) {
+    fn add(&mut self, evidence: EvidenceRef, line: u64, error: CodexUsageError) {
         self.count(evidence);
         self.first.get_or_insert((line, Some(error)));
     }
@@ -1896,14 +1924,21 @@ struct UnverifiedUsage {
     /// The first few records, as diagnostic and gap samples.
     evidence: Vec<EvidenceRef>,
     occurrences: u64,
+    /// Excluded token measures known for the unverified steps (`uro-x0rm`).
+    excluded_tokens: TokenMeasures,
 }
 
 impl UnverifiedUsage {
-    fn add(&mut self, evidence: EvidenceRef) {
+    fn add(&mut self, evidence: EvidenceRef, excluded: Option<TokenMeasures>) {
         if self.evidence.len() < SAMPLE_EVIDENCE_LIMIT {
             self.evidence.push(evidence);
         }
         self.occurrences = self.occurrences.saturating_add(1);
+        if let Some(tokens) = excluded
+            && let Ok(sum) = self.excluded_tokens.checked_add(&tokens)
+        {
+            self.excluded_tokens = sum;
+        }
     }
 }
 
@@ -2216,7 +2251,8 @@ fn observe_parsed_source(
                 // Every own step counted since the start becomes undecided usage.
                 for observation in observations.split_off(start.observations) {
                     if observation.role == ObservationRole::Original {
-                        unverified.add(observation.evidence);
+                        unverified
+                            .add(observation.evidence, observation.usage.map(TokenMeasures::from));
                     } else {
                         observations.push(observation);
                     }
@@ -2277,7 +2313,19 @@ fn observe_parsed_source(
                 | RecordKind::ThreadSettingsApplied { .. } => false,
             };
         if unplaced {
-            unverified.add(view.evidence);
+            let excluded = match &record.kind {
+                RecordKind::UsageRecord(_) => {
+                    first_usage.as_ref().and_then(|u| codex_measures(u).ok())
+                }
+                RecordKind::TokenCount { .. } => {
+                    second_usage.as_ref().and_then(|u| codex_measures(u).ok())
+                }
+                RecordKind::SessionMeta { .. }
+                | RecordKind::TurnContext { .. }
+                | RecordKind::Compacted(_)
+                | RecordKind::ThreadSettingsApplied { .. } => None,
+            };
+            unverified.add(view.evidence, excluded);
         }
         let usage_owner = if unplaced { None } else { owner };
         // A usage-bearing line the boundary leaves to another thread, or to none, is part of
@@ -2526,7 +2574,7 @@ fn observe_parsed_source(
                     check_dropped = false;
                     // A total that cannot be read cannot show that nothing was dropped.
                     if codex_measures(total).map_or(true, |total| exceeds(&total, &accounted)) {
-                        unverified.add(view.evidence);
+                        unverified.add(view.evidence, None);
                     }
                 }
                 if let Some(limits) = limits {
@@ -2677,7 +2725,7 @@ fn observe_parsed_source(
                                 if check_next {
                                     inconsistent.exclude(view.evidence, line);
                                 } else {
-                                    unverified.add(view.evidence);
+                                    unverified.add(view.evidence, last_usage);
                                 }
                                 copy_owner = Some(None);
                             }
@@ -2803,11 +2851,10 @@ fn observe_parsed_source(
             )
             .with_occurrences(unverified.occurrences),
         )?;
-        gaps.push(CoverageGap {
-            reason: UnobservedReason::UnverifiedHistoryBoundary,
-            thread: subject,
-            evidence,
-        });
+        gaps.push(
+            CoverageGap::new(UnobservedReason::UnverifiedHistoryBoundary, subject, evidence)
+                .with_excluded(unverified.occurrences, unverified.excluded_tokens),
+        );
     }
     if let Some((first_line, error)) = inconsistent.first {
         let subject = thread_ids.get(file_thread_text).cloned();
@@ -2815,19 +2862,29 @@ fn observe_parsed_source(
             0 | 1 => String::new(),
             steps => format!("; {steps} records or counter steps of this rollout are excluded"),
         };
-        let what = match error {
-            Some(error) => format!(
-                "Codex input_tokens {} is below its {} cached and {} cache-write tokens",
-                error.input, error.cache_read, error.cache_write
+        let (code, what) = match error {
+            Some(CodexUsageError::InputBelowCache(error)) => (
+                DiagnosticCode::CodexInclusiveInputUnderflow,
+                format!(
+                    "Codex input_tokens {} is below its {} cached and {} cache-write tokens",
+                    error.input, error.cache_read, error.cache_write
+                ),
             ),
-            None => "Codex cumulative usage cannot be checked against an inconsistent total \
-                     before it"
-                .to_owned(),
+            Some(CodexUsageError::ImplausibleCount) => (
+                DiagnosticCode::UsageInconsistency,
+                "Codex token count exceeds plausibility bound".to_owned(),
+            ),
+            None => (
+                DiagnosticCode::CodexInclusiveInputUnderflow,
+                "Codex cumulative usage cannot be checked against an inconsistent total \
+                 before it"
+                    .to_owned(),
+            ),
         };
         push(
             &mut diagnostics,
             Diagnostic::new(
-                DiagnosticCode::CodexInclusiveInputUnderflow,
+                code,
                 subject.clone(),
                 inconsistent.evidence.iter().copied(),
                 format!(
@@ -2837,11 +2894,10 @@ fn observe_parsed_source(
             )
             .with_occurrences(inconsistent.occurrences),
         )?;
-        gaps.push(CoverageGap {
-            reason: UnobservedReason::InconsistentUsage,
-            thread: subject,
-            evidence: inconsistent.evidence,
-        });
+        gaps.push(
+            CoverageGap::new(UnobservedReason::InconsistentUsage, subject, inconsistent.evidence)
+                .with_excluded(inconsistent.occurrences, TokenMeasures::default()),
+        );
     }
     Ok(SourceObserve { observations, limit_observations, diagnostics, gaps, copied_regions })
 }
@@ -3151,6 +3207,9 @@ fn normalize(
     mut manifest: SnapshotManifest,
     mut thread_ids: BTreeMap<String, AnalyticalId>,
     decoding: &Decoding<'_>,
+    dangling_roots: u64,
+    unreadable_diag: Option<Diagnostic>,
+    unreadable_gaps: Vec<CoverageGap>,
 ) -> Result<Ingested, AdapterError> {
     decoding.construct(Agent::Codex, construction_estimate(&rollouts, &manifest))?;
     let source_table = SourceTable::from_ids(
@@ -3233,12 +3292,54 @@ fn normalize(
     // reserve for every row would allocate the 232-byte observation table while every
     // worker result still holds its own copy.
     let mut observations = Vec::new();
-    let mut diagnostics = source_diagnostics(&manifest, &source_table);
+    let (mut diagnostics, mut malformed_gaps) = source_diagnostics(&manifest, &source_table);
     let (losses, mut gaps) = super::snapshot_losses(&manifest, "Codex rollout", |entry| {
         let id = &entry.source.as_ref()?.id;
         Some(EvidenceRef::new(source_index(&source_table, Some(id)), 0, 0))
     });
     diagnostics.extend(losses);
+    gaps.append(&mut malformed_gaps);
+    if dangling_roots > 0 {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::SourceIncomplete,
+                None,
+                Vec::new(),
+                format!(
+                    "{dangling_roots} Codex session root(s) are dangling or unmounted symlinks and could not be read"
+                ),
+            )
+            .with_occurrences(dangling_roots),
+        );
+        for _ in 0..dangling_roots {
+            gaps.push(CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new()));
+        }
+    }
+    diagnostics.extend(unreadable_diag);
+    gaps.extend(unreadable_gaps);
+    let (link_diag, link_gaps) = super::skipped_link_losses(&manifest.skipped_links, "Codex");
+    diagnostics.extend(link_diag);
+    gaps.extend(link_gaps);
+    let mut newer_versions: u64 = 0;
+    let mut highest_version: Option<String> = None;
+    for version in source_versions.values() {
+        if super::version_newer_than(version, NEWEST_TESTED_CODEX_VERSION) {
+            newer_versions = newer_versions.saturating_add(1);
+            if highest_version.as_deref().is_none_or(|prev| version.as_str() > prev) {
+                highest_version = Some(version.clone());
+            }
+        }
+    }
+    if let Some(highest) = highest_version.as_deref()
+        && let Some(diag) = super::format_drift_diagnostic(
+            "Codex",
+            NEWEST_TESTED_CODEX_LABEL,
+            newer_versions,
+            highest,
+        )
+    {
+        diagnostics.push(diag);
+    }
     for (thread, (meta, evidence)) in &meta_by_thread {
         if meta.parent().is_some_and(|parent| !thread_ids.contains_key(parent)) {
             diagnostics.push(Diagnostic::new(
@@ -3565,19 +3666,25 @@ fn append_limits(
     Ok(())
 }
 
-fn source_diagnostics(manifest: &SnapshotManifest, sources: &SourceTable) -> Vec<Diagnostic> {
+fn source_diagnostics(
+    manifest: &SnapshotManifest,
+    sources: &SourceTable,
+) -> (Vec<Diagnostic>, Vec<CoverageGap>) {
     let mut diagnostics = Vec::new();
+    let mut gaps = Vec::new();
     let mut locations: BTreeMap<&str, Vec<&crate::sources::manifest::ManifestEntry>> =
         BTreeMap::new();
     for entry in &manifest.entries {
         locations.entry(&entry.locator).or_default().push(entry);
         if let Some(evidence) = &entry.first_malformed {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticCode::MalformedLine,
-                None,
-                [*evidence],
-                MALFORMED_DETAIL,
-            ));
+            diagnostics.push(
+                Diagnostic::new(DiagnosticCode::MalformedLine, None, [*evidence], MALFORMED_DETAIL)
+                    .with_occurrences(entry.counters.malformed.max(1)),
+            );
+            gaps.push(
+                CoverageGap::new(UnobservedReason::MalformedLine, None, vec![*evidence])
+                    .with_excluded(entry.counters.malformed.max(1), TokenMeasures::default()),
+            );
         }
         if let (Some(source), Some(tail)) = (&entry.source, entry.cutoff.pending_tail) {
             diagnostics.push(Diagnostic::new(
@@ -3609,7 +3716,7 @@ fn source_diagnostics(manifest: &SnapshotManifest, sources: &SourceTable) -> Vec
             .with_occurrences(u64::try_from(entries.len()).unwrap_or(u64::MAX)),
         );
     }
-    diagnostics
+    (diagnostics, gaps)
 }
 
 fn counter_signature(total: &CodexUsage) -> String {
@@ -3643,7 +3750,7 @@ fn copied_counter_observation(
         .map_or(OwnerEvidence::None, OwnerEvidence::Proven);
     // A copy keeps its evidence even when its usage cannot be read.
     observation.usage = codex_measures(usage).ok().map(Into::into);
-    if let Some(response_id) = response_id {
+    if let Some(response_id) = response_id.filter(|id| !id.is_empty()) {
         observation.keys.push(
             RESPONSE_KEY
                 .key(vec![KeyComponent::text(PROVIDER_NAMESPACE), KeyComponent::text(response_id)])?
@@ -3676,7 +3783,7 @@ fn usage_observation(
         .and_then(|owner| thread_ids.get(owner))
         .cloned()
         .map_or(OwnerEvidence::None, OwnerEvidence::Proven);
-    if let Some(response_id) = payload.response_id {
+    if let Some(response_id) = payload.response_id.filter(|id| !id.is_empty()) {
         observation.keys.push(
             RESPONSE_KEY
                 .key(vec![KeyComponent::text(PROVIDER_NAMESPACE), KeyComponent::text(response_id)])?
@@ -3684,7 +3791,12 @@ fn usage_observation(
         );
     }
     if let Some(usage) = &payload.usage {
-        observation.usage = Some(codex_usage(usage)?.into());
+        // A usage object with no recognized token key counts as no usage (`uro-4z5o`) so
+        // `requests_without_usage` accurately marks coverage partial.
+        let measures = codex_usage(usage)?;
+        if measures != TokenMeasures::default() {
+            observation.usage = Some(measures.into());
+        }
     }
     observation.timestamp = record.timestamp;
     if let Some(context) = payload.turn.and_then(|turn| turns.get(&turn)) {
@@ -3699,9 +3811,10 @@ fn apply_context(observation: &mut RequestObservation, context: &TurnContext) {
     observation.pricing = context.pricing;
 }
 
-/// Normalizes a usage object; an input below its cache categories is the caller's to
-/// exclude as inconsistent usage.
-fn codex_measures(usage: &CodexUsage) -> Result<TokenMeasures, InputBelowCache> {
+/// Normalizes a usage object; an input below its cache categories or an implausible count
+/// above [`crate::ledger::tokens::MAX_PLAUSIBLE_TOKENS`] is the caller's to exclude as
+/// inconsistent usage (`uro-3vde`).
+fn codex_measures(usage: &CodexUsage) -> Result<TokenMeasures, CodexUsageError> {
     let mut measures = normalize_input(
         InputSemantics::IncludesCache,
         NativeInput {
@@ -3709,15 +3822,25 @@ fn codex_measures(usage: &CodexUsage) -> Result<TokenMeasures, InputBelowCache> 
             cache_read: usage.cached_input,
             cache_write: usage.cache_write_input,
         },
-    )?;
+    )
+    .map_err(CodexUsageError::InputBelowCache)?;
     measures.output = usage.output;
     measures.reasoning = usage.reasoning_output;
+    if !measures.is_plausible()
+        || usage.total.is_some_and(|total| total > crate::ledger::tokens::MAX_PLAUSIBLE_TOKENS)
+    {
+        return Err(CodexUsageError::ImplausibleCount);
+    }
     Ok(measures)
 }
 
 /// Normalizes a usage object that the record loop already found consistent.
 fn codex_usage(usage: &CodexUsage) -> Result<TokenMeasures, AdapterError> {
-    Ok(codex_measures(usage)?)
+    match codex_measures(usage) {
+        Ok(measures) => Ok(measures),
+        Err(CodexUsageError::InputBelowCache(error)) => Err(error.into()),
+        Err(CodexUsageError::ImplausibleCount) => Ok(TokenMeasures::default()),
+    }
 }
 
 /// `n` as a count of bytes or rows, saturating.

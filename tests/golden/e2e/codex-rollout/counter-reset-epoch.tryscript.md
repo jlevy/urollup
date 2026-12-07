@@ -68,7 +68,7 @@ codex-counter-epoch-reset x1: Codex cumulative usage decreased and opened a new 
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -79,7 +79,15 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 0,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [
     {
@@ -215,6 +223,10 @@ Selection all  Scope self  Timezone UTC
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-03 | 4 | 6,000 | 5,500 | 0 | 1,200 | 12,700
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-counter-epoch-reset x1: Codex cumulative usage decreased and opened a new counter epoch
 ? 0
@@ -225,12 +237,26 @@ codex-counter-epoch-reset x1: Codex cumulative usage decreased and opened a new 
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -272,6 +298,10 @@ Selection all  Scope self  Timezone UTC
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-4txa2tqmept8jhkgy1sg155cwj | codex | project | 4 | 11,500 | 1,200 | 12,700
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-counter-epoch-reset x1: Codex cumulative usage decreased and opened a new counter epoch
 ? 0
@@ -282,12 +312,26 @@ codex-counter-epoch-reset x1: Codex cumulative usage decreased and opened a new 
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -310,7 +354,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 12700
       },
       "last_date": "2026-09-03",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
@@ -334,6 +379,10 @@ Selection all  Scope self  Timezone UTC
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-4txa2tqmept8jhkgy1sg155cwj | codex | project | 4 | 11,500 | 1,200 | 12,700
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-counter-epoch-reset x1: Codex cumulative usage decreased and opened a new counter epoch
 ? 0
@@ -344,12 +393,26 @@ codex-counter-epoch-reset x1: Codex cumulative usage decreased and opened a new 
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -372,7 +435,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 12700
       },
       "last_date": "2026-09-03",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [

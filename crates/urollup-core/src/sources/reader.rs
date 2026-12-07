@@ -607,7 +607,7 @@ impl PeekLines<'_> {
 ///
 /// A regular file replaced by a FIFO between the check and the open would still block;
 /// that needs a writer to the root acting in that window.
-fn open_regular_file(path: &Path) -> Result<Option<File>, SourceReadError> {
+pub(crate) fn open_regular_file(path: &Path) -> Result<Option<File>, SourceReadError> {
     let checked = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => metadata,
         Ok(_) => return Ok(None),
@@ -984,12 +984,14 @@ impl<'a> LineBuffer<'a> {
         Ok(())
     }
 
-    /// Drops the line, shrinks a grown buffer back to the retained capacity so one huge
-    /// record does not pin the worker, and releases the large-record permit.
+    /// Drops the line, replaces a grown buffer with a fresh retained allocation so one huge
+    /// record does not pin or regrow process RSS on macOS (`uro-kpup`), and releases the
+    /// large-record permit.
     fn reset(&mut self) {
-        self.bytes.clear();
         if self.bytes.capacity() > ReadOptions::RETAINED_LINE_CAPACITY {
-            self.bytes.shrink_to(ReadOptions::RETAINED_LINE_CAPACITY);
+            self.bytes = Vec::with_capacity(ReadOptions::RETAINED_LINE_CAPACITY);
+        } else {
+            self.bytes.clear();
         }
         self.permit = None;
     }

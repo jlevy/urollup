@@ -67,7 +67,7 @@ project | 7 | 9,696 | 298 | 9,994
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -78,7 +78,15 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 2,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [],
   "totals": {
@@ -225,6 +233,10 @@ Selection all  Scope self  Timezone UTC
 
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-06 | 7 | 46 | 7,100 | 2,550 | 298 | 9,994
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -233,12 +245,26 @@ DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 2,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -276,6 +302,10 @@ thr-v1-14m8m1hawwrznm6yx254p3ccja | claude | project | 1 | 609 | 33 | 642
 thr-v1-5j1sbk2y2typqdg54bfwx47x4z | claude | project | 2 | 3,202 | 110 | 3,312
 thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880
 thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -284,12 +314,26 @@ thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 2,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -312,7 +356,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 642
       },
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-5j1sbk2y2typqdg54bfwx47x4z",
@@ -334,7 +379,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 3312
       },
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-6qzh9abkv691cp7yw3pqhnsqat",
@@ -356,7 +402,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 1880
       },
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-70p6m29demj516fc2ztwdg1cvv",
@@ -378,7 +425,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 4160
       },
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": []
@@ -398,6 +446,10 @@ thr-v1-14m8m1hawwrznm6yx254p3ccja | claude | project | 1 | 609 | 33 | 642
 thr-v1-5j1sbk2y2typqdg54bfwx47x4z | claude | project | 2 | 3,202 | 110 | 3,312
 thr-v1-6qzh9abkv691cp7yw3pqhnsqat | claude | project | 2 | 1,815 | 65 | 1,880
 thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160
+
+COVERAGE
+Status complete  Copies excluded 2  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -406,12 +458,26 @@ thr-v1-70p6m29demj516fc2ztwdg1cvv | claude | project | 2 | 4,070 | 90 | 4,160
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 2,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -434,7 +500,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 642
       },
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-5j1sbk2y2typqdg54bfwx47x4z",
@@ -456,7 +523,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 3312
       },
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-6qzh9abkv691cp7yw3pqhnsqat",
@@ -478,7 +546,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 1880
       },
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-70p6m29demj516fc2ztwdg1cvv",
@@ -500,7 +569,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 4160
       },
       "last_date": "2026-09-06",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": []

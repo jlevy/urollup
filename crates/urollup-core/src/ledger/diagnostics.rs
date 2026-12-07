@@ -65,6 +65,11 @@ pub enum DiagnosticCode {
     /// oversized record, a read error, a mismatched twin, or a change or disappearance
     /// during the scan.
     SourceIncomplete,
+    /// A broken or outside-root symlink was skipped during discovery.
+    SkippedLink,
+    /// A source reported an agent version newer than the newest tested format contract or
+    /// an unrecognized usage-bearing record shape.
+    FormatDrift,
     /// A thread names a parent whose rollout was not discovered.
     ThreadOrphan,
 }
@@ -101,6 +106,8 @@ impl DiagnosticCode {
             Self::MalformedLine => "malformed-line",
             Self::PendingTail => "pending-tail",
             Self::SourceIncomplete => "source-incomplete",
+            Self::SkippedLink => "skipped-link",
+            Self::FormatDrift => "format-drift",
             Self::ThreadOrphan => "thread-orphan",
         }
     }

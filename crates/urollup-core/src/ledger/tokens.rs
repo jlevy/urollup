@@ -24,6 +24,12 @@ use std::num::NonZeroU16;
 use std::sync::atomic::{self, AtomicU64};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+/// Maximum plausible token count for any single field of one request observation (2^53).
+///
+/// Values above this bound cannot arise from real model usage and would risk `u64`
+/// aggregation overflow (`uro-3vde`); adapters exclude them as inconsistent-usage gaps.
+pub const MAX_PLAUSIBLE_TOKENS: u64 = 1_u64 << 53;
+
 /// Disjoint token categories. `None` means the source does not report the category.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TokenMeasures {
@@ -74,6 +80,21 @@ impl TokenMeasures {
             reasoning: fields[6],
             provider_only: fields[7],
         }
+    }
+
+    /// Whether every present token count is within [`MAX_PLAUSIBLE_TOKENS`].
+    pub const fn is_plausible(&self) -> bool {
+        let fields = self.fields();
+        let mut index = 0;
+        while index < fields.len() {
+            if let Some(value) = fields[index]
+                && value > MAX_PLAUSIBLE_TOKENS
+            {
+                return false;
+            }
+            index = index.saturating_add(1);
+        }
+        true
     }
 }
 

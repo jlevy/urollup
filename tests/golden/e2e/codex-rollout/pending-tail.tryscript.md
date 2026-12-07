@@ -36,8 +36,9 @@ Reasoning      100
 Total tokens   7,270
 
 COVERAGE
-Status complete  Copies excluded 0  Limit observations 0
+Status partial (unobserved-gap)  Copies excluded 0  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
+Gap malformed-line: 1 gap(s), 1 excluded request(s)
 
 REQUEST SIZES (inclusive input tokens)
 Count 2  p50 3,000  p90 4,000  p99 4,000  max 4,000
@@ -69,7 +70,7 @@ pending-tail x1: the incomplete final Codex rollout line is pending
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -80,7 +81,27 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 0,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "malformed-line",
+        "count": 1,
+        "threads": 0,
+        "excluded_requests": 1,
+        "excluded_tokens": {}
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [
     {
@@ -221,6 +242,11 @@ Selection all  Scope self  Timezone UTC
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-12 | 2 | 1,900 | 5,100 | 0 | 270 | 7,270
 
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap malformed-line: 1 gap(s), 1 excluded request(s)
+
 DIAGNOSTICS
 malformed-line x1: a complete Codex rollout line is malformed
 pending-tail x1: the incomplete final Codex rollout line is pending
@@ -232,12 +258,38 @@ pending-tail x1: the incomplete final Codex rollout line is pending
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "malformed-line",
+        "count": 1,
+        "threads": 0,
+        "excluded_requests": 1,
+        "excluded_tokens": {}
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -284,6 +336,11 @@ Selection all  Scope self  Timezone UTC
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-5c3jz5d8fvjsm2zv4tb8rq28aw | codex | project | 2 | 7,000 | 270 | 7,270
 
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap malformed-line: 1 gap(s), 1 excluded request(s)
+
 DIAGNOSTICS
 malformed-line x1: a complete Codex rollout line is malformed
 pending-tail x1: the incomplete final Codex rollout line is pending
@@ -295,12 +352,38 @@ pending-tail x1: the incomplete final Codex rollout line is pending
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "malformed-line",
+        "count": 1,
+        "threads": 0,
+        "excluded_requests": 1,
+        "excluded_tokens": {}
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -323,7 +406,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 7270
       },
       "last_date": "2026-09-12",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
@@ -352,6 +436,11 @@ Selection all  Scope self  Timezone UTC
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-5c3jz5d8fvjsm2zv4tb8rq28aw | codex | project | 2 | 7,000 | 270 | 7,270
 
+COVERAGE
+Status partial (unobserved-gap)  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+Gap malformed-line: 1 gap(s), 1 excluded request(s)
+
 DIAGNOSTICS
 malformed-line x1: a complete Codex rollout line is malformed
 pending-tail x1: the incomplete final Codex rollout line is pending
@@ -363,12 +452,38 @@ pending-tail x1: the incomplete final Codex rollout line is pending
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": false,
+    "partial_reasons": [
+      "unobserved-gap"
+    ],
+    "gaps": [
+      {
+        "reason": "malformed-line",
+        "count": 1,
+        "threads": 0,
+        "excluded_requests": 1,
+        "excluded_tokens": {}
+      }
+    ],
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -391,7 +506,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 7270
       },
       "last_date": "2026-09-12",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [

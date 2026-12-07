@@ -68,7 +68,7 @@ conflicting-owners x2: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -79,7 +79,15 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 0,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [
     {
@@ -215,6 +223,10 @@ Selection all  Scope self  Timezone UTC
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-05 | 3 | 6,000 | 19,000 | 0 | 1,300 | 26,300
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 conflicting-owners x2: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
 ? 0
@@ -225,12 +237,26 @@ conflicting-owners x2: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -274,6 +300,10 @@ unowned | codex | - | 1 | 12,000 | 600 | 12,600
 thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 1 | 8,000 | 400 | 8,400
 thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 1 | 5,000 | 300 | 5,300
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 conflicting-owners x2: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
 ? 0
@@ -284,12 +314,26 @@ conflicting-owners x2: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -311,7 +355,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 12600
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-262jyyetjxsmg2wc05d3txhh68",
@@ -333,7 +378,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 8400
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-4bs081r5c7z8t920qtmrps06f0",
@@ -355,7 +401,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 5300
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
@@ -381,6 +428,10 @@ unowned | codex | - | 1 | 12,000 | 600 | 12,600
 thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 1 | 8,000 | 400 | 8,400
 thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 1 | 5,000 | 300 | 5,300
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 conflicting-owners x2: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
 ? 0
@@ -391,12 +442,26 @@ conflicting-owners x2: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -418,7 +483,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 12600
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-262jyyetjxsmg2wc05d3txhh68",
@@ -440,7 +506,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 8400
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-4bs081r5c7z8t920qtmrps06f0",
@@ -462,7 +529,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 5300
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [

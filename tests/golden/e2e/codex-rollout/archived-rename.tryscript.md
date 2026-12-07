@@ -68,7 +68,7 @@ codex-rollout-duplicate-location x2: the same Codex thread and rollout were foun
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -79,7 +79,15 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 1,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [
     {
@@ -216,6 +224,10 @@ DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-09 | 2 | 4,200 | 3,800 | 0 | 460 | 8,460
 2026-09-10 | 3 | 3,800 | 6,200 | 0 | 410 | 10,410
 
+COVERAGE
+Status complete  Copies excluded 1  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-rollout-duplicate-location x2: the same Codex thread and rollout were found at multiple locations
 ? 0
@@ -226,12 +238,26 @@ codex-rollout-duplicate-location x2: the same Codex thread and rollout were foun
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 1,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -292,6 +318,10 @@ thr-v1-45s60qczzwygzpwds58pf5v07d | codex | project | 1 | 2,500 | 140 | 2,640
 thr-v1-4fca36wgr9htq457v896dj2vs7 | codex | project | 1 | 1,500 | 90 | 1,590
 thr-v1-6r95ar31vc6jwkadfjqfztzsxx | codex | project | 3 | 14,000 | 640 | 14,640
 
+COVERAGE
+Status complete  Copies excluded 1  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-rollout-duplicate-location x2: the same Codex thread and rollout were found at multiple locations
 ? 0
@@ -302,12 +332,26 @@ codex-rollout-duplicate-location x2: the same Codex thread and rollout were foun
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 1,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -330,7 +374,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 2640
       },
       "last_date": "2026-09-10",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-4fca36wgr9htq457v896dj2vs7",
@@ -352,7 +397,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 1590
       },
       "last_date": "2026-09-10",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-6r95ar31vc6jwkadfjqfztzsxx",
@@ -374,7 +420,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 14640
       },
       "last_date": "2026-09-10",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
@@ -400,6 +447,10 @@ thr-v1-45s60qczzwygzpwds58pf5v07d | codex | project | 1 | 2,500 | 140 | 2,640
 thr-v1-4fca36wgr9htq457v896dj2vs7 | codex | project | 1 | 1,500 | 90 | 1,590
 thr-v1-6r95ar31vc6jwkadfjqfztzsxx | codex | project | 3 | 14,000 | 640 | 14,640
 
+COVERAGE
+Status complete  Copies excluded 1  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-rollout-duplicate-location x2: the same Codex thread and rollout were found at multiple locations
 ? 0
@@ -410,12 +461,26 @@ codex-rollout-duplicate-location x2: the same Codex thread and rollout were foun
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 1,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -438,7 +503,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 2640
       },
       "last_date": "2026-09-10",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-4fca36wgr9htq457v896dj2vs7",
@@ -460,7 +526,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 1590
       },
       "last_date": "2026-09-10",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-6r95ar31vc6jwkadfjqfztzsxx",
@@ -482,7 +549,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 14640
       },
       "last_date": "2026-09-10",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [

@@ -112,13 +112,11 @@ impl RamBudget {
             }
             return Ok(Self::Percent(percent));
         }
-        let split = text.find(|byte: char| !byte.is_ascii_digit()).unwrap_or(text.len());
+        let split =
+            text.find(|byte: char| !byte.is_ascii_digit() && byte != '.').unwrap_or(text.len());
         let (number, unit) = text.split_at(split);
-        let count = parse_count(number, text)?;
         let multiplier = unit_multiplier(unit.trim(), text)?;
-        let bytes = count
-            .checked_mul(multiplier)
-            .ok_or_else(|| RamBudgetError::Overflow { source: text.to_owned() })?;
+        let bytes = parse_decimal_bytes(number, multiplier, text)?;
         if bytes == 0 {
             return Err(RamBudgetError::Zero { source: text.to_owned() });
         }
@@ -147,6 +145,13 @@ impl RamBudget {
                 ))
             }
             Self::Bytes(bytes) => {
+                if rows_for_budget(bytes) == 0 {
+                    return Err(RamBudgetError::TooSmall {
+                        source: format_byte_budget(bytes),
+                        minimum_bytes: u64::try_from(size_of::<RequestObservation>())
+                            .unwrap_or(u64::MAX),
+                    });
+                }
                 Ok(ObservationCapacity::from_byte_budget(bytes, format_byte_budget(bytes)))
             }
         }
@@ -175,10 +180,17 @@ pub enum RamBudgetError {
         /// The rejected text.
         source: String,
     },
-    /// The budget was zero bytes.
+    /// The budget was zero bytes or zero rows.
     Zero {
         /// The rejected text.
         source: String,
+    },
+    /// The byte budget is smaller than a single observation row.
+    TooSmall {
+        /// The formatted budget.
+        source: String,
+        /// Minimum bytes required for one observation row.
+        minimum_bytes: u64,
     },
     /// A percent was given but physical RAM could not be read.
     UnknownPhysicalMemory {
@@ -199,7 +211,7 @@ impl fmt::Display for RamBudgetError {
             Self::Empty => write!(f, "RAM budget must not be empty"),
             Self::Invalid { source } => write!(
                 f,
-                "RAM budget {source:?} must be a byte size such as 512M, 8G or 8GiB, or a percent such as 25%"
+                "RAM budget {source:?} must be a byte size such as 512M, 1.5G or 8GiB, or a percent such as 25%"
             ),
             Self::PercentOutOfRange { source, .. } => {
                 write!(f, "RAM budget {source:?} must be a percent from 1% to 100%")
@@ -208,6 +220,10 @@ impl fmt::Display for RamBudgetError {
                 write!(f, "RAM budget {source:?} is larger than 2^64 bytes")
             }
             Self::Zero { source } => write!(f, "RAM budget {source:?} must be greater than zero"),
+            Self::TooSmall { source, minimum_bytes } => write!(
+                f,
+                "RAM budget {source:?} is too small to hold even 1 observation row (minimum {minimum_bytes} bytes)"
+            ),
             Self::UnknownPhysicalMemory { percent } => write!(
                 f,
                 "cannot apply {percent}% because physical RAM is unknown; pass a byte size such as 2G or --max-rows"
@@ -231,10 +247,14 @@ pub fn resolve_capacity(
     max_rows: Option<u64>,
     physical_ram: Option<u64>,
 ) -> Result<ObservationCapacity, RamBudgetError> {
-    let from_rows = max_rows.map(|rows| {
-        let maximum = usize::try_from(rows).unwrap_or(usize::MAX);
-        ObservationCapacity::from_rows(maximum)
-    });
+    let from_rows = match max_rows {
+        Some(0) => return Err(RamBudgetError::Zero { source: "0 rows".to_owned() }),
+        Some(rows) => {
+            let maximum = usize::try_from(rows).unwrap_or(usize::MAX);
+            Some(ObservationCapacity::from_rows(maximum))
+        }
+        None => None,
+    };
     match (ram, from_rows) {
         (None, None) => Ok(ObservationCapacity::default_for_ram(physical_ram)),
         (Some(spec), None) => spec.to_capacity(physical_ram),
@@ -478,6 +498,43 @@ fn read_physical_memory() -> Option<u64> {
     bytes
 }
 
+fn parse_decimal_bytes(number: &str, multiplier: u64, source: &str) -> Result<u64, RamBudgetError> {
+    let Some((whole_str, frac_str)) = number.split_once('.') else {
+        let count = parse_count(number, source)?;
+        return count
+            .checked_mul(multiplier)
+            .ok_or_else(|| RamBudgetError::Overflow { source: source.to_owned() });
+    };
+    if whole_str.is_empty()
+        || frac_str.is_empty()
+        || !whole_str.bytes().all(|byte| byte.is_ascii_digit())
+        || !frac_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(RamBudgetError::Invalid { source: source.to_owned() });
+    }
+    let whole: u128 =
+        whole_str.parse().map_err(|_| RamBudgetError::Overflow { source: source.to_owned() })?;
+    let mut frac: u128 = 0;
+    let mut denom: u128 = 1;
+    // Use up to 9 fractional digits (exact to sub-byte precision up to GiB/TiB).
+    for byte in frac_str.bytes().take(9) {
+        frac = frac * 10 + u128::from(byte - b'0');
+        denom *= 10;
+    }
+    let mult = u128::from(multiplier);
+    let whole_bytes = whole
+        .checked_mul(mult)
+        .ok_or_else(|| RamBudgetError::Overflow { source: source.to_owned() })?;
+    let frac_bytes = frac
+        .checked_mul(mult)
+        .ok_or_else(|| RamBudgetError::Overflow { source: source.to_owned() })?
+        / denom;
+    let total = whole_bytes
+        .checked_add(frac_bytes)
+        .ok_or_else(|| RamBudgetError::Overflow { source: source.to_owned() })?;
+    u64::try_from(total).map_err(|_| RamBudgetError::Overflow { source: source.to_owned() })
+}
+
 fn parse_count(number: &str, source: &str) -> Result<u64, RamBudgetError> {
     if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(RamBudgetError::Invalid { source: source.to_owned() });
@@ -671,9 +728,18 @@ mod tests {
             resolve_capacity(Some(RamBudget::Bytes(8 << 30)), Some(10), Some(ram)).unwrap();
         assert_eq!(loose_rows, ObservationCapacity::from_rows(10));
         let tight_ram =
-            resolve_capacity(Some(RamBudget::Bytes(224)), Some(10_000), Some(ram)).unwrap();
-        assert_eq!(tight_ram.maximum(), rows_for_budget(224));
-        assert_eq!(tight_ram.label(), "224 bytes");
+            resolve_capacity(Some(RamBudget::Bytes(1024)), Some(10_000), Some(ram)).unwrap();
+        assert_eq!(tight_ram.maximum(), rows_for_budget(1024));
+        assert_eq!(tight_ram.label(), "1024 bytes");
+        assert!(matches!(
+            resolve_capacity(Some(RamBudget::Bytes(8)), None, Some(ram)),
+            Err(RamBudgetError::TooSmall { .. })
+        ));
+        assert!(matches!(
+            resolve_capacity(None, Some(0), Some(ram)),
+            Err(RamBudgetError::Zero { .. })
+        ));
+        assert_eq!(RamBudget::parse("1.5G").unwrap(), RamBudget::Bytes(1_536 * 1024 * 1024));
     }
 
     #[test]

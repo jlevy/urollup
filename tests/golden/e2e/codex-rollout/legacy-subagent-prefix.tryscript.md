@@ -69,7 +69,7 @@ thread-orphan x2: Codex thread names a parent whose rollout was not discovered
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -80,7 +80,15 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 5,
     "limit_observations": 0,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [
     {
@@ -221,6 +229,10 @@ Selection all  Scope self  Timezone UTC
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-05 | 8 | 12,000 | 28,500 | 0 | 2,500 | 43,000
 
+COVERAGE
+Status complete  Copies excluded 5  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-copied-history-inferred x17: Codex copied-history boundary was inferred from legacy rollout records
 thread-orphan x2: Codex thread names a parent whose rollout was not discovered
@@ -232,12 +244,26 @@ thread-orphan x2: Codex thread names a parent whose rollout was not discovered
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 5,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -287,6 +313,10 @@ thr-v1-0k2vgw8f5a6ad575m7j27e8vnf | codex | project | 2 | 14,500 | 550 | 15,050
 thr-v1-52wfqca3118hs6n8v43yabkqmp | codex | project | 2 | 4,500 | 200 | 4,700
 thr-v1-7q3rw8a20ffnp0hn5738jdpmnm | codex | project | 2 | 15,000 | 1,500 | 16,500
 
+COVERAGE
+Status complete  Copies excluded 5  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-copied-history-inferred x17: Codex copied-history boundary was inferred from legacy rollout records
 thread-orphan x2: Codex thread names a parent whose rollout was not discovered
@@ -298,12 +328,26 @@ thread-orphan x2: Codex thread names a parent whose rollout was not discovered
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 5,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -326,7 +370,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 6750
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-0k2vgw8f5a6ad575m7j27e8vnf",
@@ -348,7 +393,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 15050
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-52wfqca3118hs6n8v43yabkqmp",
@@ -370,7 +416,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 4700
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-7q3rw8a20ffnp0hn5738jdpmnm",
@@ -392,7 +439,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 16500
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
@@ -424,6 +472,10 @@ thr-v1-0k2vgw8f5a6ad575m7j27e8vnf | codex | project | 2 | 14,500 | 550 | 15,050
 thr-v1-52wfqca3118hs6n8v43yabkqmp | codex | project | 2 | 4,500 | 200 | 4,700
 thr-v1-7q3rw8a20ffnp0hn5738jdpmnm | codex | project | 2 | 15,000 | 1,500 | 16,500
 
+COVERAGE
+Status complete  Copies excluded 5  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 codex-copied-history-inferred x17: Codex copied-history boundary was inferred from legacy rollout records
 thread-orphan x2: Codex thread names a parent whose rollout was not discovered
@@ -435,12 +487,26 @@ thread-orphan x2: Codex thread names a parent whose rollout was not discovered
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 5,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -463,7 +529,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 6750
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-0k2vgw8f5a6ad575m7j27e8vnf",
@@ -485,7 +552,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 15050
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-52wfqca3118hs6n8v43yabkqmp",
@@ -507,7 +575,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 4700
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-7q3rw8a20ffnp0hn5738jdpmnm",
@@ -529,7 +598,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 16500
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [

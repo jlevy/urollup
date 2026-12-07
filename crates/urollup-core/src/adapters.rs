@@ -18,9 +18,11 @@ use crate::ledger::reconcile::{
 };
 use crate::selection::Agent;
 use crate::sources::evidence::EvidenceRef;
-use crate::sources::manifest::{ManifestEntry, Representation, SnapshotManifest};
+use crate::sources::manifest::{
+    ManifestEntry, Representation, SkippedLink, SkippedLinkReason, SnapshotManifest,
+};
 use crate::sources::reader::SourceReadError;
-use crate::sources::roots::Discovery;
+use crate::sources::roots::{Discovery, UnreadableEntry};
 
 pub mod antigravity;
 pub mod claude_project;
@@ -98,11 +100,7 @@ pub(crate) fn snapshot_losses(
         }
         let evidence: Vec<EvidenceRef> = evidence(entry).into_iter().collect();
         cited.extend(evidence.iter().copied());
-        gaps.push(CoverageGap {
-            reason: UnobservedReason::UnreadableSource,
-            thread: None,
-            evidence,
-        });
+        gaps.push(CoverageGap::new(UnobservedReason::UnreadableSource, None, evidence));
     }
     let detail = match sources {
         0 => return (None, gaps),
@@ -122,6 +120,97 @@ pub(crate) fn snapshot_losses(
     let diagnostic = Diagnostic::new(DiagnosticCode::SourceIncomplete, None, cited, detail)
         .with_occurrences(sources);
     (Some(diagnostic), gaps)
+}
+
+/// Reports broken or outside-root symlinks skipped during discovery as a `skipped-link`
+/// diagnostic and `SkippedLink` coverage gap (`uro-0aoi`).
+///
+/// `AlreadyVisited` links point to directories already walked and do not lose coverage.
+pub(crate) fn skipped_link_losses(
+    skipped_links: &[SkippedLink],
+    kind: &str,
+) -> (Option<Diagnostic>, Vec<CoverageGap>) {
+    let mut total: u64 = 0;
+    let mut by_reason: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut gaps = Vec::new();
+    for link in skipped_links {
+        let token = match link.reason {
+            SkippedLinkReason::Broken => "broken",
+            SkippedLinkReason::OutsideRoots => "outside-roots",
+            SkippedLinkReason::AlreadyVisited => continue,
+        };
+        total = total.saturating_add(1);
+        *by_reason.entry(token).or_default() += 1;
+        gaps.push(CoverageGap::new(UnobservedReason::SkippedLink, None, Vec::new()));
+    }
+    if total == 0 {
+        return (None, gaps);
+    }
+    let summary = by_reason
+        .into_iter()
+        .map(|(reason, count)| format!("{reason} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let detail =
+        format!("{total} symlink(s) skipped during {kind} discovery without following: {summary}");
+    let diagnostic = Diagnostic::new(DiagnosticCode::SkippedLink, None, Vec::new(), detail)
+        .with_occurrences(total);
+    (Some(diagnostic), gaps)
+}
+
+/// Degrades discovery-walk unreadable paths to a `source-incomplete` diagnostic and
+/// `UnreadableSource` coverage gaps (`uro-57db`).
+pub(crate) fn unreadable_path_losses(
+    unreadable: &[UnreadableEntry],
+    kind: &str,
+) -> (Option<Diagnostic>, Vec<CoverageGap>) {
+    if unreadable.is_empty() {
+        return (None, Vec::new());
+    }
+    let count = u64::try_from(unreadable.len()).unwrap_or(u64::MAX);
+    let gaps: Vec<CoverageGap> = unreadable
+        .iter()
+        .map(|_| CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new()))
+        .collect();
+    let detail =
+        format!("{count} {kind} path(s) could not be inspected during discovery and were skipped");
+    let diagnostic = Diagnostic::new(DiagnosticCode::SourceIncomplete, None, Vec::new(), detail)
+        .with_occurrences(count);
+    (Some(diagnostic), gaps)
+}
+
+/// Compares dot-separated numeric semver prefixes (`major.minor.patch`) to detect agent
+/// versions newer than the newest tested contract (`uro-4z5o`).
+pub(crate) fn version_newer_than(observed: &str, newest_tested: (u64, u64, u64)) -> bool {
+    let trimmed = observed.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+        return false;
+    };
+    let minor = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch) > newest_tested
+}
+
+/// Builds a `format-drift` diagnostic when one or more sources report an agent version
+/// newer than the newest tested contract (`uro-4z5o`).
+pub(crate) fn format_drift_diagnostic(
+    agent_name: &str,
+    newest_tested: &str,
+    newer_sources: u64,
+    highest_observed: &str,
+) -> Option<Diagnostic> {
+    if newer_sources == 0 {
+        return None;
+    }
+    let detail = format!(
+        "{newer_sources} {agent_name} source(s) report a version newer than tested {newest_tested} (highest observed: {highest_observed}); verify format compatibility"
+    );
+    Some(
+        Diagnostic::new(DiagnosticCode::FormatDrift, None, Vec::new(), detail)
+            .with_occurrences(newer_sources),
+    )
 }
 
 /// A persistent-log adapter could not produce a normalized result.

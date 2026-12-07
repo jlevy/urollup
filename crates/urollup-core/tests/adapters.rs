@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 use urollup_core::accounting::totals::{LedgerTotals, ledger_totals, selection_totals};
-use urollup_core::adapters::AdapterError;
 use urollup_core::adapters::claude_project::ingest_root;
 use urollup_core::adapters::codex_rollout::ingest_root as ingest_codex;
+use urollup_core::ledger::diagnostics::DiagnosticCode;
 use urollup_core::ledger::entities::{Confidence, ProviderLimitObservation, RelationshipKind};
 use urollup_core::ledger::scope::IdentityBasis;
 use urollup_core::ledger::tokens::TokenMeasures;
@@ -83,16 +83,29 @@ fn assert_diagnostic_counts(
 }
 
 #[test]
-fn adapters_reject_unreadable_discovery_roots() {
+fn adapters_degrade_unreadable_discovery_paths_to_coverage_gaps() {
     let root = tempfile::NamedTempFile::new().unwrap();
 
     for result in [ingest_root(root.path()), ingest_codex(root.path())] {
-        assert!(matches!(result, Err(AdapterError::UnreadablePath { .. })));
+        let ingested = result.expect("unreadable discovery path degrades instead of aborting");
+        assert!(
+            ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::SourceIncomplete),
+            "expected source-incomplete diagnostic"
+        );
+        assert!(
+            ingested
+                .ledger
+                .gaps
+                .iter()
+                .any(|g| g.reason
+                    == urollup_core::ledger::coverage::UnobservedReason::UnreadableSource),
+            "expected unreadable-source gap"
+        );
     }
 }
 
 #[test]
-fn claude_rejects_malformed_subagent_metadata() {
+fn claude_degrades_malformed_subagent_metadata_without_losing_transcript() {
     let root = tempfile::tempdir().unwrap();
     let subagents = root.path().join("projects/example/session/subagents");
     std::fs::create_dir_all(&subagents).unwrap();
@@ -102,7 +115,12 @@ fn claude_rejects_malformed_subagent_metadata() {
     std::fs::copy(fixture, subagents.join("agent-example.jsonl")).unwrap();
     std::fs::write(subagents.join("agent-example.meta.json"), b"{").unwrap();
 
-    assert!(matches!(ingest_root(root.path()), Err(AdapterError::MetadataParse { .. })));
+    let ingested = ingest_root(root.path()).expect("malformed sidecar loses only linkage");
+    assert!(!ingested.ledger.requests.is_empty(), "transcript usage is still counted");
+    assert!(
+        ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::SourceIncomplete),
+        "expected source-incomplete diagnostic for malformed sidecar"
+    );
 }
 
 #[test]
@@ -929,4 +947,178 @@ fn a_codex_total_lowered_without_new_usage_adds_no_request() {
     assert_eq!(totals.total.tokens.uncached_input, Some(3_000 + 500));
     assert_eq!(totals.total.tokens.output, Some(300 + 50));
     assert_eq!(epoch_resets(&ingested), 1, "the decrease still opens a new epoch");
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_codex_archived_sessions_link_reports_gap_without_aborting() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = root.path().join("sessions/2026/09/01");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("rollout-2026-09-01T10-00-00-019f0000-0000-7000-8000-00aa00000001.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-09-01T10:00:00.000Z","type":"session_meta","payload":{"id":"019f0000-0000-7000-8000-00aa00000001","cli_version":"0.154.0","cwd":"/tmp/demo","source":"cli"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-09-01T10:00:01.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00aa00000001","response_id":"resp_ok","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        "/nonexistent/unmounted-volume/archived_sessions",
+        root.path().join("archived_sessions"),
+    )
+    .unwrap();
+
+    let ingested = ingest_codex(root.path()).expect("dangling archived_sessions degrades cleanly");
+    assert_eq!(ingested.ledger.requests.len(), 1);
+    assert!(ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::SourceIncomplete));
+    assert!(ingested.ledger.gaps.iter().any(|g| {
+        g.reason == urollup_core::ledger::coverage::UnobservedReason::UnreadableSource
+    }));
+}
+
+#[test]
+fn claude_malformed_line_emits_diagnostic_and_marks_coverage_partial() {
+    let root = tempfile::tempdir().unwrap();
+    let projects = root.path().join("projects/example");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("00000000-0000-4000-8000-000000000042.jsonl"),
+        concat!(
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000042","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1","requestId":"req_1","timestamp":"2026-09-01T10:00:00.000Z","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":25}}}"#,
+            "\n",
+            r#"{"type":"assistant","broken_json"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let ingested = ingest_root(root.path()).expect("malformed line degrades cleanly");
+    assert_eq!(ingested.ledger.requests.len(), 1);
+    assert!(ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::MalformedLine));
+    assert!(ingested.ledger.gaps.iter().any(|g| {
+        g.reason == urollup_core::ledger::coverage::UnobservedReason::MalformedLine
+            && g.excluded_requests == 1
+    }));
+}
+
+#[test]
+fn empty_ids_and_implausible_token_counts_degrade_instead_of_aborting() {
+    let root = tempfile::tempdir().unwrap();
+    let projects = root.path().join("projects/example");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(
+        projects.join("00000000-0000-4000-8000-000000000043.jsonl"),
+        concat!(
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000043","cwd":"/tmp/demo","version":"2.1.270","uuid":"","requestId":"","timestamp":"2026-09-01T10:00:00.000Z","message":{"id":"","model":"claude-sonnet-4-6","usage":{"input_tokens":50,"output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"assistant","sessionId":"00000000-0000-4000-8000-000000000043","cwd":"/tmp/demo","version":"2.1.270","uuid":"u2","requestId":"req_huge","timestamp":"2026-09-01T10:00:01.000Z","message":{"id":"msg_huge","model":"claude-sonnet-4-6","usage":{"input_tokens":18446744073709551615,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let ingested = ingest_root(root.path()).expect("empty IDs and huge counts degrade cleanly");
+    let totals = ledger_totals(&ingested.ledger).expect("totals do not overflow");
+    assert_eq!(totals.total.requests, 1, "valid request with empty IDs still counts");
+    assert_eq!(totals.total.tokens.uncached_input, Some(50));
+    assert!(ingested.ledger.gaps.iter().any(|g| {
+        g.reason == urollup_core::ledger::coverage::UnobservedReason::InconsistentUsage
+    }));
+}
+
+#[test]
+fn format_drift_warns_for_versions_newer_than_tested_without_changing_totals() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = root.path().join("sessions/2026/09/01");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("rollout-2026-09-01T10-00-00-019f0000-0000-7000-8000-00bb00000001.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-09-01T10:00:00.000Z","type":"session_meta","payload":{"id":"019f0000-0000-7000-8000-00bb00000001","cli_version":"0.200.0","cwd":"/tmp/demo","source":"cli"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-09-01T10:00:01.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00bb00000001","response_id":"","usage":{"input_tokens":80,"cached_input_tokens":0,"output_tokens":20}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-09-01T10:00:02.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00bb00000001","response_id":"resp_unknown_keys","usage":{"future_field":999}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let ingested = ingest_codex(root.path()).expect("newer version and empty response_id succeed");
+    assert!(ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::FormatDrift));
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 2);
+    assert_eq!(totals.total.requests_without_usage, 1, "unrecognized usage keys count as no usage");
+}
+
+#[test]
+fn request_scoped_diagnostics_and_gap_magnitudes_survive_session_selection() {
+    use std::collections::BTreeSet;
+    use urollup_core::query::{
+        QueryMetadata, QuerySource, ResolvedTimeZone, daily, report, sessions,
+    };
+    use urollup_core::selection::{Scope, SelectionQuery};
+
+    let ingested = ingest_root(&fixture("ambiguous-owner")).unwrap();
+    let mut index = SessionIndex::default();
+    index.add(Agent::Claude, &ingested).unwrap();
+    let all_threads: BTreeSet<_> = index.sessions().map(|(id, _)| id.clone()).collect();
+    let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+    let source = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+
+    let rep = report(
+        &source,
+        &index,
+        &all_threads,
+        false,
+        QueryMetadata::new("report", "session", Scope::Descendants, &tz),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(
+        rep.diagnostics.iter().any(|d| d.code == "conflicting-owners"),
+        "request-scoped conflicting-owners must survive --session: {:?}",
+        rep.diagnostics
+    );
+
+    let codex_unverified = ingest_codex(&codex_fixture("unverified-fork-boundary")).unwrap();
+    let mut codex_index = SessionIndex::default();
+    codex_index.add(Agent::Codex, &codex_unverified).unwrap();
+    let codex_source = [QuerySource { agent: Agent::Codex, ingested: &codex_unverified }];
+    let daily_doc = daily(
+        &codex_source,
+        &BTreeSet::new(),
+        true,
+        QueryMetadata::new("daily", "all", Scope::SelfOnly, &tz),
+        &tz,
+    )
+    .unwrap();
+    assert!(!daily_doc.coverage.complete);
+    assert!(daily_doc.coverage.partial_reasons.contains(&"unobserved-gap".to_owned()));
+    let gap = daily_doc
+        .coverage
+        .gaps
+        .iter()
+        .find(|g| g.reason == "unverified-history-boundary")
+        .expect("unverified-history-boundary gap summary");
+    assert!(gap.excluded_requests > 0, "expected quantified excluded requests: {gap:?}");
+
+    let sessions_doc = sessions(
+        &codex_source,
+        &codex_index,
+        &codex_index.sessions().map(|(id, _)| id.clone()).collect(),
+        true,
+        QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz),
+        &tz,
+    )
+    .unwrap();
+    assert!(!sessions_doc.coverage.complete);
+    assert!(
+        sessions_doc.rows.iter().any(|row| row.partial),
+        "affected sessions row must be marked partial"
+    );
+    let _ = SelectionQuery::default();
 }

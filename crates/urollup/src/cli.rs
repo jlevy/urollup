@@ -205,11 +205,11 @@ struct SelectionArgs {
     #[arg(long)]
     no_default_sources: bool,
 
-    /// Ingest budget as a byte size (512M, 8G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
+    /// Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
     #[arg(long, value_name = "SIZE")]
     max_ram: Option<String>,
 
-    /// Exact per-agent observation ceiling. When set with --max-ram, the stricter (smaller) ceiling wins
+    /// Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
     #[arg(long, value_name = "N")]
     max_rows: Option<u64>,
 }
@@ -1258,7 +1258,7 @@ impl Failure {
     fn adapter(error: &AdapterError) -> Self {
         if matches!(error, AdapterError::Reconcile(ReconcileError::CapacityExceeded { .. })) {
             return Self::runtime(format!(
-                "{error}; pass narrower --source roots with --no-default-sources"
+                "{error}; raise --max-ram / --max-rows or pass narrower --source roots with --no-default-sources"
             ));
         }
         Self::runtime(error.to_string())
@@ -2701,7 +2701,7 @@ mod tests {
         assert_eq!(
             failure.message,
             "9000001 request observations exceed the reconciliation capacity of 9000000 compact \
-             rows (8 GiB); pass narrower --source roots with --no-default-sources"
+             rows (8 GiB); raise --max-ram / --max-rows or pass narrower --source roots with --no-default-sources"
         );
     }
 

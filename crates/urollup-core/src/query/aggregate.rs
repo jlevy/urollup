@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::Date;
 
-use crate::accounting::totals::{Completeness, ledger_totals, selection_totals};
+use crate::accounting::totals::{Completeness, PartialReason, ledger_totals, selection_totals};
 use crate::adapters::Ingested;
 use crate::ledger::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::ledger::entities::{Counting, Ownership, Request};
@@ -15,10 +15,10 @@ use crate::ledger::tokens::TokenMeasures;
 use crate::selection::{Agent, IndexedSession, SessionIndex};
 
 use super::{
-    AggregateTotals, CoverageSummary, DailyDocument, DailyRow, DiagnosticSummary, GroupBy,
-    GroupRow, QueryError, QueryMetadata, QuerySource, REPORT_SCHEMA_VERSION, ReportDocument,
-    RequestCounts, ResolvedTimeZone, SessionRow, SessionsDocument, SideTotals, SizeSummary,
-    TokenCounts,
+    AggregateTotals, CoverageSummary, DailyDocument, DailyRow, DiagnosticSummary, GapSummary,
+    GroupBy, GroupRow, QueryError, QueryMetadata, QuerySource, REPORT_SCHEMA_VERSION,
+    ReportDocument, RequestCounts, ResolvedTimeZone, SessionRow, SessionsDocument, SideTotals,
+    SizeSummary, TokenCounts,
 };
 
 #[derive(Clone, Copy)]
@@ -63,10 +63,11 @@ pub fn report(
     let aggregate = aggregate_totals(sources, selected, all)?;
     // The report reads the selected requests three times, so it collects them once.
     let requests: Vec<_> = selected_requests(sources, selected, all).collect();
+    let coverage = coverage_summary(sources, selected, all, &requests, &aggregate)?;
     Ok(ReportDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
-        coverage: coverage_summary(sources, &requests, aggregate.complete)?,
+        coverage,
         diagnostics: diagnostic_summaries(sources, selected, all)?,
         breakdowns: breakdowns(&requests, index, groups)?,
         sizes: size_summary(&requests)?,
@@ -82,8 +83,11 @@ pub fn daily(
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<DailyDocument, QueryError> {
+    let aggregate = aggregate_totals(sources, selected, all)?;
+    let requests: Vec<_> = selected_requests(sources, selected, all).collect();
+    let coverage = coverage_summary(sources, selected, all, &requests, &aggregate)?;
     let mut dated: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
-    for selected_request in selected_requests(sources, selected, all) {
+    for selected_request in &requests {
         let date = request_date(selected_request.request, timezone).map(|date| date.to_string());
         dated.entry(date).or_default().add(
             ownership_class(&selected_request.request.ownership),
@@ -109,6 +113,7 @@ pub fn daily(
     Ok(DailyDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
+        coverage,
         rows,
         diagnostics: diagnostic_summaries(sources, selected, all)?,
     })
@@ -135,6 +140,7 @@ struct SessionAccumulator {
     totals: Accumulator,
     last_date: Option<Date>,
     undated_requests: u64,
+    partial: bool,
 }
 
 /// Builds one row per selected session, plus one unowned row per agent whose requests
@@ -147,14 +153,50 @@ pub fn sessions(
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<SessionsDocument, QueryError> {
+    let aggregate = aggregate_totals(sources, selected, all)?;
+    let selected_reqs: Vec<_> = selected_requests(sources, selected, all).collect();
+    let coverage = coverage_summary(sources, selected, all, &selected_reqs, &aggregate)?;
     let mut groups: BTreeMap<SessionGroup, SessionAccumulator> = selected
         .iter()
         .cloned()
         .map(|thread| (SessionGroup::Thread(thread), SessionAccumulator::default()))
         .collect();
+    let mut partial_threads: BTreeSet<AnalyticalId> = BTreeSet::new();
+    let mut partial_unowned: BTreeSet<Agent> = BTreeSet::new();
     // Walk one source at a time, where its agent is in scope, so the requests every
     // command selects need not each carry an agent.
     for source in sources {
+        for gap in &source.ingested.ledger.gaps {
+            if let Some(thread) = &gap.thread {
+                partial_threads.insert(thread.clone());
+            }
+        }
+        for request in source.ingested.ledger.requests.values() {
+            match request.counting {
+                Counting::Unresolved { .. } => match &request.ownership {
+                    Ownership::Owned { thread } => {
+                        partial_threads.insert(thread.clone());
+                    }
+                    Ownership::Ambiguous { candidates } => {
+                        partial_threads.extend(candidates.iter().cloned());
+                    }
+                    Ownership::Unknown => {
+                        partial_unowned.insert(source.agent);
+                    }
+                },
+                Counting::Counted => {
+                    if !all
+                        && let Ownership::Ambiguous { candidates } = &request.ownership
+                        && candidates.iter().any(|c| selected.contains(c))
+                        && !candidates.iter().all(|c| selected.contains(c))
+                    {
+                        partial_threads
+                            .extend(candidates.iter().filter(|c| selected.contains(*c)).cloned());
+                    }
+                }
+                Counting::CopyOnly => {}
+            }
+        }
         for selected_request in source_requests(source.ingested, selected, all) {
             let ownership = &selected_request.request.ownership;
             let group = match ownership {
@@ -165,6 +207,9 @@ pub fn sessions(
             };
             let row = groups.entry(group).or_default();
             row.source.get_or_insert(source.agent);
+            if selected_request.request.usage.is_none() {
+                row.partial = true;
+            }
             row.totals.add(ownership_class(ownership), selected_request.measures())?;
             match request_date(selected_request.request, timezone) {
                 Some(date) => row.last_date = row.last_date.max(Some(date)),
@@ -178,13 +223,21 @@ pub fn sessions(
     let rows = groups
         .into_iter()
         .map(|(group, row)| {
-            let (thread, indexed, agent) = match group {
-                SessionGroup::Unowned(agent) => (None, None, Some(agent)),
+            let (thread, indexed, agent, partial) = match group {
+                SessionGroup::Unowned(agent) => {
+                    (None, None, Some(agent), row.partial || partial_unowned.contains(&agent))
+                }
                 SessionGroup::Thread(id) => {
                     // The index names a thread's agent; a thread it lacks keeps the agent
                     // of the source that reported its requests.
                     let indexed = index.get(&id);
-                    (Some(id), indexed, indexed.map(|session| session.agent).or(row.source))
+                    let partial = row.partial || partial_threads.contains(&id);
+                    (
+                        Some(id),
+                        indexed,
+                        indexed.map(|session| session.agent).or(row.source),
+                        partial,
+                    )
                 }
             };
             Ok(SessionRow {
@@ -196,12 +249,14 @@ pub fn sessions(
                 tokens: TokenCounts::from_measures(row.totals.tokens)?,
                 last_date: row.last_date.map(|date| date.to_string()),
                 undated_requests: row.undated_requests,
+                partial,
             })
         })
         .collect::<Result<_, QueryError>>()?;
     Ok(SessionsDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
+        coverage,
         rows,
         diagnostics: diagnostic_summaries(sources, selected, all)?,
     })
@@ -209,7 +264,8 @@ pub fn sessions(
 
 struct AggregatedTotals {
     totals: AggregateTotals,
-    complete: bool,
+    unowned_excluded: SideTotals,
+    partial_reasons: BTreeSet<PartialReason>,
 }
 
 fn aggregate_totals(
@@ -217,17 +273,21 @@ fn aggregate_totals(
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
 ) -> Result<AggregatedTotals, QueryError> {
-    let mut complete = true;
+    let mut partial_reasons = BTreeSet::new();
     let mut requests = RequestCounts::default();
     let mut tokens = TokenMeasures::default();
     let mut unresolved_requests = 0_u64;
     let mut unresolved_tokens = TokenMeasures::default();
     let mut possible_requests = 0_u64;
     let mut possible_tokens = TokenMeasures::default();
+    let mut unowned_excluded_requests = 0_u64;
+    let mut unowned_excluded_tokens = TokenMeasures::default();
     for source in sources {
         if all {
             let source_totals = ledger_totals(&source.ingested.ledger)?;
-            complete &= source_totals.completeness == Completeness::Complete;
+            if let Completeness::Partial(reasons) = source_totals.completeness {
+                partial_reasons.extend(reasons);
+            }
             requests = add_request_counts(
                 requests,
                 RequestCounts {
@@ -245,7 +305,9 @@ fn aggregate_totals(
             unresolved_tokens = unresolved_tokens.checked_add(&source_totals.unresolved.tokens)?;
         } else {
             let source_totals = selection_totals(&source.ingested.ledger, selected)?;
-            complete &= source_totals.completeness == Completeness::Complete;
+            if let Completeness::Partial(reasons) = source_totals.completeness {
+                partial_reasons.extend(reasons);
+            }
             requests = add_request_counts(
                 requests,
                 RequestCounts {
@@ -255,12 +317,25 @@ fn aggregate_totals(
                 },
             )?;
             tokens = tokens.checked_add(&source_totals.counted.tokens)?;
+            unresolved_requests = checked_count(
+                unresolved_requests,
+                source_totals.unresolved.requests,
+                "unresolved requests",
+            )?;
+            unresolved_tokens = unresolved_tokens.checked_add(&source_totals.unresolved.tokens)?;
             possible_requests = checked_count(
                 possible_requests,
                 source_totals.possible.requests,
                 "possible requests",
             )?;
             possible_tokens = possible_tokens.checked_add(&source_totals.possible.tokens)?;
+            unowned_excluded_requests = checked_count(
+                unowned_excluded_requests,
+                source_totals.unknown_owner_excluded.requests,
+                "unowned excluded requests",
+            )?;
+            unowned_excluded_tokens = unowned_excluded_tokens
+                .checked_add(&source_totals.unknown_owner_excluded.tokens)?;
         }
     }
     let totals = AggregateTotals {
@@ -275,21 +350,41 @@ fn aggregate_totals(
             tokens: TokenCounts::from_measures(possible_tokens)?,
         },
     };
-    Ok(AggregatedTotals { totals, complete })
+    let unowned_excluded = SideTotals {
+        requests: unowned_excluded_requests,
+        tokens: TokenCounts::from_measures(unowned_excluded_tokens)?,
+    };
+    Ok(AggregatedTotals { totals, unowned_excluded, partial_reasons })
 }
 
 fn coverage_summary(
     sources: &[QuerySource<'_>],
+    selected: &BTreeSet<AnalyticalId>,
+    all: bool,
     requests: &[SelectedRequest<'_>],
-    complete: bool,
+    aggregate: &AggregatedTotals,
 ) -> Result<CoverageSummary, QueryError> {
     let requests_without_usage = usize_count(
         requests.iter().filter(|selected| selected.request.usage.is_none()).count(),
         "requests without usage",
     )?;
-    let mut summary =
-        CoverageSummary { requests_without_usage, complete, ..CoverageSummary::default() };
+    let partial_reasons: Vec<String> =
+        aggregate.partial_reasons.iter().map(|reason| reason.token().to_owned()).collect();
+    let complete = partial_reasons.is_empty();
+    let mut summary = CoverageSummary {
+        requests_without_usage,
+        complete,
+        partial_reasons,
+        gaps: gap_summaries(sources, selected, all)?,
+        unresolved: aggregate.totals.unresolved.clone(),
+        possible: aggregate.totals.possible.clone(),
+        unowned_excluded: aggregate.unowned_excluded.clone(),
+        ..CoverageSummary::default()
+    };
     for source in sources {
+        if !all && !source_touches_selection(source.ingested, selected) {
+            continue;
+        }
         summary.copies_excluded = checked_count(
             summary.copies_excluded,
             source.ingested.ledger.coverage.copies,
@@ -304,32 +399,127 @@ fn coverage_summary(
     Ok(summary)
 }
 
+fn source_touches_selection(ingested: &Ingested, selected: &BTreeSet<AnalyticalId>) -> bool {
+    ingested.ledger.requests.values().any(|request| request_touches_selection(request, selected))
+        || ingested
+            .ledger
+            .gaps
+            .iter()
+            .any(|gap| gap.thread.as_ref().is_some_and(|thread| selected.contains(thread)))
+        || ingested.threads.keys().any(|thread| selected.contains(thread))
+}
+
+fn request_touches_selection(request: &Request, selected: &BTreeSet<AnalyticalId>) -> bool {
+    match &request.ownership {
+        Ownership::Owned { thread } => selected.contains(thread),
+        Ownership::Ambiguous { candidates } => {
+            candidates.iter().any(|thread| selected.contains(thread))
+        }
+        Ownership::Unknown => false,
+    }
+}
+
+fn gap_summaries(
+    sources: &[QuerySource<'_>],
+    selected: &BTreeSet<AnalyticalId>,
+    all: bool,
+) -> Result<Vec<GapSummary>, QueryError> {
+    struct GapAcc<'a> {
+        count: u64,
+        threads: BTreeSet<&'a AnalyticalId>,
+        excluded_requests: u64,
+        excluded_tokens: TokenMeasures,
+    }
+    let mut by_reason: BTreeMap<String, GapAcc<'_>> = BTreeMap::new();
+    for source in sources {
+        for gap in &source.ingested.ledger.gaps {
+            let relevant = all
+                || match &gap.thread {
+                    Some(thread) => selected.contains(thread),
+                    None => source_touches_selection(source.ingested, selected),
+                };
+            if !relevant {
+                continue;
+            }
+            let acc = by_reason.entry(gap.reason.token().to_owned()).or_insert_with(|| GapAcc {
+                count: 0,
+                threads: BTreeSet::new(),
+                excluded_requests: 0,
+                excluded_tokens: TokenMeasures::default(),
+            });
+            acc.count = checked_count(acc.count, 1, "coverage gaps")?;
+            if let Some(thread) = &gap.thread {
+                acc.threads.insert(thread);
+            }
+            acc.excluded_requests =
+                checked_count(acc.excluded_requests, gap.excluded_requests, "excluded requests")?;
+            acc.excluded_tokens = acc.excluded_tokens.checked_add(&gap.excluded_tokens)?;
+        }
+    }
+    by_reason
+        .into_iter()
+        .map(|(reason, acc)| {
+            Ok(GapSummary {
+                reason,
+                count: acc.count,
+                threads: usize_count(acc.threads.len(), "affected threads")?,
+                excluded_requests: acc.excluded_requests,
+                excluded_tokens: TokenCounts::from_measures(acc.excluded_tokens)?,
+            })
+        })
+        .collect()
+}
+
 /// One row per diagnostic code over the selected subjects, in code order.
 ///
 /// Diagnostics are filtered by subject first and then aggregated: `count` sums their
 /// occurrences and `detail` is the detail of the code's first diagnostic in canonical
 /// order, so neither depends on how many sources or ledger rows reported the code.
+///
+/// Under an explicit thread selection (`!all`), diagnostics whose subject is a selected
+/// thread OR a request owned/claimed by any selected thread (`uro-1vg5`) are kept, along
+/// with subject-less diagnostics from sources touching the selection.
 fn diagnostic_summaries(
     sources: &[QuerySource<'_>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
 ) -> Result<Vec<DiagnosticSummary>, QueryError> {
     let mut by_code: BTreeMap<DiagnosticCode, (u64, &Diagnostic)> = BTreeMap::new();
-    let relevant = sources.iter().flat_map(|source| &source.ingested.ledger.diagnostics).filter(
-        |diagnostic| {
-            all || diagnostic.subject.as_ref().is_none_or(|subject| selected.contains(subject))
-        },
-    );
-    for diagnostic in relevant {
-        match by_code.entry(diagnostic.code) {
-            Entry::Vacant(entry) => {
-                entry.insert((diagnostic.occurrences, diagnostic));
+    for source in sources {
+        let relevant_requests: BTreeSet<&AnalyticalId> = if all {
+            BTreeSet::new()
+        } else {
+            source
+                .ingested
+                .ledger
+                .requests
+                .values()
+                .filter(|request| request_touches_selection(request, selected))
+                .map(|request| &request.id)
+                .collect()
+        };
+        let source_active = all || source_touches_selection(source.ingested, selected);
+        let relevant = source.ingested.ledger.diagnostics.iter().filter(|diagnostic| {
+            if all {
+                return true;
             }
-            Entry::Occupied(mut entry) => {
-                let (count, first) = entry.get_mut();
-                *count = checked_count(*count, diagnostic.occurrences, "diagnostic occurrences")?;
-                if diagnostic < *first {
-                    *first = diagnostic;
+            match &diagnostic.subject {
+                None => source_active,
+                Some(subject) => selected.contains(subject) || relevant_requests.contains(subject),
+            }
+        });
+        for diagnostic in relevant {
+            match by_code.entry(diagnostic.code) {
+                Entry::Vacant(entry) => {
+                    entry.insert((diagnostic.occurrences, diagnostic));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (count, first) = entry.get_mut();
+                    *count =
+                        checked_count(*count, diagnostic.occurrences, "diagnostic occurrences")?;
+                    if diagnostic < *first {
+                        *first = diagnostic;
+                    }
                 }
             }
         }
@@ -675,11 +865,11 @@ mod tests {
         let OwnerEvidence::Proven(second_owner) = second.owner.clone() else { unreachable!() };
         let input = ReconcileInput {
             requests: vec![first.clone(), second],
-            gaps: vec![CoverageGap {
-                reason: UnobservedReason::EphemeralThread,
-                thread: Some(second_owner.clone()),
-                evidence: vec![],
-            }],
+            gaps: vec![CoverageGap::new(
+                UnobservedReason::EphemeralThread,
+                Some(second_owner.clone()),
+                vec![],
+            )],
             ..ReconcileInput::default()
         };
         assert!(
@@ -706,6 +896,9 @@ mod tests {
         );
         assert_eq!(unresolved.coverage.requests_without_usage, 0);
         assert!(!unresolved.coverage.complete);
+        assert_eq!(unresolved.coverage.partial_reasons, vec!["unresolved-usage"]);
+        assert_eq!(unresolved.totals.unresolved.requests, 1);
+        assert_eq!(unresolved.coverage.unresolved.requests, 1);
     }
 
     /// One agent's synthetic ledger: an owned request, a request two threads both prove

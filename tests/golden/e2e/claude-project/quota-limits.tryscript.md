@@ -66,7 +66,7 @@ project | 2 | 8,255 | 95 | 8,350
 ```console
 $ urollup report --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "report",
     "selection": "all",
@@ -77,7 +77,15 @@ $ urollup report --all --format json --timezone UTC
     "copies_excluded": 0,
     "limit_observations": 3,
     "requests_without_usage": 0,
-    "complete": true
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "diagnostics": [],
   "totals": {
@@ -206,6 +214,10 @@ Selection all  Scope self  Timezone UTC
 
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 2026-09-02 | 2 | 5 | 8,100 | 150 | 95 | 8,350
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 3
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -214,12 +226,26 @@ DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
 ```console
 $ urollup daily --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "daily",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 3,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -254,6 +280,10 @@ Selection all  Scope self  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-48k81jcfrqf3mwdhwhz12md7c0 | claude | project | 2 | 8,255 | 95 | 8,350
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 3
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -262,12 +292,26 @@ thr-v1-48k81jcfrqf3mwdhwhz12md7c0 | claude | project | 2 | 8,255 | 95 | 8,350
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 3,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -290,7 +334,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 8350
       },
       "last_date": "2026-09-02",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": []
@@ -307,6 +352,10 @@ Selection all  Scope self  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-48k81jcfrqf3mwdhwhz12md7c0 | claude | project | 2 | 8,255 | 95 | 8,350
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 3
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -315,12 +364,26 @@ thr-v1-48k81jcfrqf3mwdhwhz12md7c0 | claude | project | 2 | 8,255 | 95 | 8,350
 ```console
 $ urollup sessions --source . --no-default-sources --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 3,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -343,7 +406,8 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "total": 8350
       },
       "last_date": "2026-09-02",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": []

@@ -81,6 +81,10 @@ urollup daily
 Selection all  Scope self  Timezone UTC
 
 DATE | REQUESTS | UNCACHED | CACHE READ | CACHE WRITE | OUTPUT | TOTAL
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -90,6 +94,10 @@ urollup sessions
 Selection all  Scope self  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -116,8 +124,8 @@ Options:
       --group-by <DIMENSION>  One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: project, account, model, effort]
       --source <PATH>         Add a source root or JSONL artifact; repeatable
       --no-default-sources    Read only paths named by --source
-      --max-ram <SIZE>        Ingest budget as a byte size (512M, 8G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
-      --max-rows <N>          Exact per-agent observation ceiling. When set with --max-ram, the stricter (smaller) ceiling wins
+      --max-ram <SIZE>        Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
+      --max-rows <N>          Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
   -h, --help                  Print help (see more with '--help')
 ? 0
 ```

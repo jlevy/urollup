@@ -68,6 +68,10 @@ thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 1 | 8,000 | 400 | 8,400
 thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 1 | 5,000 | 300 | 5,300
 thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 1 | 1,120 | 50 | 1,170
 
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
 DIAGNOSTICS
 conflicting-owners x4: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
 ? 0
@@ -79,12 +83,26 @@ agent.
 ```console
 $ urollup sessions --all --format json --timezone UTC
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "query": {
     "command": "sessions",
     "selection": "all",
     "scope": "self",
     "timezone": "UTC"
+  },
+  "coverage": {
+    "copies_excluded": 0,
+    "limit_observations": 0,
+    "requests_without_usage": 0,
+    "complete": true,
+    "unresolved": {
+      "requests": 0,
+      "tokens": {}
+    },
+    "possible": {
+      "requests": 0,
+      "tokens": {}
+    }
   },
   "rows": [
     {
@@ -106,7 +124,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 2310
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": null,
@@ -127,7 +146,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 12600
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-1ctftnp1tgm3qwb85vbdshjahb",
@@ -149,7 +169,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 555
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-262jyyetjxsmg2wc05d3txhh68",
@@ -171,7 +192,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 8400
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-4bs081r5c7z8t920qtmrps06f0",
@@ -193,7 +215,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 5300
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     },
     {
       "thread": "thr-v1-552thqtbre5b2fbhx3xrwcvz1e",
@@ -215,7 +238,8 @@ $ urollup sessions --all --format json --timezone UTC
         "total": 1170
       },
       "last_date": "2026-09-05",
-      "undated_requests": 0
+      "undated_requests": 0,
+      "partial": false
     }
   ],
   "diagnostics": [
@@ -246,6 +270,10 @@ Selection session  Scope descendants  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 2 | 3,350 | 130 | 3,480
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -256,6 +284,10 @@ Selection session  Scope descendants  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-1ctftnp1tgm3qwb85vbdshjahb | claude | project | 2 | 2,745 | 120 | 2,865
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -296,6 +328,10 @@ Selection session  Scope descendants  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 2 | 20,000 | 1,000 | 21,000
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -306,6 +342,10 @@ Selection session  Scope descendants  Timezone UTC
 
 THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 2 | 17,000 | 900 | 17,900
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
 ? 0
 ```
 
@@ -354,6 +394,13 @@ THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 unowned | claude | - | 1 | 2,230 | 80 | 2,310
 thr-v1-1ctftnp1tgm3qwb85vbdshjahb | claude | project | 1 | 515 | 40 | 555
 thr-v1-552thqtbre5b2fbhx3xrwcvz1e | claude | project | 1 | 1,120 | 50 | 1,170
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
+DIAGNOSTICS
+conflicting-owners x2: proven owners thr-v1-1ctftnp1tgm3qwb85vbdshjahb, thr-v1-552thqtbre5b2fbhx3xrwcvz1e
 ? 0
 ```
 
@@ -366,6 +413,13 @@ THREAD | AGENT | PROJECT | REQUESTS | INPUT | OUTPUT | TOTAL
 unowned | codex | - | 1 | 12,000 | 600 | 12,600
 thr-v1-262jyyetjxsmg2wc05d3txhh68 | codex | project | 1 | 8,000 | 400 | 8,400
 thr-v1-4bs081r5c7z8t920qtmrps06f0 | codex | project | 1 | 5,000 | 300 | 5,300
+
+COVERAGE
+Status complete  Copies excluded 0  Limit observations 0
+Unresolved 0  Possible 0  Requests without usage 0
+
+DIAGNOSTICS
+conflicting-owners x2: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
 ? 0
 ```
 

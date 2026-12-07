@@ -124,7 +124,7 @@ fn all_fixtures_of_a_dialect_ingest_identically_as_one_corpus() {
 }
 
 #[test]
-fn the_first_failing_source_in_discovery_order_is_reported() {
+fn degraded_sidecars_produce_identical_results_on_any_worker_count() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let transcript = fixtures("claude-project").join(
         "workflow-subagents/projects/-Users-example-project/00000000-0000-4000-8000-001100000001/subagents/agent-a0000000000110001.jsonl",
@@ -140,24 +140,30 @@ fn the_first_failing_source_in_discovery_order_is_reported() {
             fs::write(subagents.join("agent-example.meta.json"), b"{").expect("a broken sidecar");
         }
         if session == 11 {
-            // The later failure is the heaviest source, so parallel workers start it first.
+            // The later broken sidecar sits beside the heaviest source, so parallel workers
+            // start it first.
             let mut padded = fs::read(&copy).expect("the copy is readable");
             padded.extend(std::iter::repeat_n(b'\n', 256 * 1024));
             fs::write(&copy, padded).expect("the copy is padded");
         }
     }
-    let expected = root.path().join(format!(
-        "projects/example/session-{first_broken:02}/subagents/agent-example.meta.json"
-    ));
 
-    for count in [1, 2, 8] {
-        let error =
-            claude(&[root.path().to_owned()], count).expect_err("a broken sidecar fails ingestion");
-        let AdapterError::MetadataParse { path, .. } = error else {
-            panic!("{count} workers: unexpected error {error}");
-        };
-        assert_eq!(path, expected, "{count} workers");
-    }
+    let baseline = assert_worker_count_invariant(
+        claude,
+        std::slice::from_ref(&root.path().to_path_buf()),
+        "degraded-sidecars",
+    )
+    .expect("degraded sidecars do not abort ingestion");
+    assert!(
+        baseline
+            .ledger
+            .diagnostics
+            .iter()
+            .any(|d| d.code == urollup_core::ledger::diagnostics::DiagnosticCode::SourceIncomplete
+                && d.occurrences == 2),
+        "expected source-incomplete x2: {:?}",
+        baseline.ledger.diagnostics
+    );
 }
 
 #[test]

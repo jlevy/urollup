@@ -328,12 +328,8 @@ pub fn ingest_discovery_with_admission(
     if missing_is_error && let Some(missing) = discovery.missing_roots.first() {
         return Err(AdapterError::MissingRoot(missing.clone()));
     }
-    if let Some(unreadable) = discovery.unreadable.first() {
-        return Err(AdapterError::UnreadablePath {
-            path: unreadable.path.clone(),
-            kind: unreadable.kind,
-        });
-    }
+    let (unreadable_diag, unreadable_gaps) =
+        super::unreadable_path_losses(&discovery.unreadable, "Antigravity");
 
     let workers = decoding.begin(Agent::Antigravity, discovery.sources.len())?;
     let loaded = if discovery.sources.is_empty() {
@@ -346,6 +342,8 @@ pub fn ingest_discovery_with_admission(
     let summaries = loaded.summaries;
     let mut extra_diagnostics = loaded.diagnostics;
     let mut extra_gaps = loaded.gaps;
+    extra_diagnostics.extend(unreadable_diag);
+    extra_gaps.extend(unreadable_gaps);
 
     let decoded = match try_read_in_parallel(
         &discovery.sources,
@@ -425,14 +423,23 @@ pub fn ingest_discovery_with_admission(
         }
 
         if !item.malformed.is_empty() {
+            let malformed_count = u64::try_from(item.malformed.len()).unwrap_or(u64::MAX);
             let evidence: Vec<EvidenceRef> =
                 item.malformed.into_iter().map(remap_evidence).collect();
             extra_diagnostics.push(Diagnostic::new(
                 DiagnosticCode::MalformedLine,
                 Some(thread_id.clone()),
-                evidence,
+                evidence.iter().copied(),
                 "malformed Antigravity JSONL record was skipped",
             ));
+            extra_gaps.push(
+                CoverageGap::new(
+                    UnobservedReason::MalformedLine,
+                    Some(thread_id.clone()),
+                    evidence,
+                )
+                .with_excluded(malformed_count, TokenMeasures::default()),
+            );
         }
         if item.entry.cutoff.pending_tail.is_some() {
             let evidence = source_slot
@@ -475,6 +482,23 @@ pub fn ingest_discovery_with_admission(
                 reasoning: None,
                 provider_only: None,
             };
+            if !tokens.is_plausible() {
+                extra_diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::UsageInconsistency,
+                    Some(thread_id.clone()),
+                    [evidence],
+                    "Antigravity token count exceeds plausibility bound and was excluded as a coverage gap",
+                ));
+                extra_gaps.push(
+                    CoverageGap::new(
+                        UnobservedReason::InconsistentUsage,
+                        Some(thread_id.clone()),
+                        vec![evidence],
+                    )
+                    .with_excluded(1, TokenMeasures::default()),
+                );
+                continue;
+            }
             let (model, usage) = decoding.admission.scope(|| {
                 let model = record.model.filter(|m| !m.is_empty()).map(|name| ModelName {
                     name: name.as_str().into(),
@@ -560,6 +584,9 @@ pub fn ingest_discovery_with_admission(
         extra_diagnostics.push(diag);
     }
     extra_gaps.extend(loss_gaps);
+    let (link_diag, link_gaps) = super::skipped_link_losses(&manifest.skipped_links, "Antigravity");
+    extra_diagnostics.extend(link_diag);
+    extra_gaps.extend(link_gaps);
 
     observations.shrink_to_fit();
     let held = manifest.heap().saturating_add(sources.heap());
@@ -813,11 +840,7 @@ fn load_summary_metadata(
             Err(SummaryDbError::Capacity(error)) => return Err(error.into()),
             Err(SummaryDbError::Sqlite) => {
                 failed_dbs = failed_dbs.saturating_add(1);
-                gaps.push(CoverageGap {
-                    reason: UnobservedReason::UnreadableSource,
-                    thread: None,
-                    evidence: Vec::new(),
-                });
+                gaps.push(CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new()));
             }
         }
     }

@@ -16,7 +16,6 @@ mod line;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
 use std::io::Read;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -30,7 +29,7 @@ use super::{AdapterError, Decoding, Ingested};
 use crate::ledger::admission::deep_size::DeepSize;
 use crate::ledger::admission::{Component, MemoryAdmission, model};
 use crate::ledger::capacity::ObservationCapacity;
-use crate::ledger::coverage::CoverageGap;
+use crate::ledger::coverage::{CoverageGap, UnobservedReason};
 use crate::ledger::diagnostics::{Diagnostic, DiagnosticCode};
 use crate::ledger::entities::{
     Basis, Confidence, ModelBasis, ModelName, ModelUsage, Pricing, PricingContext,
@@ -745,12 +744,8 @@ pub fn ingest_discovery_with_admission(
     if let (true, Some(root)) = (missing_is_error, discovery.missing_roots.first()) {
         return Err(AdapterError::MissingRoot(root.clone()));
     }
-    if let Some(unreadable) = discovery.unreadable.first() {
-        return Err(AdapterError::UnreadablePath {
-            path: unreadable.path.clone(),
-            kind: unreadable.kind,
-        });
-    }
+    let (unreadable_diag, unreadable_gaps) =
+        super::unreadable_path_losses(&discovery.unreadable, "Claude Code");
 
     let threads = decoding.begin(Agent::Claude, discovery.sources.len())?;
     let decoded = try_read_in_parallel(
@@ -763,6 +758,8 @@ pub fn ingest_discovery_with_admission(
         return Err(refusal.into());
     }
     let decoded = decoded?;
+    let sidecar_failures: u64 =
+        decoded.iter().filter(|source| source.sidecar_unreadable).count() as u64;
     decoding.charge_shared_versions(
         decoded
             .iter()
@@ -773,7 +770,7 @@ pub fn ingest_discovery_with_admission(
     let skipped_links = discovery.skipped_links;
     decoding.admission.scope(|| {
         let (corpus, manifest) = Corpus::merge(decoded, skipped_links, decoding.admission)?;
-        normalize(corpus, manifest, decoding)
+        normalize(corpus, manifest, decoding, unreadable_diag, unreadable_gaps, sidecar_failures)
     })
 }
 
@@ -782,6 +779,7 @@ struct DecodedSource {
     entry: ManifestEntry,
     facts: SourceFacts,
     subagent_meta: Option<SubagentMeta>,
+    sidecar_unreadable: bool,
     records: Vec<ParsedRecord>,
     /// Tool-use IDs in record order, each with the index of the record that reports it.
     tool_uses: Vec<(Digest, usize)>,
@@ -838,19 +836,31 @@ fn decode_scoped(
     tool_uses.shrink_to_fit();
     strings.freeze();
     let mut subagent_meta = None;
+    let mut sidecar_unreadable = false;
     if facts.thread.agent.is_some()
-        && let (Some(identity), Some(meta)) = (entry.source.as_ref(), read_subagent_meta(&path)?)
+        && let Some(identity) = entry.source.as_ref()
     {
-        let agent_type = meta.agent_type.as_ref();
-        let kept = agent_type.map_or(0, |agent_type| model::allocation(count(agent_type.len())));
-        decoding.charge(Component::Payloads, kept, &path)?;
-        subagent_meta = Some(SubagentMeta {
-            child: facts.thread,
-            tool_use: meta.tool_use_id.as_deref().map(digest),
-            agent_type: meta.agent_type,
-            source_id: identity.id.clone(),
-            evidence: EvidenceRef::new(0, 0, 0),
-        });
+        match read_subagent_meta(&path) {
+            Ok(Some(meta)) => {
+                let agent_type = meta.agent_type.as_ref();
+                let kept =
+                    agent_type.map_or(0, |agent_type| model::allocation(count(agent_type.len())));
+                decoding.charge(Component::Payloads, kept, &path)?;
+                subagent_meta = Some(SubagentMeta {
+                    child: facts.thread,
+                    tool_use: meta.tool_use_id.as_deref().map(digest),
+                    agent_type: meta.agent_type,
+                    source_id: identity.id.clone(),
+                    evidence: EvidenceRef::new(0, 0, 0),
+                });
+            }
+            Ok(None) => {}
+            // An unreadable, truncated, or oversized sidecar loses only subagent linkage
+            // (`uro-7zb0`); the transcript itself still counts.
+            Err(_) => {
+                sidecar_unreadable = true;
+            }
+        }
     }
     decoding.charge_source_rows(&entry, facts.version.as_deref(), &path)?;
     let threads = transcript_rows(&facts, &records, &strings, subagent_meta.as_ref(), &entry)?;
@@ -859,6 +869,7 @@ fn decode_scoped(
         entry,
         facts,
         subagent_meta,
+        sidecar_unreadable,
         records,
         tool_uses,
         strings,
@@ -980,10 +991,14 @@ fn read_subagent_meta_with_limit(
         Some(Representation::Plain) | None => transcript.to_owned(),
     };
     let path = transcript.with_extension("meta.json");
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(AdapterError::MetadataRead { path, source }),
+    // Vet regular file before reading so symlinks or FIFOs never block or escape (`uro-zd3m`).
+    let file = match crate::sources::reader::open_regular_file(&path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(crate::sources::reader::SourceReadError::Open { source, .. }) => {
+            return Err(AdapterError::MetadataRead { path, source });
+        }
+        Err(source) => return Err(AdapterError::Read { path, source }),
     };
     let mut bytes = Vec::new();
     file.take(max_sidecar_bytes.saturating_add(1))
@@ -1310,13 +1325,18 @@ impl SourceDecoder {
             pricing: pricing_context(&fields.message.pricing),
             forced_copy,
             request_record,
-            uuid: fields.uuid.as_deref().map(digest),
+            uuid: fields.uuid.as_deref().filter(|id| !id.is_empty()).map(digest),
             message: fields
                 .message
                 .id
                 .as_deref()
+                .filter(|id| !id.is_empty())
                 .map(|id| MessageId { digest: digest(id), text: strings.intern(id) }),
-            request_id: fields.request_id.as_deref().map(|id| strings.intern(id)),
+            request_id: fields
+                .request_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| strings.intern(id)),
             timestamp: fields
                 .timestamp
                 .as_deref()
@@ -1506,6 +1526,7 @@ impl Corpus {
                 tool_uses,
                 strings,
                 rows: _,
+                sidecar_unreadable: _,
             } = source;
             let remap = corpus.strings.absorb(strings);
             facts.remap(&remap);
@@ -1716,10 +1737,17 @@ fn ambiguous_messages(corpus: &Corpus, owners: &Owners) -> HashSet<Digest> {
 
 /// Builds the transcripts' observations and threads, reconciles them and commits the
 /// ledger, each phase under its admission checkpoint.
+/// Newest tested Claude Code version for format-drift warnings (`uro-4z5o`).
+const NEWEST_TESTED_CLAUDE_VERSION: (u64, u64, u64) = (2, 1, 270);
+const NEWEST_TESTED_CLAUDE_LABEL: &str = "2.1.270";
+
 fn normalize(
     corpus: Corpus,
     mut manifest: SnapshotManifest,
     decoding: &Decoding<'_>,
+    unreadable_diag: Option<Diagnostic>,
+    unreadable_gaps: Vec<CoverageGap>,
+    sidecar_failures: u64,
 ) -> Result<Ingested, AdapterError> {
     let mut source_versions: BTreeMap<AnalyticalId, String> = BTreeMap::new();
     for facts in &corpus.facts {
@@ -1730,9 +1758,70 @@ fn normalize(
     // Building the input consumes the corpus and drops every map it needed, so only the
     // input is alive while reconciliation reaches its peak.
     let mut input = reconcile_input(corpus, decoding.admission)?;
+    let mut newer_versions: u64 = 0;
+    let mut highest_version: Option<String> = None;
+    for version in source_versions.values() {
+        if super::version_newer_than(version, NEWEST_TESTED_CLAUDE_VERSION) {
+            newer_versions = newer_versions.saturating_add(1);
+            if highest_version.as_deref().is_none_or(|prev| version.as_str() > prev) {
+                highest_version = Some(version.clone());
+            }
+        }
+    }
+    if let Some(highest) = highest_version.as_deref()
+        && let Some(diag) = super::format_drift_diagnostic(
+            "Claude Code",
+            NEWEST_TESTED_CLAUDE_LABEL,
+            newer_versions,
+            highest,
+        )
+    {
+        input.diagnostics.push(diag);
+    }
+    if sidecar_failures > 0 {
+        input.diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::SourceIncomplete,
+                None,
+                Vec::new(),
+                format!(
+                    "{sidecar_failures} Claude subagent metadata sidecar(s) could not be read; subagent linkage was omitted while transcripts were still counted"
+                ),
+            )
+            .with_occurrences(sidecar_failures),
+        );
+    }
     for entry in &mut manifest.entries {
         if let (Some(source), Some(evidence)) = (&entry.source, &mut entry.first_malformed) {
             *evidence = stamp_ref(&input.source_table, &source.id, *evidence);
+        }
+        if entry.counters.malformed > 0 {
+            let evidence: Vec<EvidenceRef> = entry.first_malformed.into_iter().collect();
+            input.diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::MalformedLine,
+                    None,
+                    evidence.iter().copied(),
+                    "malformed Claude Code transcript line was skipped",
+                )
+                .with_occurrences(entry.counters.malformed),
+            );
+            input.gaps.push(
+                CoverageGap::new(UnobservedReason::MalformedLine, None, evidence)
+                    .with_excluded(entry.counters.malformed, TokenMeasures::default()),
+            );
+        }
+        if let (Some(source), Some(tail)) = (&entry.source, entry.cutoff.pending_tail) {
+            input.diagnostics.push(Diagnostic::new(
+                DiagnosticCode::PendingTail,
+                None,
+                [EvidenceRef::new(
+                    source_index(&input.source_table, &source.id),
+                    tail.offset,
+                    tail.length,
+                )],
+                "unterminated trailing record in Claude Code transcript was deferred",
+            ));
         }
     }
     let (losses, gaps) = super::snapshot_losses(&manifest, "Claude Code transcript", |entry| {
@@ -1741,6 +1830,11 @@ fn normalize(
     });
     input.diagnostics.extend(losses);
     input.gaps.extend(gaps);
+    input.diagnostics.extend(unreadable_diag);
+    input.gaps.extend(unreadable_gaps);
+    let (link_diag, link_gaps) = super::skipped_link_losses(&manifest.skipped_links, "Claude Code");
+    input.diagnostics.extend(link_diag);
+    input.gaps.extend(link_gaps);
     // Reconciliation's checkpoints hold the manifest and the versions beside the input,
     // and the finalize checkpoint also the source rows built from them before the commit.
     let held = manifest.entries.heap() + source_versions.heap();
@@ -1749,9 +1843,6 @@ fn normalize(
     for diagnostic in &mut ledger.diagnostics {
         diagnostic.code = match diagnostic.code {
             DiagnosticCode::RevisionDisagreement => DiagnosticCode::ClaudeBlockUsageConflict,
-            DiagnosticCode::UsageInconsistency => {
-                DiagnosticCode::ClaudeCacheCreationBreakdownMismatch
-            }
             DiagnosticCode::CopyWithoutOriginal => DiagnosticCode::ClaudeNestedCopyWithoutOriginal,
             DiagnosticCode::ConflictingSharedKey => DiagnosticCode::IdentityKeyConflict,
             code @ (DiagnosticCode::ConflictingReread
@@ -1760,6 +1851,7 @@ fn normalize(
             | DiagnosticCode::ConflictingModels
             | DiagnosticCode::ConflictingPricingContext
             | DiagnosticCode::UnresolvedCandidate
+            | DiagnosticCode::UsageInconsistency
             | DiagnosticCode::CounterReset
             | DiagnosticCode::CounterGap
             | DiagnosticCode::ClaudeBlockUsageConflict
@@ -1776,6 +1868,8 @@ fn normalize(
             | DiagnosticCode::MalformedLine
             | DiagnosticCode::PendingTail
             | DiagnosticCode::SourceIncomplete
+            | DiagnosticCode::SkippedLink
+            | DiagnosticCode::FormatDrift
             | DiagnosticCode::ThreadOrphan) => code,
         };
     }
@@ -1866,6 +1960,7 @@ fn reconcile_input(
     // is still fully resident beside the Codex ledger.
     let mut observations = Vec::new();
     let mut limit_observations = Vec::new();
+    let mut gaps = Vec::new();
     for RecordChunk { source, records } in chunks {
         observations.reserve(records.iter().filter(|record| record.request_record).count());
         for record in records {
@@ -1876,7 +1971,7 @@ fn reconcile_input(
             }
             if let Some((flat, breakdown)) = cache_breakdown_mismatch(&record) {
                 let diagnostic = Diagnostic::new(
-                    DiagnosticCode::UsageInconsistency,
+                    DiagnosticCode::ClaudeCacheCreationBreakdownMismatch,
                     None,
                     [evidence],
                     format!(
@@ -1886,7 +1981,27 @@ fn reconcile_input(
                 admission.try_charge(Component::Payloads, model::diagnostic_of(&diagnostic))?;
                 diagnostics.push(diagnostic);
             }
-            observations.push(observe(&record, evidence, &strings, &owners, &ambiguous, &ids)?);
+            let observation = observe(&record, evidence, &strings, &owners, &ambiguous, &ids)?;
+            if observation.usage.is_some_and(|usage| !TokenMeasures::from(usage).is_plausible()) {
+                let thread = match &observation.owner {
+                    OwnerEvidence::Proven(thread) => Some(thread.clone()),
+                    OwnerEvidence::None => None,
+                };
+                let diagnostic = Diagnostic::new(
+                    DiagnosticCode::UsageInconsistency,
+                    thread.clone(),
+                    [evidence],
+                    "Claude token count exceeds plausibility bound and was excluded as a coverage gap",
+                );
+                admission.try_charge(Component::Payloads, model::diagnostic_of(&diagnostic))?;
+                diagnostics.push(diagnostic);
+                gaps.push(
+                    CoverageGap::new(UnobservedReason::InconsistentUsage, thread, vec![evidence])
+                        .with_excluded(1, TokenMeasures::default()),
+                );
+                continue;
+            }
+            observations.push(observation);
         }
     }
     observations.shrink_to_fit();
@@ -1897,6 +2012,7 @@ fn reconcile_input(
         requests: observations,
         limit_observations,
         diagnostics,
+        gaps,
         source_table,
         ..ReconcileInput::default()
     })
