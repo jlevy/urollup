@@ -5,7 +5,7 @@ title: Real-world whole-history rollup cleanups across Claude, Codex, and Antigr
 kind: epic
 status: open
 priority: 1
-version: 7
+version: 8
 labels:
   - alpha-cleanup
 dependencies: []
@@ -16,6 +16,7 @@ child_order_hints:
   - is-01m98t6ets9k8v2220z4k8j5bg
   - is-01m98t6fxfjr0x2ymfkabanyh1
   - is-01m98w6jkdqvphxq9tcttsrfrm
+  - is-01m98x9a19s9p7y693yfn8j0wh
 created_at: 2026-12-07T17:52:57.666Z
-updated_at: 2026-12-07T18:28:02.793Z
+updated_at: 2026-12-07T18:47:00.903Z
 ---
