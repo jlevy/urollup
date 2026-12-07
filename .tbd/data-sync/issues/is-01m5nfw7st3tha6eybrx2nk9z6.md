@@ -5,7 +5,7 @@ title: "Spec: Alpha feature-complete stabilization"
 kind: epic
 status: open
 priority: 1
-version: 7
+version: 9
 spec_path: docs/project/specs/active/plan-2026-10-23-alpha-stabilization.md
 labels:
   - alpha
@@ -20,7 +20,9 @@ child_order_hints:
   - is-01m5nfwrjysbgvzjy9b6y1axxd
   - is-01m5nfwrxzcd0h3c1tset1jrag
   - is-01m5nfws9jade5pfm4gn26fsdb
+  - is-01m9772x2kjh23ycfkey8fhecz
+  - is-01m9772y9pa7rbsnszvc3hhfgp
 created_at: 2026-10-23T23:00:01.453Z
-updated_at: 2026-10-23T23:02:41.643Z
+updated_at: 2026-12-07T02:59:49.168Z
 ---
 Deliver the maintainer's frozen alpha slice (uro-aakb) as a feature-complete, stable alpha: honest coverage, robust ingestion and correct accounting; supported list-price costs and usable CLI output; memory safety; then G1-G3, full-history QA and the 0.1.0 release checklist. The linked plan maps every alpha bead, new and existing, to a phase and lists what stays out of scope. Source review: docs/project/reviews/review-2026-10-23-alpha-readiness.md.

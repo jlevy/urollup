@@ -3,9 +3,9 @@ type: is
 id: is-01m2ksz2s56jbdehka0ddtx51j
 title: Add build-provenance attestations and tag-checked SemVer
 kind: task
-status: in_progress
+status: closed
 priority: 1
-version: 6
+version: 7
 spec_path: docs/project/specs/active/plan-2026-09-16-first-release-publishing.md
 labels:
   - release
@@ -13,8 +13,13 @@ dependencies:
   - type: blocks
     target: is-01m2ksz7d707rz38cfe8gh2xbj
 parent_id: is-01m2ksyxh3c3qvgg8qhp5fgbsx
+review: null
 created_at: 2026-09-16T00:30:46.051Z
-updated_at: 2026-10-13T09:48:40.256Z
+updated_at: 2026-12-07T02:59:45.692Z
+closed_at: 2026-12-07T02:59:45.692Z
+close_reason: "Phase 1 release machinery merged in PR #36 (01de780); maintainer setup and final 0.1.0 commit rehearsal remain tracked on uro-vboa"
+resolution: null
+duplicate_of: null
 ---
 Rollout: verification and versioning. Plan Rollout Plan; design §5.6.
 
