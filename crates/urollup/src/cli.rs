@@ -1418,6 +1418,23 @@ struct CommandOutput {
 
 fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandOutput, Failure> {
     let args = command.args();
+    let bar_size = args.output.bar_size.unwrap_or(if args.output.format == OutputFormat::Text {
+        crate::render::DEFAULT_TEXT_BAR_SIZE
+    } else {
+        0
+    });
+    if bar_size > crate::render::MAX_BAR_SIZE {
+        return Err(Failure::usage(format!(
+            "--bar-size must be at most {}, not {bar_size}",
+            crate::render::MAX_BAR_SIZE
+        )));
+    }
+    let render_options = crate::render::RenderOptions {
+        color,
+        bar_size,
+        compact: args.output.compact,
+        no_cost: args.output.no_cost,
+    };
     let timezone = ResolvedTimeZone::resolve(args.timezone.as_deref())
         .map_err(|error| Failure::usage(error.to_string()))?;
     let window = TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), &timezone)
@@ -1484,32 +1501,11 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
         .with_agents(agent_tokens)
         .with_time_window(args.since.clone(), args.until.clone(), window);
 
-    let bar_size = args.output.bar_size.unwrap_or(if args.output.format == OutputFormat::Text {
-        crate::render::DEFAULT_TEXT_BAR_SIZE
-    } else {
-        0
-    });
-    if bar_size > crate::render::MAX_BAR_SIZE {
-        return Err(Failure::usage(format!(
-            "--bar-size must be at most {}, not {bar_size}",
-            crate::render::MAX_BAR_SIZE
-        )));
-    }
-    let render_options = crate::render::RenderOptions {
-        color,
-        bar_size,
-        compact: args.output.compact,
-        no_cost: args.output.no_cost,
-    };
-
     let (mut output, pricing) = match command {
         Command::Report(report_args) => {
             let groups = report_args.group_by.iter().copied().map(GroupBy::from).collect();
-            let mut document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
+            let document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            if args.output.no_cost {
-                crate::render::strip_report_costs(&mut document);
-            }
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::report(&document, render_options, report_args.top)
@@ -1517,24 +1513,31 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
                 OutputFormat::Markdown => {
                     crate::render::report_markdown(&document, report_args.top, args.output.no_cost)
                 }
-                OutputFormat::Json => serde_json::to_string_pretty(&document)
-                    .map_err(|error| Failure::runtime(error.to_string()))?,
-                OutputFormat::Jsonl => crate::render::report_jsonl(&document)
+                OutputFormat::Json => if args.output.no_cost {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::render::strip_known_amounts_json(&mut value);
+                    serde_json::to_string_pretty(&value)
+                } else {
+                    serde_json::to_string_pretty(&document)
+                }
+                .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => crate::render::report_jsonl(&document, args.output.no_cost)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
                 OutputFormat::Yaml => {
-                    let value = serde_json::to_value(&document)
+                    let mut value = serde_json::to_value(&document)
                         .map_err(|error| Failure::runtime(error.to_string()))?;
+                    if args.output.no_cost {
+                        crate::render::strip_known_amounts_json(&mut value);
+                    }
                     crate::yaml::value_to_yaml(&value)
                 }
             };
             (text, document.pricing)
         }
         Command::Daily(_) => {
-            let mut document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
+            let document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            if args.output.no_cost {
-                crate::render::strip_daily_costs(&mut document);
-            }
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::daily(&document, render_options)
@@ -1542,25 +1545,31 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
                 OutputFormat::Markdown => {
                     crate::render::daily_markdown(&document, args.output.no_cost)
                 }
-                OutputFormat::Json => serde_json::to_string_pretty(&document)
-                    .map_err(|error| Failure::runtime(error.to_string()))?,
-                OutputFormat::Jsonl => crate::render::daily_jsonl(&document)
+                OutputFormat::Json => if args.output.no_cost {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::render::strip_known_amounts_json(&mut value);
+                    serde_json::to_string_pretty(&value)
+                } else {
+                    serde_json::to_string_pretty(&document)
+                }
+                .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => crate::render::daily_jsonl(&document, args.output.no_cost)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
                 OutputFormat::Yaml => {
-                    let value = serde_json::to_value(&document)
+                    let mut value = serde_json::to_value(&document)
                         .map_err(|error| Failure::runtime(error.to_string()))?;
+                    if args.output.no_cost {
+                        crate::render::strip_known_amounts_json(&mut value);
+                    }
                     crate::yaml::value_to_yaml(&value)
                 }
             };
             (text, document.pricing)
         }
         Command::Sessions(_) => {
-            let mut document =
-                sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
-                    .map_err(|error| Failure::runtime(error.to_string()))?;
-            if args.output.no_cost {
-                crate::render::strip_sessions_costs(&mut document);
-            }
+            let document = sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
+                .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::sessions(&document, render_options)
@@ -1568,13 +1577,25 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
                 OutputFormat::Markdown => {
                     crate::render::sessions_markdown(&document, args.output.no_cost)
                 }
-                OutputFormat::Json => serde_json::to_string_pretty(&document)
-                    .map_err(|error| Failure::runtime(error.to_string()))?,
-                OutputFormat::Jsonl => crate::render::sessions_jsonl(&document)
-                    .map_err(|error| Failure::runtime(error.to_string()))?,
-                OutputFormat::Yaml => {
-                    let value = serde_json::to_value(&document)
+                OutputFormat::Json => if args.output.no_cost {
+                    let mut value = serde_json::to_value(&document)
                         .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::render::strip_known_amounts_json(&mut value);
+                    serde_json::to_string_pretty(&value)
+                } else {
+                    serde_json::to_string_pretty(&document)
+                }
+                .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => {
+                    crate::render::sessions_jsonl(&document, args.output.no_cost)
+                        .map_err(|error| Failure::runtime(error.to_string()))?
+                }
+                OutputFormat::Yaml => {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    if args.output.no_cost {
+                        crate::render::strip_known_amounts_json(&mut value);
+                    }
                     crate::yaml::value_to_yaml(&value)
                 }
             };

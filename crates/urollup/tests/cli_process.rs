@@ -933,7 +933,47 @@ fn visual_text_color_bars_compact_and_no_cost_work_end_to_end() {
     assert!(!compact_out.contains("Estimate  "), "{compact_out}");
     assert!(compact_out.contains("Coverage  "), "{compact_out}");
 
-    // `--no-cost` omits monetary amounts from JSON while preserving pricing coverage counts.
+    // Piped `--format text` defaults to plain; `FORCE_COLOR=1` enables ANSI; `NO_COLOR=1` disables it.
+    let text_forced = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .env("FORCE_COLOR", "1")
+        .env_remove("NO_COLOR")
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(text_forced.status.code(), Some(0));
+    assert!(String::from_utf8(text_forced.stdout).unwrap().contains('\u{1b}'));
+
+    let text_no_color = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .env("NO_COLOR", "1")
+        .env("FORCE_COLOR", "1")
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(text_no_color.status.code(), Some(0));
+    assert!(!String::from_utf8(text_no_color.stdout).unwrap().contains('\u{1b}'));
+
+    // `--no-cost` omits `known_amounts` from JSON, JSONL, and YAML while preserving pricing coverage counts,
+    // and omits the COST column and Estimate line from Markdown.
     let json_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
         .args([
             "report",
@@ -951,13 +991,95 @@ fn visual_text_color_bars_compact_and_no_cost_work_end_to_end() {
         .expect("urollup runs");
     assert_eq!(json_no_cost.status.code(), Some(0));
     let json_val: serde_json::Value = serde_json::from_slice(&json_no_cost.stdout).unwrap();
-    assert_eq!(json_val["pricing"]["known_amounts"], serde_json::json!({}));
+    assert!(json_val["pricing"].get("known_amounts").is_none());
     assert!(json_val["pricing"]["priced_tokens"].as_u64().unwrap_or(0) > 0);
+    assert!(!String::from_utf8_lossy(&json_no_cost.stdout).contains("\"known_amounts\""));
 
-    // Oversized `--bar-size` exits 2 (usage error).
+    let yaml_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "yaml",
+            "--no-cost",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(yaml_no_cost.status.code(), Some(0));
+    let yaml_no_cost_out = String::from_utf8(yaml_no_cost.stdout).unwrap();
+    assert!(!yaml_no_cost_out.contains("known_amounts"));
+    assert!(yaml_no_cost_out.contains("priced_tokens:"));
+
+    let ndjson_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "jsonl",
+            "--no-cost",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(ndjson_no_cost.status.code(), Some(0));
+    assert!(!String::from_utf8(ndjson_no_cost.stdout).unwrap().contains("known_amounts"));
+
+    let md_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "md",
+            "--no-cost",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(md_no_cost.status.code(), Some(0));
+    let md_no_cost_out = String::from_utf8(md_no_cost.stdout).unwrap();
+    assert!(!md_no_cost_out.contains("| COST |"));
+    assert!(!md_no_cost_out.contains("**Estimate:**"));
+    assert!(md_no_cost_out.contains("**Coverage:**"));
+
+    // `--no-cost` still enforces `--require-priced` (exit 3 on unpriced data).
+    let unpriced_fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/antigravity/planner-and-checkpoint"
+    );
+    let req_priced = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            unpriced_fixture,
+            "--no-default-sources",
+            "--no-cost",
+            "--require-priced",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(req_priced.status.code(), Some(3));
+
+    // Oversized `--bar-size` exits 2 immediately without needing valid session selection.
     let bad_bar = Command::new(env!("CARGO_BIN_EXE_urollup"))
-        .args(["report", "--all", "--no-default-sources", "--bar-size", "9999"])
+        .args(["report", "--no-default-sources", "--bar-size", "9999"])
         .output()
         .expect("urollup runs");
     assert_eq!(bad_bar.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_bar.stderr).contains("--bar-size"));
 }

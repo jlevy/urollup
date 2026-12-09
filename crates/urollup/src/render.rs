@@ -72,13 +72,12 @@ impl Cell {
         Self::Plain { text, style }
     }
 
-    fn bar(part: u64, whole: u64, width: usize) -> Self {
+    fn bar(part: Option<u64>, whole: u64, width: usize) -> Self {
         Self::Bar { filled: bar_filled(part, whole, width), width }
     }
 
-    fn share(part: u64, whole: u64) -> Self {
-        let text = format_share(part, whole);
-        let dim = whole == 0 || part == 0 || u128::from(part) * 100 < u128::from(whole);
+    fn share(part: Option<u64>, whole: u64) -> Self {
+        let (text, dim) = format_share(part, whole);
         Self::Plain { text, style: dim.then_some(STYLE_DETAIL) }
     }
 
@@ -160,31 +159,42 @@ const fn align_is_right(align: Align) -> bool {
     matches!(align, Align::Right)
 }
 
-fn bar_filled(part: u64, whole: u64, width: usize) -> usize {
+fn bar_filled(part: Option<u64>, whole: u64, width: usize) -> usize {
+    let Some(part) = part else {
+        return 0;
+    };
     if whole == 0 || part == 0 || width == 0 {
         return 0;
     }
-    let numerator = u128::from(part) * (width as u128) * 2 + u128::from(whole);
+    if part >= whole {
+        return width;
+    }
+    let scaled = u128::from(part).saturating_mul(width as u128).saturating_mul(2);
+    let numerator = scaled.saturating_add(u128::from(whole));
     let denominator = u128::from(whole) * 2;
     let rounded = numerator / denominator;
     usize::try_from(rounded).unwrap_or(width).min(width)
 }
 
-fn format_share(part: u64, whole: u64) -> String {
+fn format_share(part: Option<u64>, whole: u64) -> (String, bool) {
+    let Some(part) = part else {
+        return ("-".to_owned(), true);
+    };
     if whole == 0 {
-        return "-".to_owned();
+        return ("-".to_owned(), true);
     }
     if part == 0 {
-        return "0.0%".to_owned();
+        return ("0.0%".to_owned(), true);
     }
     if u128::from(part) * 1000 < u128::from(whole) {
-        return "<0.1%".to_owned();
+        return ("<0.1%".to_owned(), true);
     }
     if part >= whole {
-        return "100.0%".to_owned();
+        return ("100.0%".to_owned(), false);
     }
     let tenths = (u128::from(part) * 2000 + u128::from(whole)) / (u128::from(whole) * 2);
-    format!("{}.{}%", tenths / 10, tenths % 10)
+    let dim = tenths < 10;
+    (format!("{}.{}%", tenths / 10, tenths % 10), dim)
 }
 
 struct Table {
@@ -374,9 +384,8 @@ pub(crate) fn report(
             if index < visible_limit {
                 let mut cells = Vec::with_capacity(columns.len());
                 if show_bars {
-                    let row_tokens = row.tokens.total.unwrap_or(0);
-                    cells.push(Cell::bar(row_tokens, section_total_tokens, options.bar_size));
-                    cells.push(Cell::share(row_tokens, section_total_tokens));
+                    cells.push(Cell::bar(row.tokens.total, section_total_tokens, options.bar_size));
+                    cells.push(Cell::share(row.tokens.total, section_total_tokens));
                 }
                 cells.push(Cell::name(truncate_label(&row.value, MAX_LABEL_WIDTH)));
                 if !options.compact {
@@ -407,9 +416,8 @@ pub(crate) fn report(
                 };
             let mut cells = Vec::with_capacity(columns.len());
             if show_bars {
-                let tail_tokens = other_total.value.unwrap_or(0);
-                cells.push(Cell::bar(tail_tokens, section_total_tokens, options.bar_size));
-                cells.push(Cell::share(tail_tokens, section_total_tokens));
+                cells.push(Cell::bar(other_total.value, section_total_tokens, options.bar_size));
+                cells.push(Cell::share(other_total.value, section_total_tokens));
             }
             cells.push(Cell::styled(format!("other ({} more)", number(other_count)), STYLE_DETAIL));
             if !options.compact {
@@ -431,13 +439,9 @@ pub(crate) fn report(
             };
             let mut footer = Vec::with_capacity(columns.len());
             if show_bars {
-                footer.push(Cell::bar(
-                    section_total_tokens,
-                    section_total_tokens,
-                    options.bar_size,
-                ));
+                footer.push(Cell::bar(sum_total.value, section_total_tokens, options.bar_size));
                 footer.push(Cell::styled(
-                    format_share(section_total_tokens, section_total_tokens),
+                    format_share(sum_total.value, section_total_tokens).0,
                     STYLE_TOTAL,
                 ));
             }
@@ -502,9 +506,8 @@ pub(crate) fn daily(document: &DailyDocument, options: RenderOptions) -> String 
         sum_total.add(row.tokens.total);
         let mut cells = Vec::with_capacity(columns.len());
         if show_bars {
-            let row_tokens = row.tokens.total.unwrap_or(0);
-            cells.push(Cell::bar(row_tokens, section_total_tokens, options.bar_size));
-            cells.push(Cell::share(row_tokens, section_total_tokens));
+            cells.push(Cell::bar(row.tokens.total, section_total_tokens, options.bar_size));
+            cells.push(Cell::share(row.tokens.total, section_total_tokens));
         }
         cells.push(Cell::name(row.date.as_deref().unwrap_or("unknown")));
         cells.push(Cell::metric(number(reqs)));
@@ -523,9 +526,9 @@ pub(crate) fn daily(document: &DailyDocument, options: RenderOptions) -> String 
     if !document.rows.is_empty() {
         let mut footer = Vec::with_capacity(columns.len());
         if show_bars {
-            footer.push(Cell::bar(section_total_tokens, section_total_tokens, options.bar_size));
+            footer.push(Cell::bar(sum_total.value, section_total_tokens, options.bar_size));
             footer.push(Cell::styled(
-                format_share(section_total_tokens, section_total_tokens),
+                format_share(sum_total.value, section_total_tokens).0,
                 STYLE_TOTAL,
             ));
         }
@@ -605,9 +608,8 @@ pub(crate) fn sessions(document: &SessionsDocument, options: RenderOptions) -> S
         };
         let mut cells = Vec::with_capacity(columns.len());
         if show_bars {
-            let row_tokens = row.tokens.total.unwrap_or(0);
-            cells.push(Cell::bar(row_tokens, section_total_tokens, options.bar_size));
-            cells.push(Cell::share(row_tokens, section_total_tokens));
+            cells.push(Cell::bar(row.tokens.total, section_total_tokens, options.bar_size));
+            cells.push(Cell::share(row.tokens.total, section_total_tokens));
         }
         cells.push(Cell::name(display_session_id(row)));
         cells.push(Cell::plain(row.agent.clone()));
@@ -633,9 +635,9 @@ pub(crate) fn sessions(document: &SessionsDocument, options: RenderOptions) -> S
     if !document.rows.is_empty() {
         let mut footer = Vec::with_capacity(columns.len());
         if show_bars {
-            footer.push(Cell::bar(section_total_tokens, section_total_tokens, options.bar_size));
+            footer.push(Cell::bar(sum_tokens.value, section_total_tokens, options.bar_size));
             footer.push(Cell::styled(
-                format_share(section_total_tokens, section_total_tokens),
+                format_share(sum_tokens.value, section_total_tokens).0,
                 STYLE_TOTAL,
             ));
         }
@@ -969,26 +971,25 @@ fn write_coverage(output: &mut String, coverage: &CoverageSummary, color: bool) 
     }
 }
 
-pub(crate) fn strip_report_costs(document: &mut ReportDocument) {
-    document.pricing.known_amounts.clear();
-    for rows in document.breakdowns.values_mut() {
-        for row in rows {
-            row.cost.known_amounts.clear();
+/// Recursively removes `known_amounts` keys from a serialized JSON value for `--no-cost`
+/// while preserving all pricing coverage counts.
+pub(crate) fn strip_known_amounts_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("known_amounts");
+            for child in map.values_mut() {
+                strip_known_amounts_json(child);
+            }
         }
-    }
-}
-
-pub(crate) fn strip_daily_costs(document: &mut DailyDocument) {
-    document.pricing.known_amounts.clear();
-    for row in &mut document.rows {
-        row.cost.known_amounts.clear();
-    }
-}
-
-pub(crate) fn strip_sessions_costs(document: &mut SessionsDocument) {
-    document.pricing.known_amounts.clear();
-    for row in &mut document.rows {
-        row.cost.known_amounts.clear();
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip_known_amounts_json(item);
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
     }
 }
 
@@ -1286,11 +1287,14 @@ pub(crate) fn sessions_markdown(document: &SessionsDocument, no_cost: bool) -> S
     output
 }
 
-pub(crate) fn report_jsonl(document: &ReportDocument) -> Result<String, serde_json::Error> {
+pub(crate) fn report_jsonl(
+    document: &ReportDocument,
+    no_cost: bool,
+) -> Result<String, serde_json::Error> {
     let mut out = String::new();
     push_jsonl_line(
         &mut out,
-        &serde_json::json!({
+        serde_json::json!({
             "record": "summary",
             "schema_version": document.schema_version,
             "query": &document.query,
@@ -1300,56 +1304,65 @@ pub(crate) fn report_jsonl(document: &ReportDocument) -> Result<String, serde_js
             "coverage": &document.coverage,
             "sizes": &document.sizes,
         }),
+        no_cost,
     )?;
     for rows in document.breakdowns.values() {
         for row in rows {
-            push_jsonl_record(&mut out, "breakdown", serde_json::to_value(row)?)?;
+            push_jsonl_record(&mut out, "breakdown", serde_json::to_value(row)?, no_cost)?;
         }
     }
     for diag in &document.diagnostics {
-        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?)?;
+        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?, no_cost)?;
     }
     Ok(out)
 }
 
-pub(crate) fn daily_jsonl(document: &DailyDocument) -> Result<String, serde_json::Error> {
+pub(crate) fn daily_jsonl(
+    document: &DailyDocument,
+    no_cost: bool,
+) -> Result<String, serde_json::Error> {
     let mut out = String::new();
     push_jsonl_line(
         &mut out,
-        &serde_json::json!({
+        serde_json::json!({
             "record": "summary",
             "schema_version": document.schema_version,
             "query": &document.query,
             "pricing": &document.pricing,
             "coverage": &document.coverage,
         }),
+        no_cost,
     )?;
     for row in &document.rows {
-        push_jsonl_record(&mut out, "daily", serde_json::to_value(row)?)?;
+        push_jsonl_record(&mut out, "daily", serde_json::to_value(row)?, no_cost)?;
     }
     for diag in &document.diagnostics {
-        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?)?;
+        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?, no_cost)?;
     }
     Ok(out)
 }
 
-pub(crate) fn sessions_jsonl(document: &SessionsDocument) -> Result<String, serde_json::Error> {
+pub(crate) fn sessions_jsonl(
+    document: &SessionsDocument,
+    no_cost: bool,
+) -> Result<String, serde_json::Error> {
     let mut out = String::new();
     push_jsonl_line(
         &mut out,
-        &serde_json::json!({
+        serde_json::json!({
             "record": "summary",
             "schema_version": document.schema_version,
             "query": &document.query,
             "pricing": &document.pricing,
             "coverage": &document.coverage,
         }),
+        no_cost,
     )?;
     for row in &document.rows {
-        push_jsonl_record(&mut out, "session", serde_json::to_value(row)?)?;
+        push_jsonl_record(&mut out, "session", serde_json::to_value(row)?, no_cost)?;
     }
     for diag in &document.diagnostics {
-        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?)?;
+        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?, no_cost)?;
     }
     Ok(out)
 }
@@ -1358,15 +1371,23 @@ fn push_jsonl_record(
     out: &mut String,
     kind: &str,
     mut value: serde_json::Value,
+    no_cost: bool,
 ) -> Result<(), serde_json::Error> {
     if let Some(map) = value.as_object_mut() {
         map.insert("record".to_owned(), serde_json::Value::String(kind.to_owned()));
     }
-    push_jsonl_line(out, &value)
+    push_jsonl_line(out, value, no_cost)
 }
 
-fn push_jsonl_line(out: &mut String, value: &serde_json::Value) -> Result<(), serde_json::Error> {
-    out.push_str(&serde_json::to_string(value)?);
+fn push_jsonl_line(
+    out: &mut String,
+    mut value: serde_json::Value,
+    no_cost: bool,
+) -> Result<(), serde_json::Error> {
+    if no_cost {
+        strip_known_amounts_json(&mut value);
+    }
+    out.push_str(&serde_json::to_string(&value)?);
     out.push('\n');
     Ok(())
 }
@@ -1589,8 +1610,13 @@ fn write_diagnostics(
     let _ = writeln!(output);
     let _ = writeln!(output, "{}", paint("DIAGNOSTICS", STYLE_HEADING, color));
     for diagnostic in diagnostics {
-        let _ =
-            writeln!(output, "{} x{}: {}", diagnostic.code, diagnostic.count, diagnostic.detail);
+        let _ = writeln!(
+            output,
+            "{} x{}: {}",
+            paint(&diagnostic.code, STYLE_PARTIAL, color),
+            diagnostic.count,
+            diagnostic.detail
+        );
     }
 }
 
@@ -1730,7 +1756,7 @@ mod tests {
         assert!(table.contains("TOTAL (3)"));
 
         // `sessions_jsonl` preserves `SessionRow`'s `skip_serializing_if` rules (unowned omits `project`).
-        let jsonl = super::sessions_jsonl(&document).expect("sessions jsonl");
+        let jsonl = super::sessions_jsonl(&document, false).expect("sessions jsonl");
         let lines: Vec<serde_json::Value> =
             jsonl.lines().map(|line| serde_json::from_str(line).expect("valid jsonl")).collect();
         assert_eq!(lines[0]["record"], "summary");
@@ -1887,13 +1913,133 @@ mod tests {
         assert!(md.contains("| **TOTAL** | **-** |"));
         assert!(!md.contains('\u{1b}'));
 
-        let jsonl = super::report_jsonl(&multi_doc).expect("jsonl");
+        let jsonl = super::report_jsonl(&multi_doc, false).expect("jsonl");
         let lines: Vec<serde_json::Value> = jsonl
             .lines()
             .map(|line| serde_json::from_str(line).expect("each jsonl line is valid JSON"))
             .collect();
         assert_eq!(lines[0]["record"], "summary");
         assert_eq!(lines.iter().filter(|line| line["record"] == "breakdown").count(), 3);
+
+        let jsonl_no_cost = super::report_jsonl(&multi_doc, true).expect("jsonl no-cost");
+        for line in jsonl_no_cost.lines() {
+            let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(!line.contains("\"known_amounts\""), "known_amounts must be omitted: {parsed}");
+        }
+
+        // Unknown token counts (`None`) beside known siblings must show `-` in SHARE, never `0.0%`.
+        let mut unknown_row = row("missing-usage", 1, 0, "0.00");
+        unknown_row.tokens = TokenCounts::default();
+        let mut unknown_breakdowns = BTreeMap::new();
+        unknown_breakdowns
+            .insert("project".to_owned(), vec![row("known", 1, 100, "0.10"), unknown_row]);
+        let unknown_doc = ReportDocument { breakdowns: unknown_breakdowns, ..multi_doc };
+        let unknown_text = super::report(
+            &unknown_doc,
+            super::RenderOptions { color: false, bar_size: 8, compact: false, no_cost: false },
+            None,
+        );
+        let unknown_line = unknown_text
+            .lines()
+            .find(|line| line.contains("missing-usage"))
+            .expect("missing-usage row");
+        assert!(unknown_line.contains("░░░░░░░░"), "{unknown_line}");
+        assert!(!unknown_line.contains("0.0%"), "unknown usage must not show 0.0%: {unknown_line}");
+        assert!(unknown_line.contains("     -  missing-usage"), "{unknown_line}");
+    }
+
+    #[test]
+    fn daily_and_sessions_ansi_strip_parity_compact_and_no_cost() {
+        use urollup_core::query::{DailyDocument, DailyRow, DiagnosticSummary};
+
+        let timezone = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let daily_doc = DailyDocument {
+            schema_version: 2,
+            query: QueryMetadata::new("daily", "all", Scope::SelfOnly, &timezone),
+            coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
+            pricing: PricingSummary::default(),
+            rows: vec![
+                DailyRow {
+                    date: Some("2026-05-01".to_owned()),
+                    requests: RequestCounts { owned: 2, ..RequestCounts::default() },
+                    tokens: TokenCounts {
+                        uncached_input: Some(100),
+                        output: Some(50),
+                        total: Some(150),
+                        ..TokenCounts::default()
+                    },
+                    cost: CostSummary::default(),
+                },
+                DailyRow {
+                    date: None,
+                    requests: RequestCounts { owned: 1, ..RequestCounts::default() },
+                    tokens: TokenCounts::default(),
+                    cost: CostSummary::default(),
+                },
+            ],
+            diagnostics: vec![DiagnosticSummary {
+                code: "corrupted-line".to_owned(),
+                count: 1,
+                detail: "truncated record".to_owned(),
+            }],
+        };
+        let plain_daily = super::daily(
+            &daily_doc,
+            super::RenderOptions { color: false, bar_size: 10, compact: false, no_cost: false },
+        );
+        let color_daily = super::daily(
+            &daily_doc,
+            super::RenderOptions { color: true, bar_size: 10, compact: false, no_cost: false },
+        );
+        assert!(color_daily.contains('\u{1b}'));
+        assert_eq!(strip_ansi(&color_daily), plain_daily);
+
+        let compact_daily = super::daily(
+            &daily_doc,
+            super::RenderOptions { color: false, bar_size: 0, compact: true, no_cost: true },
+        );
+        assert!(!compact_daily.contains("UNCACHED"));
+        assert!(!compact_daily.contains("COST\n"));
+        assert!(!compact_daily.contains("Estimate  "));
+
+        let sessions_doc = SessionsDocument {
+            schema_version: 2,
+            query: QueryMetadata::new("sessions", "all", Scope::SelfOnly, &timezone),
+            coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
+            pricing: PricingSummary::default(),
+            rows: vec![SessionRow {
+                thread: Some("thr-1".to_owned()),
+                session: Some("sess-1".to_owned()),
+                agent: "codex".to_owned(),
+                project: Some("demo".to_owned()),
+                requests: RequestCounts { owned: 1, ..RequestCounts::default() },
+                tokens: TokenCounts { total: Some(100), ..TokenCounts::default() },
+                cost: CostSummary::default(),
+                first_date: Some("2026-05-01".to_owned()),
+                last_date: Some("2026-05-01".to_owned()),
+                undated_requests: 0,
+                partial: false,
+            }],
+            diagnostics: Vec::new(),
+        };
+        let plain_sessions = super::sessions(
+            &sessions_doc,
+            super::RenderOptions { color: false, bar_size: 10, compact: false, no_cost: false },
+        );
+        let color_sessions = super::sessions(
+            &sessions_doc,
+            super::RenderOptions { color: true, bar_size: 10, compact: false, no_cost: false },
+        );
+        assert!(color_sessions.contains('\u{1b}'));
+        assert_eq!(strip_ansi(&color_sessions), plain_sessions);
+
+        let compact_sessions = super::sessions(
+            &sessions_doc,
+            super::RenderOptions { color: false, bar_size: 0, compact: true, no_cost: true },
+        );
+        assert!(!compact_sessions.contains("FIRST"));
+        assert!(!compact_sessions.contains("STATUS"));
+        assert!(!compact_sessions.contains("Estimate  "));
     }
 
     fn strip_ansi(input: &str) -> String {
@@ -1916,14 +2062,27 @@ mod tests {
 
     #[test]
     fn share_formatting_and_bar_math_handle_extremes() {
-        assert_eq!(super::format_share(0, 0), "-");
-        assert_eq!(super::format_share(0, 100), "0.0%");
-        assert_eq!(super::format_share(1, 10_000), "<0.1%");
-        assert_eq!(super::format_share(100, 100), "100.0%");
-        assert_eq!(super::format_share(1, 2), "50.0%");
-        assert_eq!(super::bar_filled(0, 100, 10), 0);
-        assert_eq!(super::bar_filled(50, 100, 10), 5);
-        assert_eq!(super::bar_filled(100, 100, 10), 10);
+        assert_eq!(super::format_share(None, 100), ("-".to_owned(), true));
+        assert_eq!(super::format_share(Some(0), 0), ("-".to_owned(), true));
+        assert_eq!(super::format_share(Some(0), 100), ("0.0%".to_owned(), true));
+        assert_eq!(super::format_share(Some(1), 10_000), ("<0.1%".to_owned(), true));
+        // 0.94% displays as "0.9%" and stays dimmed; 0.96% rounds to "1.0%" and is not dimmed.
+        assert_eq!(super::format_share(Some(94), 10_000), ("0.9%".to_owned(), true));
+        assert_eq!(super::format_share(Some(96), 10_000), ("1.0%".to_owned(), false));
+        assert_eq!(super::format_share(Some(100), 100), ("100.0%".to_owned(), false));
+        assert_eq!(super::format_share(Some(150), 100), ("100.0%".to_owned(), false));
+        assert_eq!(super::format_share(Some(1), 2), ("50.0%".to_owned(), false));
+        assert_eq!(super::bar_filled(None, 100, 10), 0);
+        assert_eq!(super::bar_filled(Some(0), 100, 10), 0);
+        assert_eq!(super::bar_filled(Some(50), 100, 0), 0);
+        assert_eq!(super::bar_filled(Some(50), 100, 1), 1);
+        assert_eq!(super::bar_filled(Some(50), 100, 10), 5);
+        assert_eq!(super::bar_filled(Some(100), 100, 10), 10);
+        assert_eq!(super::bar_filled(Some(200), 100, 10), 10);
+        assert_eq!(
+            super::bar_filled(Some(u64::MAX), u64::MAX, super::MAX_BAR_SIZE),
+            super::MAX_BAR_SIZE
+        );
     }
 
     #[test]
