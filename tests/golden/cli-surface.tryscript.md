@@ -135,7 +135,10 @@ Options:
       --session <SELECTOR>       Select a native ID, analytical thr- ID, or transcript path; repeatable
       --all                      Select every discovered session
       --scope <SCOPE>            Include only selected threads or also their spawned subagent descendants [possible values: self, descendants]
-      --format <FORMAT>          Output format: table, markdown (md), json, jsonl or yaml [default: table] [possible values: table, markdown, json, jsonl, yaml]
+      --format <FORMAT>          Output format: table, text, markdown (md), json, jsonl or yaml [default: table] [possible values: table, text, markdown, json, jsonl, yaml]
+      --bar-size <N>             Width of proportional share bars in human output (default: 10 for text, 0 for table; 0 hides bars)
+      --compact                  Use narrow compact columns for small terminals (human formats only)
+      --no-cost                  Omit monetary cost amounts while keeping pricing coverage counts
       --timezone <ZONE>          IANA timezone for calendar grouping; defaults to the system timezone
       --agent <AGENT>            Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
       --since <DATE_OR_INSTANT>  Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp

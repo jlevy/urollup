@@ -14,9 +14,27 @@ use urollup_core::query::{
 };
 
 const STYLE_HEADING: AnsiStyle = AnsiColor::Cyan.on_default().bold();
+const STYLE_NAME: AnsiStyle = AnsiColor::BrightCyan.on_default().bold();
+const STYLE_BAR: AnsiStyle = AnsiColor::Green.on_default();
 const STYLE_COMPLETE: AnsiStyle = AnsiColor::Green.on_default().bold();
 const STYLE_PARTIAL: AnsiStyle = AnsiColor::Yellow.on_default().bold();
+const STYLE_DETAIL: AnsiStyle = AnsiColor::BrightBlack.on_default();
+const STYLE_TOTAL: AnsiStyle = AnsiStyle::new().bold();
 const MAX_LABEL_WIDTH: usize = 40;
+
+/// Default share-bar width in cells for `--format text`.
+pub(crate) const DEFAULT_TEXT_BAR_SIZE: usize = 10;
+/// Maximum share-bar width accepted by `--bar-size` (matches `fdu::MAX_BAR_SIZE`).
+pub(crate) const MAX_BAR_SIZE: usize = 4096;
+
+/// Human presentation controls; machine formats ignore `color`, `bar_size`, and `compact`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RenderOptions {
+    pub(crate) color: bool,
+    pub(crate) bar_size: usize,
+    pub(crate) compact: bool,
+    pub(crate) no_cost: bool,
+}
 
 #[derive(Clone, Copy)]
 enum Align {
@@ -24,11 +42,156 @@ enum Align {
     Right,
 }
 
+enum Cell {
+    Plain { text: String, style: Option<AnsiStyle> },
+    Bar { filled: usize, width: usize },
+}
+
+impl Cell {
+    fn plain(text: impl Into<String>) -> Self {
+        Self::Plain { text: text.into(), style: None }
+    }
+
+    fn styled(text: impl Into<String>, style: AnsiStyle) -> Self {
+        Self::Plain { text: text.into(), style: Some(style) }
+    }
+
+    fn name(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let style = if matches!(text.as_str(), "unknown" | "-" | "unowned") {
+            STYLE_DETAIL
+        } else {
+            STYLE_NAME
+        };
+        Self::Plain { text, style: Some(style) }
+    }
+
+    fn metric(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let style = matches!(text.as_str(), "0" | "-").then_some(STYLE_DETAIL);
+        Self::Plain { text, style }
+    }
+
+    fn bar(part: u64, whole: u64, width: usize) -> Self {
+        Self::Bar { filled: bar_filled(part, whole, width), width }
+    }
+
+    fn share(part: u64, whole: u64) -> Self {
+        let text = format_share(part, whole);
+        let dim = whole == 0 || part == 0 || u128::from(part) * 100 < u128::from(whole);
+        Self::Plain { text, style: dim.then_some(STYLE_DETAIL) }
+    }
+
+    fn visible_width(&self) -> usize {
+        match self {
+            Self::Plain { text, .. } => text.chars().count(),
+            Self::Bar { width, .. } => *width,
+        }
+    }
+
+    fn write_padded(
+        &self,
+        output: &mut String,
+        width: usize,
+        align: Align,
+        omit_trailing_pad: bool,
+        color: bool,
+    ) {
+        let len = self.visible_width();
+        let pad = width.saturating_sub(len);
+        match self {
+            Self::Plain { text, style } => {
+                let mut padded = String::with_capacity(text.len() + pad);
+                match align {
+                    Align::Left => {
+                        padded.push_str(text);
+                        if !omit_trailing_pad {
+                            for _ in 0..pad {
+                                padded.push(' ');
+                            }
+                        }
+                    }
+                    Align::Right => {
+                        for _ in 0..pad {
+                            padded.push(' ');
+                        }
+                        padded.push_str(text);
+                    }
+                }
+                if let Some(style) = style {
+                    output.push_str(&paint(&padded, *style, color));
+                } else {
+                    output.push_str(&padded);
+                }
+            }
+            Self::Bar { filled, width: bar_width } => {
+                let empty = bar_width.saturating_sub(*filled);
+                if align_is_right(align) {
+                    for _ in 0..pad {
+                        output.push(' ');
+                    }
+                }
+                if color {
+                    if *filled > 0 {
+                        output.push_str(&paint(&"█".repeat(*filled), STYLE_BAR, true));
+                    }
+                    if empty > 0 {
+                        output.push_str(&paint(&"░".repeat(empty), STYLE_BAR.dimmed(), true));
+                    }
+                } else {
+                    for _ in 0..*filled {
+                        output.push('█');
+                    }
+                    for _ in 0..empty {
+                        output.push('░');
+                    }
+                }
+                if !align_is_right(align) && !omit_trailing_pad {
+                    for _ in 0..pad {
+                        output.push(' ');
+                    }
+                }
+            }
+        }
+    }
+}
+
+const fn align_is_right(align: Align) -> bool {
+    matches!(align, Align::Right)
+}
+
+fn bar_filled(part: u64, whole: u64, width: usize) -> usize {
+    if whole == 0 || part == 0 || width == 0 {
+        return 0;
+    }
+    let numerator = u128::from(part) * (width as u128) * 2 + u128::from(whole);
+    let denominator = u128::from(whole) * 2;
+    let rounded = numerator / denominator;
+    usize::try_from(rounded).unwrap_or(width).min(width)
+}
+
+fn format_share(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        return "-".to_owned();
+    }
+    if part == 0 {
+        return "0.0%".to_owned();
+    }
+    if u128::from(part) * 1000 < u128::from(whole) {
+        return "<0.1%".to_owned();
+    }
+    if part >= whole {
+        return "100.0%".to_owned();
+    }
+    let tenths = (u128::from(part) * 2000 + u128::from(whole)) / (u128::from(whole) * 2);
+    format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
 struct Table {
     headers: Vec<&'static str>,
     align: Vec<Align>,
-    rows: Vec<Vec<String>>,
-    footer: Option<Vec<String>>,
+    rows: Vec<Vec<Cell>>,
+    footer: Option<Vec<Cell>>,
 }
 
 impl Table {
@@ -41,85 +204,69 @@ impl Table {
         }
     }
 
-    fn push(&mut self, row: Vec<String>) {
+    fn push(&mut self, row: Vec<Cell>) {
         debug_assert_eq!(row.len(), self.headers.len());
         self.rows.push(row);
     }
 
-    fn set_footer(&mut self, row: Vec<String>) {
+    fn set_footer(&mut self, row: Vec<Cell>) {
         debug_assert_eq!(row.len(), self.headers.len());
         self.footer = Some(row);
     }
 
-    fn write_to(&self, output: &mut String) {
+    fn write_to(&self, output: &mut String, color: bool) {
         let cols = self.headers.len();
         let mut widths: Vec<usize> = self.headers.iter().map(|h| h.chars().count()).collect();
         for row in self.rows.iter().chain(self.footer.iter()) {
             for (index, cell) in row.iter().enumerate().take(cols) {
-                widths[index] = widths[index].max(cell.chars().count());
+                widths[index] = widths[index].max(cell.visible_width());
             }
         }
-        write_table_row(output, &self.headers, &widths, &self.align);
-        write_table_rule(output, &widths);
+        let header_cells: Vec<Cell> = self.headers.iter().map(|h| Cell::plain(*h)).collect();
+        write_table_row(output, &header_cells, &widths, &self.align, color);
+        write_table_rule(output, &widths, color);
         for row in &self.rows {
-            write_table_row(output, row, &widths, &self.align);
+            write_table_row(output, row, &widths, &self.align, color);
         }
         if let Some(footer) = &self.footer {
-            write_table_rule(output, &widths);
-            write_table_row(output, footer, &widths, &self.align);
+            write_table_rule(output, &widths, color);
+            write_table_row(output, footer, &widths, &self.align, color);
         }
     }
 }
 
-fn write_table_row<S: AsRef<str>>(
+fn write_table_row(
     output: &mut String,
-    cells: &[S],
+    cells: &[Cell],
     widths: &[usize],
     align: &[Align],
+    color: bool,
 ) {
-    let last = cells.len().saturating_sub(1);
-    for (index, cell) in cells.iter().enumerate() {
+    let Some(last_non_empty) = cells.iter().rposition(|cell| cell.visible_width() > 0) else {
+        output.push('\n');
+        return;
+    };
+    for (index, cell) in cells.iter().enumerate().take(last_non_empty + 1) {
         if index > 0 {
             output.push_str("  ");
         }
-        let text = cell.as_ref();
-        let width = widths[index];
-        let len = text.chars().count();
-        let pad = width.saturating_sub(len);
-        match align[index] {
-            Align::Left => {
-                output.push_str(text);
-                // Omit trailing padding on the final column so lines carry no trailing spaces.
-                if index < last {
-                    for _ in 0..pad {
-                        output.push(' ');
-                    }
-                }
-            }
-            Align::Right => {
-                for _ in 0..pad {
-                    output.push(' ');
-                }
-                output.push_str(text);
-            }
-        }
-    }
-    // Trim any trailing spaces when the last column is empty (e.g. blank STATUS cell).
-    while output.ends_with(' ') {
-        output.pop();
+        let omit_trailing = index == last_non_empty;
+        cell.write_padded(output, widths[index], align[index], omit_trailing, color);
     }
     output.push('\n');
 }
 
-fn write_table_rule(output: &mut String, widths: &[usize]) {
+fn write_table_rule(output: &mut String, widths: &[usize], color: bool) {
+    let mut rule = String::new();
     for (index, &width) in widths.iter().enumerate() {
         if index > 0 {
-            output.push_str("  ");
+            rule.push_str("  ");
         }
         for _ in 0..width {
-            output.push('-');
+            rule.push('-');
         }
     }
+    output.push_str(&paint(&rule, STYLE_DETAIL, color));
     output.push('\n');
 }
 
@@ -139,7 +286,12 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     out
 }
 
-pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZeroUsize>) -> String {
+pub(crate) fn report(
+    document: &ReportDocument,
+    options: RenderOptions,
+    top: Option<NonZeroUsize>,
+) -> String {
+    let color = options.color;
     let mut output = String::new();
     let _ = writeln!(output, "{}", paint("urollup report", STYLE_HEADING, color));
     write_query(&mut output, &document.query);
@@ -156,7 +308,7 @@ pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZero
     let _ = writeln!(output, "Unknown   {}", number(document.totals.requests.unknown));
     write_tokens(&mut output, &document.totals.tokens);
     let _ = writeln!(output);
-    write_pricing(&mut output, &document.pricing, color);
+    write_pricing(&mut output, &document.pricing, options);
     let _ = writeln!(output);
     write_cache(&mut output, &document.cache, color);
     let _ = writeln!(output);
@@ -180,15 +332,26 @@ pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZero
         let _ = writeln!(output);
         let heading = format!("{} BREAKDOWN", group.to_uppercase());
         let _ = writeln!(output, "{}", paint(&heading, STYLE_HEADING, color));
-        let mut table = Table::new(&[
-            ("VALUE", Align::Left),
-            ("REQUESTS", Align::Right),
-            ("INPUT", Align::Right),
-            ("OUTPUT", Align::Right),
-            ("TOTAL", Align::Right),
-            ("COST", Align::Right),
-        ]);
+        let show_bars = options.bar_size > 0;
+        let mut columns = Vec::new();
+        if show_bars {
+            columns.push(("BAR", Align::Left));
+            columns.push(("SHARE", Align::Right));
+        }
+        columns.push(("VALUE", Align::Left));
+        if !options.compact {
+            columns.push(("REQUESTS", Align::Right));
+            columns.push(("INPUT", Align::Right));
+            columns.push(("OUTPUT", Align::Right));
+        }
+        columns.push(("TOTAL", Align::Right));
+        if !options.no_cost {
+            columns.push(("COST", Align::Right));
+        }
+        let mut table = Table::new(&columns);
         let sorted_rows = sort_breakdown_rows(rows);
+        let section_total_tokens: u64 =
+            sorted_rows.iter().filter_map(|row| row.tokens.total).fold(0_u64, u64::saturating_add);
         let visible_limit = top.map_or(sorted_rows.len(), NonZeroUsize::get);
         let mut sum_requests = 0_u64;
         let mut sum_input = OptionalSum::default();
@@ -209,14 +372,23 @@ pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZero
             sum_total.add(row.tokens.total);
             sum_cost.add(&row.cost);
             if index < visible_limit {
-                table.push(vec![
-                    truncate_label(&row.value, MAX_LABEL_WIDTH),
-                    number(reqs),
-                    input(&row.tokens),
-                    optional_number(row.tokens.output),
-                    optional_number(row.tokens.total),
-                    format_cost(&row.cost),
-                ]);
+                let mut cells = Vec::with_capacity(columns.len());
+                if show_bars {
+                    let row_tokens = row.tokens.total.unwrap_or(0);
+                    cells.push(Cell::bar(row_tokens, section_total_tokens, options.bar_size));
+                    cells.push(Cell::share(row_tokens, section_total_tokens));
+                }
+                cells.push(Cell::name(truncate_label(&row.value, MAX_LABEL_WIDTH)));
+                if !options.compact {
+                    cells.push(Cell::metric(number(reqs)));
+                    cells.push(Cell::metric(input(&row.tokens)));
+                    cells.push(Cell::metric(optional_number(row.tokens.output)));
+                }
+                cells.push(Cell::metric(optional_number(row.tokens.total)));
+                if !options.no_cost {
+                    cells.push(Cell::metric(format_cost(&row.cost)));
+                }
+                table.push(cells);
             } else {
                 other_count = other_count.saturating_add(1);
                 other_requests = other_requests.saturating_add(reqs);
@@ -233,14 +405,23 @@ pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZero
                 } else {
                     number(other_requests)
                 };
-            table.push(vec![
-                format!("other ({} more)", number(other_count)),
-                other_requests_cell,
-                optional_number(other_input.value),
-                optional_number(other_output.value),
-                optional_number(other_total.value),
-                other_cost.format(),
-            ]);
+            let mut cells = Vec::with_capacity(columns.len());
+            if show_bars {
+                let tail_tokens = other_total.value.unwrap_or(0);
+                cells.push(Cell::bar(tail_tokens, section_total_tokens, options.bar_size));
+                cells.push(Cell::share(tail_tokens, section_total_tokens));
+            }
+            cells.push(Cell::styled(format!("other ({} more)", number(other_count)), STYLE_DETAIL));
+            if !options.compact {
+                cells.push(Cell::metric(other_requests_cell));
+                cells.push(Cell::metric(optional_number(other_input.value)));
+                cells.push(Cell::metric(optional_number(other_output.value)));
+            }
+            cells.push(Cell::metric(optional_number(other_total.value)));
+            if !options.no_cost {
+                cells.push(Cell::metric(other_cost.format()));
+            }
+            table.push(cells);
         }
         if !rows.is_empty() {
             let footer_requests = if group == "model" && sum_requests != total_requests {
@@ -248,36 +429,63 @@ pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZero
             } else {
                 number(sum_requests)
             };
-            table.set_footer(vec![
-                "TOTAL".to_owned(),
-                footer_requests,
-                optional_number(sum_input.value),
-                optional_number(sum_output.value),
-                optional_number(sum_total.value),
-                sum_cost.format(),
-            ]);
+            let mut footer = Vec::with_capacity(columns.len());
+            if show_bars {
+                footer.push(Cell::bar(
+                    section_total_tokens,
+                    section_total_tokens,
+                    options.bar_size,
+                ));
+                footer.push(Cell::styled(
+                    format_share(section_total_tokens, section_total_tokens),
+                    STYLE_TOTAL,
+                ));
+            }
+            footer.push(Cell::styled("TOTAL", STYLE_TOTAL));
+            if !options.compact {
+                footer.push(Cell::styled(footer_requests, STYLE_TOTAL));
+                footer.push(Cell::styled(optional_number(sum_input.value), STYLE_TOTAL));
+                footer.push(Cell::styled(optional_number(sum_output.value), STYLE_TOTAL));
+            }
+            footer.push(Cell::styled(optional_number(sum_total.value), STYLE_TOTAL));
+            if !options.no_cost {
+                footer.push(Cell::styled(sum_cost.format(), STYLE_TOTAL));
+            }
+            table.set_footer(footer);
         }
-        table.write_to(&mut output);
+        table.write_to(&mut output, color);
     }
     write_diagnostics(&mut output, &document.diagnostics, color);
     output
 }
 
-pub(crate) fn daily(document: &DailyDocument, color: bool) -> String {
+pub(crate) fn daily(document: &DailyDocument, options: RenderOptions) -> String {
+    let color = options.color;
     let mut output = String::new();
     let _ = writeln!(output, "{}", paint("urollup daily", STYLE_HEADING, color));
     write_query(&mut output, &document.query);
     let _ = writeln!(output);
-    let mut table = Table::new(&[
-        ("DATE", Align::Left),
-        ("REQUESTS", Align::Right),
-        ("UNCACHED", Align::Right),
-        ("CACHE READ", Align::Right),
-        ("CACHE WRITE", Align::Right),
-        ("OUTPUT", Align::Right),
-        ("TOTAL", Align::Right),
-        ("COST", Align::Right),
-    ]);
+    let show_bars = options.bar_size > 0;
+    let mut columns = Vec::new();
+    if show_bars {
+        columns.push(("BAR", Align::Left));
+        columns.push(("SHARE", Align::Right));
+    }
+    columns.push(("DATE", Align::Left));
+    columns.push(("REQUESTS", Align::Right));
+    if !options.compact {
+        columns.push(("UNCACHED", Align::Right));
+        columns.push(("CACHE READ", Align::Right));
+        columns.push(("CACHE WRITE", Align::Right));
+        columns.push(("OUTPUT", Align::Right));
+    }
+    columns.push(("TOTAL", Align::Right));
+    if !options.no_cost {
+        columns.push(("COST", Align::Right));
+    }
+    let mut table = Table::new(&columns);
+    let section_total_tokens: u64 =
+        document.rows.iter().filter_map(|row| row.tokens.total).fold(0_u64, u64::saturating_add);
     let mut sum_requests = 0_u64;
     let mut sum_uncached = OptionalSum::default();
     let mut sum_cache_read = OptionalSum::default();
@@ -292,58 +500,95 @@ pub(crate) fn daily(document: &DailyDocument, color: bool) -> String {
         sum_cache_write.add(row.tokens.cache_write);
         sum_output.add(row.tokens.output);
         sum_total.add(row.tokens.total);
-        table.push(vec![
-            row.date.as_deref().unwrap_or("unknown").to_owned(),
-            number(reqs),
-            optional_number(row.tokens.uncached_input),
-            optional_number(row.tokens.cache_read),
-            optional_number(row.tokens.cache_write),
-            optional_number(row.tokens.output),
-            optional_number(row.tokens.total),
-            format_cost(&row.cost),
-        ]);
+        let mut cells = Vec::with_capacity(columns.len());
+        if show_bars {
+            let row_tokens = row.tokens.total.unwrap_or(0);
+            cells.push(Cell::bar(row_tokens, section_total_tokens, options.bar_size));
+            cells.push(Cell::share(row_tokens, section_total_tokens));
+        }
+        cells.push(Cell::name(row.date.as_deref().unwrap_or("unknown")));
+        cells.push(Cell::metric(number(reqs)));
+        if !options.compact {
+            cells.push(Cell::metric(optional_number(row.tokens.uncached_input)));
+            cells.push(Cell::metric(optional_number(row.tokens.cache_read)));
+            cells.push(Cell::metric(optional_number(row.tokens.cache_write)));
+            cells.push(Cell::metric(optional_number(row.tokens.output)));
+        }
+        cells.push(Cell::metric(optional_number(row.tokens.total)));
+        if !options.no_cost {
+            cells.push(Cell::metric(format_cost(&row.cost)));
+        }
+        table.push(cells);
     }
     if !document.rows.is_empty() {
-        table.set_footer(vec![
-            "TOTAL".to_owned(),
-            number(sum_requests),
-            optional_number(sum_uncached.value),
-            optional_number(sum_cache_read.value),
-            optional_number(sum_cache_write.value),
-            optional_number(sum_output.value),
-            optional_number(sum_total.value),
-            format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced()),
-        ]);
+        let mut footer = Vec::with_capacity(columns.len());
+        if show_bars {
+            footer.push(Cell::bar(section_total_tokens, section_total_tokens, options.bar_size));
+            footer.push(Cell::styled(
+                format_share(section_total_tokens, section_total_tokens),
+                STYLE_TOTAL,
+            ));
+        }
+        footer.push(Cell::styled("TOTAL", STYLE_TOTAL));
+        footer.push(Cell::styled(number(sum_requests), STYLE_TOTAL));
+        if !options.compact {
+            footer.push(Cell::styled(optional_number(sum_uncached.value), STYLE_TOTAL));
+            footer.push(Cell::styled(optional_number(sum_cache_read.value), STYLE_TOTAL));
+            footer.push(Cell::styled(optional_number(sum_cache_write.value), STYLE_TOTAL));
+            footer.push(Cell::styled(optional_number(sum_output.value), STYLE_TOTAL));
+        }
+        footer.push(Cell::styled(optional_number(sum_total.value), STYLE_TOTAL));
+        if !options.no_cost {
+            footer.push(Cell::styled(
+                format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced()),
+                STYLE_TOTAL,
+            ));
+        }
+        table.set_footer(footer);
     }
-    table.write_to(&mut output);
+    table.write_to(&mut output, color);
     if document.rows.is_empty() && document.coverage.complete && document.diagnostics.is_empty() {
         let _ = writeln!(output);
         write_empty_hint(&mut output, &document.query);
     }
     let _ = writeln!(output);
-    write_pricing(&mut output, &document.pricing, color);
+    write_pricing(&mut output, &document.pricing, options);
     let _ = writeln!(output);
     write_coverage(&mut output, &document.coverage, color);
     write_diagnostics(&mut output, &document.diagnostics, color);
     output
 }
 
-pub(crate) fn sessions(document: &SessionsDocument, color: bool) -> String {
+pub(crate) fn sessions(document: &SessionsDocument, options: RenderOptions) -> String {
+    let color = options.color;
     let mut output = String::new();
     let _ = writeln!(output, "{}", paint("urollup sessions", STYLE_HEADING, color));
     write_query(&mut output, &document.query);
     let _ = writeln!(output);
-    let mut table = Table::new(&[
-        ("SESSION", Align::Left),
-        ("AGENT", Align::Left),
-        ("PROJECT", Align::Left),
-        ("FIRST", Align::Left),
-        ("LAST", Align::Left),
-        ("REQUESTS", Align::Right),
-        ("TOKENS", Align::Right),
-        ("COST", Align::Right),
-        ("STATUS", Align::Left),
-    ]);
+    let show_bars = options.bar_size > 0;
+    let mut columns = Vec::new();
+    if show_bars {
+        columns.push(("BAR", Align::Left));
+        columns.push(("SHARE", Align::Right));
+    }
+    columns.push(("SESSION", Align::Left));
+    columns.push(("AGENT", Align::Left));
+    columns.push(("PROJECT", Align::Left));
+    if !options.compact {
+        columns.push(("FIRST", Align::Left));
+        columns.push(("LAST", Align::Left));
+        columns.push(("REQUESTS", Align::Right));
+    }
+    columns.push(("TOKENS", Align::Right));
+    if !options.no_cost {
+        columns.push(("COST", Align::Right));
+    }
+    if !options.compact {
+        columns.push(("STATUS", Align::Left));
+    }
+    let mut table = Table::new(&columns);
+    let section_total_tokens: u64 =
+        document.rows.iter().filter_map(|row| row.tokens.total).fold(0_u64, u64::saturating_add);
     let mut sum_requests = 0_u64;
     let mut sum_tokens = OptionalSum::default();
     let mut any_partial = false;
@@ -358,42 +603,76 @@ pub(crate) fn sessions(document: &SessionsDocument, color: bool) -> String {
             None => "-",
             Some(_) => row.project.as_deref().unwrap_or("unknown"),
         };
-        table.push(vec![
-            display_session_id(row),
-            row.agent.clone(),
-            truncate_label(project, MAX_LABEL_WIDTH),
-            row.first_date.as_deref().unwrap_or("-").to_owned(),
-            row.last_date.as_deref().unwrap_or("-").to_owned(),
-            number(reqs),
-            optional_number(row.tokens.total),
-            format_cost(&row.cost),
-            if row.partial { "partial".to_owned() } else { String::new() },
-        ]);
+        let mut cells = Vec::with_capacity(columns.len());
+        if show_bars {
+            let row_tokens = row.tokens.total.unwrap_or(0);
+            cells.push(Cell::bar(row_tokens, section_total_tokens, options.bar_size));
+            cells.push(Cell::share(row_tokens, section_total_tokens));
+        }
+        cells.push(Cell::name(display_session_id(row)));
+        cells.push(Cell::plain(row.agent.clone()));
+        cells.push(Cell::name(truncate_label(project, MAX_LABEL_WIDTH)));
+        if !options.compact {
+            cells.push(Cell::metric(row.first_date.as_deref().unwrap_or("-")));
+            cells.push(Cell::metric(row.last_date.as_deref().unwrap_or("-")));
+            cells.push(Cell::metric(number(reqs)));
+        }
+        cells.push(Cell::metric(optional_number(row.tokens.total)));
+        if !options.no_cost {
+            cells.push(Cell::metric(format_cost(&row.cost)));
+        }
+        if !options.compact {
+            cells.push(if row.partial {
+                Cell::styled("partial", STYLE_PARTIAL)
+            } else {
+                Cell::plain(String::new())
+            });
+        }
+        table.push(cells);
     }
     if !document.rows.is_empty() {
-        table.set_footer(vec![
+        let mut footer = Vec::with_capacity(columns.len());
+        if show_bars {
+            footer.push(Cell::bar(section_total_tokens, section_total_tokens, options.bar_size));
+            footer.push(Cell::styled(
+                format_share(section_total_tokens, section_total_tokens),
+                STYLE_TOTAL,
+            ));
+        }
+        footer.push(Cell::styled(
             format!("TOTAL ({})", number(document.rows.len() as u64)),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            number(sum_requests),
-            optional_number(sum_tokens.value),
-            format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced()),
-            if any_partial || !document.coverage.complete {
-                "partial".to_owned()
+            STYLE_TOTAL,
+        ));
+        footer.push(Cell::plain(String::new()));
+        footer.push(Cell::plain(String::new()));
+        if !options.compact {
+            footer.push(Cell::plain(String::new()));
+            footer.push(Cell::plain(String::new()));
+            footer.push(Cell::styled(number(sum_requests), STYLE_TOTAL));
+        }
+        footer.push(Cell::styled(optional_number(sum_tokens.value), STYLE_TOTAL));
+        if !options.no_cost {
+            footer.push(Cell::styled(
+                format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced()),
+                STYLE_TOTAL,
+            ));
+        }
+        if !options.compact {
+            footer.push(if any_partial || !document.coverage.complete {
+                Cell::styled("partial", STYLE_PARTIAL)
             } else {
-                String::new()
-            },
-        ]);
+                Cell::plain(String::new())
+            });
+        }
+        table.set_footer(footer);
     }
-    table.write_to(&mut output);
+    table.write_to(&mut output, color);
     if document.rows.is_empty() && document.coverage.complete && document.diagnostics.is_empty() {
         let _ = writeln!(output);
         write_empty_hint(&mut output, &document.query);
     }
     let _ = writeln!(output);
-    write_pricing(&mut output, &document.pricing, color);
+    write_pricing(&mut output, &document.pricing, options);
     let _ = writeln!(output);
     write_coverage(&mut output, &document.coverage, color);
     write_diagnostics(&mut output, &document.diagnostics, color);
@@ -510,10 +789,13 @@ fn write_tokens(output: &mut String, tokens: &TokenCounts) {
     let _ = writeln!(output, "Total tokens   {}", optional_number(tokens.total));
 }
 
-fn write_pricing(output: &mut String, pricing: &PricingSummary, color: bool) {
-    let _ = writeln!(output, "{}", paint("COST (list-price estimate)", STYLE_HEADING, color));
-    let amounts = format_amounts(&pricing.known_amounts, !pricing.has_unpriced());
-    let _ = writeln!(output, "Estimate  {amounts}");
+fn write_pricing(output: &mut String, pricing: &PricingSummary, options: RenderOptions) {
+    let _ =
+        writeln!(output, "{}", paint("COST (list-price estimate)", STYLE_HEADING, options.color));
+    if !options.no_cost {
+        let amounts = format_amounts(&pricing.known_amounts, !pricing.has_unpriced());
+        let _ = writeln!(output, "Estimate  {amounts}");
+    }
     let stale_note = if pricing.stale { "; stale" } else { "" };
     let _ = writeln!(
         output,
@@ -687,7 +969,34 @@ fn write_coverage(output: &mut String, coverage: &CoverageSummary, color: bool) 
     }
 }
 
-pub(crate) fn report_markdown(document: &ReportDocument, top: Option<NonZeroUsize>) -> String {
+pub(crate) fn strip_report_costs(document: &mut ReportDocument) {
+    document.pricing.known_amounts.clear();
+    for rows in document.breakdowns.values_mut() {
+        for row in rows {
+            row.cost.known_amounts.clear();
+        }
+    }
+}
+
+pub(crate) fn strip_daily_costs(document: &mut DailyDocument) {
+    document.pricing.known_amounts.clear();
+    for row in &mut document.rows {
+        row.cost.known_amounts.clear();
+    }
+}
+
+pub(crate) fn strip_sessions_costs(document: &mut SessionsDocument) {
+    document.pricing.known_amounts.clear();
+    for row in &mut document.rows {
+        row.cost.known_amounts.clear();
+    }
+}
+
+pub(crate) fn report_markdown(
+    document: &ReportDocument,
+    top: Option<NonZeroUsize>,
+    no_cost: bool,
+) -> String {
     let mut output = String::new();
     write_markdown_query_header(&mut output, "# urollup report", &document.query);
     let total_requests = request_total(document.totals.requests);
@@ -714,7 +1023,7 @@ pub(crate) fn report_markdown(document: &ReportDocument, top: Option<NonZeroUsiz
         optional_number(document.totals.tokens.output),
         optional_number(document.totals.tokens.reasoning),
     );
-    write_markdown_pricing(&mut output, &document.pricing);
+    write_markdown_pricing(&mut output, &document.pricing, no_cost);
     write_markdown_cache(&mut output, &document.cache);
     write_markdown_coverage(&mut output, &document.coverage);
     let _ = writeln!(output, "\n## Request Sizes (inclusive input tokens)\n");
@@ -751,14 +1060,17 @@ pub(crate) fn report_markdown(document: &ReportDocument, top: Option<NonZeroUsiz
             sum_total.add(row.tokens.total);
             sum_cost.add(&row.cost);
             if index < visible_limit {
-                md_rows.push(vec![
+                let mut md_row = vec![
                     escape_md_cell(&truncate_label(&row.value, MAX_LABEL_WIDTH)),
                     number(reqs),
                     input(&row.tokens),
                     optional_number(row.tokens.output),
                     optional_number(row.tokens.total),
-                    format_cost(&row.cost),
-                ]);
+                ];
+                if !no_cost {
+                    md_row.push(format_cost(&row.cost));
+                }
+                md_rows.push(md_row);
             } else {
                 other_count = other_count.saturating_add(1);
                 other_requests = other_requests.saturating_add(reqs);
@@ -775,14 +1087,17 @@ pub(crate) fn report_markdown(document: &ReportDocument, top: Option<NonZeroUsiz
                 } else {
                     number(other_requests)
                 };
-            md_rows.push(vec![
+            let mut md_row = vec![
                 format!("other ({} more)", number(other_count)),
                 other_requests_cell,
                 optional_number(other_input.value),
                 optional_number(other_output.value),
                 optional_number(other_total.value),
-                other_cost.format(),
-            ]);
+            ];
+            if !no_cost {
+                md_row.push(other_cost.format());
+            }
+            md_rows.push(md_row);
         }
         if !rows.is_empty() {
             let footer_requests = if group == "model" && sum_requests != total_requests {
@@ -790,33 +1105,35 @@ pub(crate) fn report_markdown(document: &ReportDocument, top: Option<NonZeroUsiz
             } else {
                 number(sum_requests)
             };
-            md_rows.push(vec![
+            let mut footer = vec![
                 "**TOTAL**".to_owned(),
                 format!("**{footer_requests}**"),
                 format!("**{}**", optional_number(sum_input.value)),
                 format!("**{}**", optional_number(sum_output.value)),
                 format!("**{}**", optional_number(sum_total.value)),
-                format!("**{}**", sum_cost.format()),
-            ]);
+            ];
+            if !no_cost {
+                footer.push(format!("**{}**", sum_cost.format()));
+            }
+            md_rows.push(footer);
         }
-        write_markdown_table(
-            &mut output,
-            &[
-                ("VALUE", Align::Left),
-                ("REQUESTS", Align::Right),
-                ("INPUT", Align::Right),
-                ("OUTPUT", Align::Right),
-                ("TOTAL", Align::Right),
-                ("COST", Align::Right),
-            ],
-            &md_rows,
-        );
+        let mut columns = vec![
+            ("VALUE", Align::Left),
+            ("REQUESTS", Align::Right),
+            ("INPUT", Align::Right),
+            ("OUTPUT", Align::Right),
+            ("TOTAL", Align::Right),
+        ];
+        if !no_cost {
+            columns.push(("COST", Align::Right));
+        }
+        write_markdown_table(&mut output, &columns, &md_rows);
     }
     write_markdown_diagnostics(&mut output, &document.diagnostics);
     output
 }
 
-pub(crate) fn daily_markdown(document: &DailyDocument) -> String {
+pub(crate) fn daily_markdown(document: &DailyDocument, no_cost: bool) -> String {
     let mut output = String::new();
     write_markdown_query_header(&mut output, "# urollup daily", &document.query);
     let _ = writeln!(output);
@@ -835,7 +1152,7 @@ pub(crate) fn daily_markdown(document: &DailyDocument) -> String {
         sum_cache_write.add(row.tokens.cache_write);
         sum_output.add(row.tokens.output);
         sum_total.add(row.tokens.total);
-        md_rows.push(vec![
+        let mut md_row = vec![
             escape_md_cell(row.date.as_deref().unwrap_or("unknown")),
             number(reqs),
             optional_number(row.tokens.uncached_input),
@@ -843,11 +1160,14 @@ pub(crate) fn daily_markdown(document: &DailyDocument) -> String {
             optional_number(row.tokens.cache_write),
             optional_number(row.tokens.output),
             optional_number(row.tokens.total),
-            format_cost(&row.cost),
-        ]);
+        ];
+        if !no_cost {
+            md_row.push(format_cost(&row.cost));
+        }
+        md_rows.push(md_row);
     }
     if !document.rows.is_empty() {
-        md_rows.push(vec![
+        let mut footer = vec![
             "**TOTAL**".to_owned(),
             format!("**{}**", number(sum_requests)),
             format!("**{}**", optional_number(sum_uncached.value)),
@@ -855,37 +1175,39 @@ pub(crate) fn daily_markdown(document: &DailyDocument) -> String {
             format!("**{}**", optional_number(sum_cache_write.value)),
             format!("**{}**", optional_number(sum_output.value)),
             format!("**{}**", optional_number(sum_total.value)),
-            format!(
+        ];
+        if !no_cost {
+            footer.push(format!(
                 "**{}**",
                 format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced())
-            ),
-        ]);
+            ));
+        }
+        md_rows.push(footer);
     }
-    write_markdown_table(
-        &mut output,
-        &[
-            ("DATE", Align::Left),
-            ("REQUESTS", Align::Right),
-            ("UNCACHED", Align::Right),
-            ("CACHE READ", Align::Right),
-            ("CACHE WRITE", Align::Right),
-            ("OUTPUT", Align::Right),
-            ("TOTAL", Align::Right),
-            ("COST", Align::Right),
-        ],
-        &md_rows,
-    );
+    let mut columns = vec![
+        ("DATE", Align::Left),
+        ("REQUESTS", Align::Right),
+        ("UNCACHED", Align::Right),
+        ("CACHE READ", Align::Right),
+        ("CACHE WRITE", Align::Right),
+        ("OUTPUT", Align::Right),
+        ("TOTAL", Align::Right),
+    ];
+    if !no_cost {
+        columns.push(("COST", Align::Right));
+    }
+    write_markdown_table(&mut output, &columns, &md_rows);
     if document.rows.is_empty() && document.coverage.complete && document.diagnostics.is_empty() {
         let _ = writeln!(output);
         write_empty_hint(&mut output, &document.query);
     }
-    write_markdown_pricing(&mut output, &document.pricing);
+    write_markdown_pricing(&mut output, &document.pricing, no_cost);
     write_markdown_coverage(&mut output, &document.coverage);
     write_markdown_diagnostics(&mut output, &document.diagnostics);
     output
 }
 
-pub(crate) fn sessions_markdown(document: &SessionsDocument) -> String {
+pub(crate) fn sessions_markdown(document: &SessionsDocument, no_cost: bool) -> String {
     let mut output = String::new();
     write_markdown_query_header(&mut output, "# urollup sessions", &document.query);
     let _ = writeln!(output);
@@ -902,7 +1224,7 @@ pub(crate) fn sessions_markdown(document: &SessionsDocument) -> String {
             None => "-",
             Some(_) => row.project.as_deref().unwrap_or("unknown"),
         };
-        md_rows.push(vec![
+        let mut md_row = vec![
             escape_md_cell(&display_session_id(row)),
             escape_md_cell(&row.agent),
             escape_md_cell(&truncate_label(project, MAX_LABEL_WIDTH)),
@@ -910,12 +1232,15 @@ pub(crate) fn sessions_markdown(document: &SessionsDocument) -> String {
             escape_md_cell(row.last_date.as_deref().unwrap_or("-")),
             number(reqs),
             optional_number(row.tokens.total),
-            format_cost(&row.cost),
-            if row.partial { "partial".to_owned() } else { String::new() },
-        ]);
+        ];
+        if !no_cost {
+            md_row.push(format_cost(&row.cost));
+        }
+        md_row.push(if row.partial { "partial".to_owned() } else { String::new() });
+        md_rows.push(md_row);
     }
     if !document.rows.is_empty() {
-        md_rows.push(vec![
+        let mut footer = vec![
             format!("**TOTAL ({})**", number(document.rows.len() as u64)),
             String::new(),
             String::new(),
@@ -923,37 +1248,39 @@ pub(crate) fn sessions_markdown(document: &SessionsDocument) -> String {
             String::new(),
             format!("**{}**", number(sum_requests)),
             format!("**{}**", optional_number(sum_tokens.value)),
-            format!(
+        ];
+        if !no_cost {
+            footer.push(format!(
                 "**{}**",
                 format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced())
-            ),
-            if any_partial || !document.coverage.complete {
-                "**partial**".to_owned()
-            } else {
-                String::new()
-            },
-        ]);
+            ));
+        }
+        footer.push(if any_partial || !document.coverage.complete {
+            "**partial**".to_owned()
+        } else {
+            String::new()
+        });
+        md_rows.push(footer);
     }
-    write_markdown_table(
-        &mut output,
-        &[
-            ("SESSION", Align::Left),
-            ("AGENT", Align::Left),
-            ("PROJECT", Align::Left),
-            ("FIRST", Align::Left),
-            ("LAST", Align::Left),
-            ("REQUESTS", Align::Right),
-            ("TOKENS", Align::Right),
-            ("COST", Align::Right),
-            ("STATUS", Align::Left),
-        ],
-        &md_rows,
-    );
+    let mut columns = vec![
+        ("SESSION", Align::Left),
+        ("AGENT", Align::Left),
+        ("PROJECT", Align::Left),
+        ("FIRST", Align::Left),
+        ("LAST", Align::Left),
+        ("REQUESTS", Align::Right),
+        ("TOKENS", Align::Right),
+    ];
+    if !no_cost {
+        columns.push(("COST", Align::Right));
+    }
+    columns.push(("STATUS", Align::Left));
+    write_markdown_table(&mut output, &columns, &md_rows);
     if document.rows.is_empty() && document.coverage.complete && document.diagnostics.is_empty() {
         let _ = writeln!(output);
         write_empty_hint(&mut output, &document.query);
     }
-    write_markdown_pricing(&mut output, &document.pricing);
+    write_markdown_pricing(&mut output, &document.pricing, no_cost);
     write_markdown_coverage(&mut output, &document.coverage);
     write_markdown_diagnostics(&mut output, &document.diagnostics);
     output
@@ -1131,15 +1458,23 @@ fn write_markdown_table(output: &mut String, columns: &[(&str, Align)], rows: &[
     }
 }
 
-fn write_markdown_pricing(output: &mut String, pricing: &PricingSummary) {
+fn write_markdown_pricing(output: &mut String, pricing: &PricingSummary, no_cost: bool) {
     let _ = writeln!(output, "\n## Cost (list-price estimate)\n");
-    let amounts = format_amounts(&pricing.known_amounts, !pricing.has_unpriced());
     let stale_note = if pricing.stale { "; stale" } else { "" };
-    let _ = writeln!(
-        output,
-        "- **Estimate:** {amounts} (table `{}` reviewed `{}`{})",
-        pricing.table, pricing.reviewed, stale_note
-    );
+    if no_cost {
+        let _ = writeln!(
+            output,
+            "- **Table:** `{}` (reviewed `{}`{})",
+            pricing.table, pricing.reviewed, stale_note
+        );
+    } else {
+        let amounts = format_amounts(&pricing.known_amounts, !pricing.has_unpriced());
+        let _ = writeln!(
+            output,
+            "- **Estimate:** {amounts} (table `{}` reviewed `{}`{})",
+            pricing.table, pricing.reviewed, stale_note
+        );
+    }
     let _ = writeln!(
         output,
         "- **Coverage:** {} priced · {} default-assumed · {} partial · {} unpriced ({} priced / {} unpriced tokens)",
@@ -1379,7 +1714,7 @@ mod tests {
             ],
             diagnostics: Vec::new(),
         };
-        let table = sessions(&document, false);
+        let table = sessions(&document, super::RenderOptions::default());
         assert!(table.contains(
             "SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS  COST  STATUS"
         ));
@@ -1475,14 +1810,14 @@ mod tests {
             },
         };
 
-        let full = super::report(&doc, false, None);
+        let full = super::report(&doc, super::RenderOptions::default(), None);
         let beta_pos = full.find("beta").unwrap();
         let gamma_pos = full.find("gamma").unwrap();
         let delta_pos = full.find("delta").unwrap();
         let alpha_pos = full.find("alpha").unwrap();
         assert!(beta_pos < gamma_pos && gamma_pos < delta_pos && delta_pos < alpha_pos);
 
-        let top2 = super::report(&doc, false, NonZeroUsize::new(2));
+        let top2 = super::report(&doc, super::RenderOptions::default(), NonZeroUsize::new(2));
         assert!(top2.contains("beta"));
         assert!(top2.contains("gamma"));
         assert!(!top2.contains("delta"));
@@ -1490,6 +1825,35 @@ mod tests {
         assert!(top2.contains("other (2 more)"));
         assert!(top2.contains("$0.25")); // 0.10 + 0.15 rolled into other
         assert!(top2.contains("$1.00")); // total conserved
+
+        // Colorized table and visual text (with bars) must strip byte-for-byte to their plain counterparts.
+        let opts_plain_bars =
+            super::RenderOptions { color: false, bar_size: 10, compact: false, no_cost: false };
+        let opts_color_bars = super::RenderOptions { color: true, ..opts_plain_bars };
+        let plain_bars = super::report(&doc, opts_plain_bars, NonZeroUsize::new(2));
+        let color_bars = super::report(&doc, opts_color_bars, NonZeroUsize::new(2));
+        assert!(color_bars.contains('\u{1b}'));
+        assert!(plain_bars.contains("BAR"));
+        assert!(plain_bars.contains("SHARE"));
+        assert!(plain_bars.contains('█'));
+        assert_eq!(strip_ansi(&color_bars), plain_bars);
+
+        let opts_color_table =
+            super::RenderOptions { color: true, ..super::RenderOptions::default() };
+        let color_table = super::report(&doc, opts_color_table, NonZeroUsize::new(2));
+        assert!(color_table.contains('\u{1b}'));
+        assert_eq!(strip_ansi(&color_table), top2);
+
+        // Compact + --no-cost hides REQUESTS/INPUT/OUTPUT/COST columns and Estimate line.
+        let compact_nocost = super::report(
+            &doc,
+            super::RenderOptions { color: false, bar_size: 0, compact: true, no_cost: true },
+            None,
+        );
+        assert!(!compact_nocost.contains("REQUESTS"));
+        assert!(!compact_nocost.contains("COST\n"));
+        assert!(!compact_nocost.contains("Estimate  "));
+        assert!(compact_nocost.contains("Coverage  "));
 
         // Multi-model requests where model breakdown rows overlap on shared requests must
         // suppress the summed request count on `other (K more)` just like `TOTAL`.
@@ -1512,10 +1876,11 @@ mod tests {
             },
             ..doc
         };
-        let multi_top1 = super::report(&multi_doc, false, NonZeroUsize::new(1));
+        let multi_top1 =
+            super::report(&multi_doc, super::RenderOptions::default(), NonZeroUsize::new(1));
         assert!(multi_top1.contains("other (2 more)         -"));
 
-        let md = super::report_markdown(&multi_doc, NonZeroUsize::new(1));
+        let md = super::report_markdown(&multi_doc, NonZeroUsize::new(1), false);
         assert!(md.starts_with("# urollup report\n"));
         assert!(md.contains("| VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST |"));
         assert!(md.contains("| other (2 more) | - |"));
@@ -1529,6 +1894,36 @@ mod tests {
             .collect();
         assert_eq!(lines[0]["record"], "summary");
         assert_eq!(lines.iter().filter(|line| line["record"] == "breakdown").count(), 3);
+    }
+
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for esc in chars.by_ref() {
+                    if esc == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn share_formatting_and_bar_math_handle_extremes() {
+        assert_eq!(super::format_share(0, 0), "-");
+        assert_eq!(super::format_share(0, 100), "0.0%");
+        assert_eq!(super::format_share(1, 10_000), "<0.1%");
+        assert_eq!(super::format_share(100, 100), "100.0%");
+        assert_eq!(super::format_share(1, 2), "50.0%");
+        assert_eq!(super::bar_filled(0, 100, 10), 0);
+        assert_eq!(super::bar_filled(50, 100, 10), 5);
+        assert_eq!(super::bar_filled(100, 100, 10), 10);
     }
 
     #[test]

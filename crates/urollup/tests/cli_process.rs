@@ -854,3 +854,110 @@ fn yaml_jsonl_and_markdown_formats_work_across_commands_and_suppress_color() {
         }
     }
 }
+
+#[test]
+fn visual_text_color_bars_compact_and_no_cost_work_end_to_end() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../urollup-core/tests/fixtures/claude-project/block-record-selection");
+    let source = fixture.to_str().expect("utf-8 path");
+
+    // `--format text` defaults to 10-cell share bars, emits ANSI under `--color always`, and
+    // stays plain under `--color never`.
+    let text_plain = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--color",
+            "never",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(text_plain.status.code(), Some(0));
+    let plain_out = String::from_utf8(text_plain.stdout).unwrap();
+    assert!(plain_out.contains("BAR"), "{plain_out}");
+    assert!(plain_out.contains("SHARE"), "{plain_out}");
+    assert!(plain_out.contains("██████████"), "{plain_out}");
+    assert!(!plain_out.contains('\u{1b}'));
+
+    let text_color = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--color",
+            "always",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(text_color.status.code(), Some(0));
+    let color_out = String::from_utf8(text_color.stdout).unwrap();
+    assert!(color_out.contains('\u{1b}'));
+
+    // `--bar-size 0` hides bars even on `--format text`, and `--compact --no-cost` works cleanly.
+    let compact = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--bar-size",
+            "0",
+            "--compact",
+            "--no-cost",
+            "--color",
+            "never",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(compact.status.code(), Some(0));
+    let compact_out = String::from_utf8(compact.stdout).unwrap();
+    assert!(!compact_out.contains("BAR"), "{compact_out}");
+    assert!(!compact_out.contains("Estimate  "), "{compact_out}");
+    assert!(compact_out.contains("Coverage  "), "{compact_out}");
+
+    // `--no-cost` omits monetary amounts from JSON while preserving pricing coverage counts.
+    let json_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "json",
+            "--no-cost",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(json_no_cost.status.code(), Some(0));
+    let json_val: serde_json::Value = serde_json::from_slice(&json_no_cost.stdout).unwrap();
+    assert_eq!(json_val["pricing"]["known_amounts"], serde_json::json!({}));
+    assert!(json_val["pricing"]["priced_tokens"].as_u64().unwrap_or(0) > 0);
+
+    // Oversized `--bar-size` exits 2 (usage error).
+    let bad_bar = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--no-default-sources", "--bar-size", "9999"])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(bad_bar.status.code(), Some(2));
+}

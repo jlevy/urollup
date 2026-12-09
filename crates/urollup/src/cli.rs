@@ -192,9 +192,9 @@ struct SelectionArgs {
     #[arg(long, value_enum, value_name = "SCOPE")]
     scope: Option<ScopeArg>,
 
-    /// Output format: table, markdown (md), json, jsonl or yaml
-    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
-    format: OutputFormat,
+    /// Output formatting and visual presentation controls
+    #[command(flatten)]
+    output: OutputArgs,
 
     /// IANA timezone for calendar grouping; defaults to the system timezone
     #[arg(long, value_name = "ZONE")]
@@ -233,6 +233,25 @@ struct SelectionArgs {
 }
 
 #[derive(Clone, Debug, Default, Args)]
+struct OutputArgs {
+    /// Output format: table, text, markdown (md), json, jsonl or yaml
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    format: OutputFormat,
+
+    /// Width of proportional share bars in human output (default: 10 for text, 0 for table; 0 hides bars)
+    #[arg(long, value_name = "N")]
+    bar_size: Option<usize>,
+
+    /// Use narrow compact columns for small terminals (human formats only)
+    #[arg(long)]
+    compact: bool,
+
+    /// Omit monetary cost amounts while keeping pricing coverage counts
+    #[arg(long)]
+    no_cost: bool,
+}
+
+#[derive(Clone, Debug, Default, Args)]
 struct PricingArgs {
     /// Exit with status 3 if any counted request or token lacks a matching list-price rate
     #[arg(long)]
@@ -251,9 +270,9 @@ struct ReportArgs {
 
     /// One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension
     // Help lists options by display order, then by long name. Clap numbers the flattened
-    // selection from 0, so 9 is `--source`'s slot: `--group-by` follows `--timezone`,
+    // selection from 0, so 12 is `--source`'s slot: `--group-by` follows `--timezone`,
     // `--agent`, `--since`, and `--until` and precedes `--source`.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 9)]
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 12)]
     group_by: Vec<GroupByArg>,
 
     /// Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
@@ -298,6 +317,7 @@ impl From<ScopeArg> for Scope {
 enum OutputFormat {
     #[default]
     Table,
+    Text,
     #[value(alias = "md")]
     Markdown,
     Json,
@@ -391,7 +411,7 @@ where
             return Exit::Usage;
         }
     };
-    let machine = cli.command.args().format.is_plain_only();
+    let machine = cli.command.args().output.format.is_plain_only();
     let stdout_color = ColorContext { when: cli.color, machine, environment: color_environment }
         .enabled(terminals.stdout_is_terminal);
     let stderr_color = ColorContext { when: cli.color, machine, environment: color_environment }
@@ -1464,15 +1484,38 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
         .with_agents(agent_tokens)
         .with_time_window(args.since.clone(), args.until.clone(), window);
 
+    let bar_size = args.output.bar_size.unwrap_or(if args.output.format == OutputFormat::Text {
+        crate::render::DEFAULT_TEXT_BAR_SIZE
+    } else {
+        0
+    });
+    if bar_size > crate::render::MAX_BAR_SIZE {
+        return Err(Failure::usage(format!(
+            "--bar-size must be at most {}, not {bar_size}",
+            crate::render::MAX_BAR_SIZE
+        )));
+    }
+    let render_options = crate::render::RenderOptions {
+        color,
+        bar_size,
+        compact: args.output.compact,
+        no_cost: args.output.no_cost,
+    };
+
     let (mut output, pricing) = match command {
         Command::Report(report_args) => {
             let groups = report_args.group_by.iter().copied().map(GroupBy::from).collect();
-            let document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
+            let mut document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            let text = match args.format {
-                OutputFormat::Table => crate::render::report(&document, color, report_args.top),
+            if args.output.no_cost {
+                crate::render::strip_report_costs(&mut document);
+            }
+            let text = match args.output.format {
+                OutputFormat::Table | OutputFormat::Text => {
+                    crate::render::report(&document, render_options, report_args.top)
+                }
                 OutputFormat::Markdown => {
-                    crate::render::report_markdown(&document, report_args.top)
+                    crate::render::report_markdown(&document, report_args.top, args.output.no_cost)
                 }
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
@@ -1487,11 +1530,18 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             (text, document.pricing)
         }
         Command::Daily(_) => {
-            let document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
+            let mut document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            let text = match args.format {
-                OutputFormat::Table => crate::render::daily(&document, color),
-                OutputFormat::Markdown => crate::render::daily_markdown(&document),
+            if args.output.no_cost {
+                crate::render::strip_daily_costs(&mut document);
+            }
+            let text = match args.output.format {
+                OutputFormat::Table | OutputFormat::Text => {
+                    crate::render::daily(&document, render_options)
+                }
+                OutputFormat::Markdown => {
+                    crate::render::daily_markdown(&document, args.output.no_cost)
+                }
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
                 OutputFormat::Jsonl => crate::render::daily_jsonl(&document)
@@ -1505,11 +1555,19 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             (text, document.pricing)
         }
         Command::Sessions(_) => {
-            let document = sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
-                .map_err(|error| Failure::runtime(error.to_string()))?;
-            let text = match args.format {
-                OutputFormat::Table => crate::render::sessions(&document, color),
-                OutputFormat::Markdown => crate::render::sessions_markdown(&document),
+            let mut document =
+                sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
+                    .map_err(|error| Failure::runtime(error.to_string()))?;
+            if args.output.no_cost {
+                crate::render::strip_sessions_costs(&mut document);
+            }
+            let text = match args.output.format {
+                OutputFormat::Table | OutputFormat::Text => {
+                    crate::render::sessions(&document, render_options)
+                }
+                OutputFormat::Markdown => {
+                    crate::render::sessions_markdown(&document, args.output.no_cost)
+                }
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
                 OutputFormat::Jsonl => crate::render::sessions_jsonl(&document)
@@ -1997,7 +2055,7 @@ mod tests {
         assert_eq!(selection.scope, Some(ScopeArg::Descendants));
         assert_eq!(selection.sources, [PathBuf::from("logs")]);
         assert!(selection.no_default_sources);
-        assert_eq!(selection.format, OutputFormat::Table);
+        assert_eq!(selection.output.format, OutputFormat::Table);
     }
 
     #[test]
