@@ -2437,9 +2437,10 @@ mod tests {
         assert_eq!(daily_drop.rows.len(), 1);
         assert_eq!(daily_drop.rows[0].date.as_deref(), Some("2026-10-03"));
 
-        // Post-midnight DST fall-back (`America/St_Johns` on 2010-11-07 rolled back 00:01 -> 23:01
-        // on 2010-11-06): `--last 1` must never leak 2010-11-06 via timestamp midnight cutoff.
-        let st_johns = ResolvedTimeZone::resolve(Some("America/St_Johns")).unwrap();
+        // Post-midnight DST fall-back (matching historical `America/St_Johns` on 2010-11-07,
+        // rolling back 00:01 -> 23:01 on 2010-11-06 via a portable POSIX TZ rule so the test
+        // also runs on Windows without an OS IANA tzdb): `--last 1` must never leak 2010-11-06.
+        let st_johns = ResolvedTimeZone::from_posix("NST3:30NDT,M3.2.0/0:01,M11.1.0/0:01");
         let dst_ingested = reconciled(ReconcileInput {
             requests: vec![
                 // 2010-11-07T03:00:00Z is 2010-11-06 23:30:00-03:30 (NST after fall-back).

@@ -71,6 +71,12 @@ impl ResolvedTimeZone {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_posix(spec: &str) -> Self {
+        let zone = TimeZone::posix(spec).expect("valid POSIX TZ string");
+        Self { zone, name: spec.to_owned() }
+    }
 }
 
 fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
