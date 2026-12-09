@@ -785,7 +785,7 @@ mod tests {
         assert_eq!(super::format_decimal_currency("USD", dec("9.99999")), "$10.00");
         assert_eq!(super::format_decimal_currency("USD", dec("10.005")), "$10.01");
         assert_eq!(super::format_decimal_currency("USD", dec("1600.2421")), "$1,600.24");
-        assert_eq!(super::format_decimal_currency("USD", dec("198396.826")), "$198,396.83");
+        assert_eq!(super::format_decimal_currency("USD", dec("123456.786")), "$123,456.79");
         assert_eq!(super::format_decimal_currency("EUR", dec("0.25")), "EUR 0.25");
         assert_eq!(super::format_decimal_currency("EUR", dec("1234.567")), "EUR 1,234.57");
     }

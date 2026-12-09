@@ -11,13 +11,15 @@ version = 2
 # it can be removed (design §8.2).
 ignore = [
   # Tracked by uro-azp4: serde_json 1.0.157 (published 2026-12-07) is inside the 14-day
-  # supply-chain cool-off until 2026-12-21; both advisories require serde_json's
-  # `raw_value` feature, which is not enabled anywhere in the workspace (`cargo tree -e
-  # features -i serde_json` shows only `default`/`std`). Remove both when upgrading
-  # serde_json to >= 1.0.157 after 2026-12-21 (or earlier with maintainer cool-off
-  # exception).
+  # supply-chain cool-off until 2026-12-21; RUSTSEC-2026-0649 and RUSTSEC-2026-0650
+  # require serde_json's `raw_value` feature (not enabled anywhere in the workspace;
+  # `cargo tree -e features -i serde_json` shows only `default`/`std`), and
+  # RUSTSEC-2026-0659 requires deserializing directly into a bool-keyed Rust map (none
+  # exist in the workspace). Remove all three when upgrading serde_json to >= 1.0.157
+  # after 2026-12-21 (or earlier with maintainer cool-off exception).
   "RUSTSEC-2026-0649",
   "RUSTSEC-2026-0650",
+  "RUSTSEC-2026-0659",
 ]
 
 [licenses]
