@@ -5,7 +5,7 @@ title: Add single-ingest multi-view full reports (--view, --full, --last, sessio
 kind: task
 status: in_progress
 priority: 1
-version: 2
+version: 3
 spec_path: docs/project/specs/active/plan-2026-12-08-full-reports-and-output-formats.md
 delegate: claude-code@spud10.local
 labels: []
@@ -14,6 +14,10 @@ parent_id: is-01m9c1fwcxgrhsp0gmy2jcwweh
 hold: null
 hold_until: null
 created_at: 2026-12-08T23:58:17.029Z
-updated_at: 2026-12-09T00:16:40.523Z
+updated_at: 2026-12-09T00:42:39.593Z
 started_at: 2026-12-09T00:16:40.522Z
 ---
+
+## Notes
+
+Layer 4 of Stack #54: branch feat/multi-view-full-reports, PR #53
