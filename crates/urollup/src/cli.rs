@@ -25,7 +25,8 @@ use urollup_core::ledger::capacity::{
 };
 use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::query::{
-    GroupBy, QueryMetadata, QuerySource, ResolvedTimeZone, TimeWindow, daily, report, sessions,
+    GroupBy, LastDays, QueryMetadata, QuerySource, ReportOptions, ReportView, ResolvedTimeZone,
+    TimeWindow, daily_with_last, report, report_with_options, sessions,
 };
 use urollup_core::selection::{
     Agent, CurrentEnvironment, Scope, SelectionError, SelectionQuery, SessionIndex,
@@ -147,9 +148,9 @@ enum Command {
     /// Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
     Report(ReportArgs),
     /// Calendar rollup by day (default: --all)
-    Daily(SelectionArgs),
+    Daily(DailyArgs),
     /// One row per session (default: --all)
-    Sessions(SelectionArgs),
+    Sessions(SessionsArgs),
 }
 
 impl Command {
@@ -164,7 +165,8 @@ impl Command {
     fn args(&self) -> &SelectionArgs {
         match self {
             Self::Report(args) => &args.selection,
-            Self::Daily(args) | Self::Sessions(args) => args,
+            Self::Daily(args) => &args.selection,
+            Self::Sessions(args) => &args.selection,
         }
     }
 
@@ -192,9 +194,9 @@ struct SelectionArgs {
     #[arg(long, value_enum, value_name = "SCOPE")]
     scope: Option<ScopeArg>,
 
-    /// Output as a terminal table or JSON document
-    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
-    format: OutputFormat,
+    /// Output formatting and visual presentation controls
+    #[command(flatten)]
+    output: OutputArgs,
 
     /// IANA timezone for calendar grouping; defaults to the system timezone
     #[arg(long, value_name = "ZONE")]
@@ -233,13 +235,32 @@ struct SelectionArgs {
 }
 
 #[derive(Clone, Debug, Default, Args)]
+struct OutputArgs {
+    /// Output format: table, text, markdown (md), json, jsonl or yaml
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    format: OutputFormat,
+
+    /// Width of proportional share bars in human output (default: 10 for text, 0 for table; 0 hides bars)
+    #[arg(long, value_name = "N")]
+    bar_size: Option<usize>,
+
+    /// Use narrow compact columns for small terminals (human formats only)
+    #[arg(long)]
+    compact: bool,
+
+    /// Omit monetary cost amounts while keeping pricing coverage counts
+    #[arg(long)]
+    no_cost: bool,
+}
+
+#[derive(Clone, Debug, Default, Args)]
 struct PricingArgs {
     /// Exit with status 3 if any counted request or token lacks a matching list-price rate
     #[arg(long)]
     require_priced: bool,
 }
 
-/// `report` arguments: the shared selection plus the breakdowns only `report` prints.
+/// `report` arguments: the shared selection plus multi-view sections and breakdowns.
 ///
 /// `daily` and `sessions` do not take `--group-by`, so clap rejects it there as a usage
 /// error instead of accepting a flag the rollups would ignore. Joint calendar and
@@ -251,10 +272,89 @@ struct ReportArgs {
 
     /// One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension
     // Help lists options by display order, then by long name. Clap numbers the flattened
-    // selection from 0, so 9 is `--source`'s slot: `--group-by` follows `--timezone`,
+    // selection from 0, so 12 is `--source`'s slot: `--group-by` follows `--timezone`,
     // `--agent`, `--since`, and `--until` and precedes `--source`.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 9)]
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 12)]
     group_by: Vec<GroupByArg>,
+
+    /// Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents)
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "VIEW")]
+    view: Vec<ReportViewArg>,
+
+    /// Shorthand for `--view full` (summary, breakdowns, recent daily, and per-agent sections)
+    #[arg(long, conflicts_with = "view")]
+    full: bool,
+
+    /// Limit embedded `daily` sections to the trailing N active dates, or `all` (default: 14 under `--full` when no time window is set)
+    #[arg(long, value_name = "N|all")]
+    last: Option<LastDaysArg>,
+
+    /// Show only the top N rows per breakdown or sessions table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
+    #[arg(long, value_name = "N")]
+    top: Option<NonZeroUsize>,
+}
+
+/// `daily` arguments: the shared selection plus trailing-day limiting.
+#[derive(Clone, Debug, Default, Args)]
+struct DailyArgs {
+    #[command(flatten)]
+    selection: SelectionArgs,
+
+    /// Keep only the trailing N active dates in the report timezone, or `all`
+    #[arg(long, value_name = "N|all")]
+    last: Option<LastDaysArg>,
+}
+
+/// `sessions` arguments: the shared selection plus top-N row limiting.
+#[derive(Clone, Debug, Default, Args)]
+struct SessionsArgs {
+    #[command(flatten)]
+    selection: SelectionArgs,
+
+    /// Show only the top N sessions by token usage (rolling remaining rows into an other row); JSON/JSONL/YAML stay complete
+    #[arg(long, value_name = "N")]
+    top: Option<NonZeroUsize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ReportViewArg {
+    Summary,
+    Breakdowns,
+    Daily,
+    Agents,
+    Sessions,
+    Full,
+}
+
+impl From<ReportViewArg> for ReportView {
+    fn from(value: ReportViewArg) -> Self {
+        match value {
+            ReportViewArg::Summary => Self::Summary,
+            ReportViewArg::Breakdowns => Self::Breakdowns,
+            ReportViewArg::Daily => Self::Daily,
+            ReportViewArg::Agents => Self::Agents,
+            ReportViewArg::Sessions => Self::Sessions,
+            ReportViewArg::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LastDaysArg(LastDays);
+
+impl std::str::FromStr for LastDaysArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("all") {
+            return Ok(Self(LastDays::All));
+        }
+        let count = trimmed.parse::<NonZeroUsize>().map_err(|_| {
+            format!("invalid --last value {raw:?}: expected a positive integer or 'all'")
+        })?;
+        Ok(Self(LastDays::Count(count)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -294,11 +394,25 @@ impl From<ScopeArg> for Scope {
 enum OutputFormat {
     #[default]
     Table,
+    Text,
+    #[value(alias = "md")]
+    Markdown,
     Json,
+    Jsonl,
+    Yaml,
+}
+
+impl OutputFormat {
+    /// Whether this format is structured or document markup that must remain strictly
+    /// ANSI-free and suppress interactive progress.
+    const fn is_plain_only(self) -> bool {
+        matches!(self, Self::Markdown | Self::Json | Self::Jsonl | Self::Yaml)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum GroupByArg {
+    Agent,
     Project,
     Account,
     Model,
@@ -308,6 +422,7 @@ enum GroupByArg {
 impl From<GroupByArg> for GroupBy {
     fn from(value: GroupByArg) -> Self {
         match value {
+            GroupByArg::Agent => Self::Agent,
             GroupByArg::Project => Self::Project,
             GroupByArg::Account => Self::Account,
             GroupByArg::Model => Self::Model,
@@ -373,7 +488,7 @@ where
             return Exit::Usage;
         }
     };
-    let machine = cli.command.args().format == OutputFormat::Json;
+    let machine = cli.command.args().output.format.is_plain_only();
     let stdout_color = ColorContext { when: cli.color, machine, environment: color_environment }
         .enabled(terminals.stdout_is_terminal);
     let stderr_color = ColorContext { when: cli.color, machine, environment: color_environment }
@@ -1380,6 +1495,36 @@ struct CommandOutput {
 
 fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandOutput, Failure> {
     let args = command.args();
+    let bar_size = args.output.bar_size.unwrap_or(if args.output.format == OutputFormat::Text {
+        crate::render::DEFAULT_TEXT_BAR_SIZE
+    } else {
+        0
+    });
+    if bar_size > crate::render::MAX_BAR_SIZE {
+        return Err(Failure::usage(format!(
+            "--bar-size must be at most {}, not {bar_size}",
+            crate::render::MAX_BAR_SIZE
+        )));
+    }
+    if let Command::Report(report_args) = command
+        && report_args.last.is_some()
+    {
+        let has_daily_view = report_args.full
+            || report_args.view.iter().any(|view| {
+                matches!(view, ReportViewArg::Daily | ReportViewArg::Agents | ReportViewArg::Full)
+            });
+        if !has_daily_view {
+            return Err(Failure::usage(
+                "--last on `report` requires `--full` or `--view` including `daily` or `agents`",
+            ));
+        }
+    }
+    let render_options = crate::render::RenderOptions {
+        color,
+        bar_size,
+        compact: args.output.compact,
+        no_cost: args.output.no_cost,
+    };
     let timezone = ResolvedTimeZone::resolve(args.timezone.as_deref())
         .map_err(|error| Failure::usage(error.to_string()))?;
     let window = TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), &timezone)
@@ -1448,33 +1593,131 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
 
     let (mut output, pricing) = match command {
         Command::Report(report_args) => {
-            let groups = report_args.group_by.iter().copied().map(GroupBy::from).collect();
-            let document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
-                .map_err(|error| Failure::runtime(error.to_string()))?;
-            let text = match args.format {
-                OutputFormat::Table => crate::render::report(&document, color),
-                OutputFormat::Json => serde_json::to_string_pretty(&document)
+            let groups: BTreeSet<GroupBy> =
+                report_args.group_by.iter().copied().map(GroupBy::from).collect();
+            let mut views: BTreeSet<ReportView> =
+                report_args.view.iter().copied().map(ReportView::from).collect();
+            if report_args.full {
+                views.insert(ReportView::Full);
+            }
+            let document = if views.is_empty() && report_args.last.is_none() {
+                report(&sources, &corpus.index, &selected, all, metadata, &groups)
+            } else {
+                let options =
+                    ReportOptions { groups, views, last_days: report_args.last.map(|arg| arg.0) };
+                report_with_options(
+                    &sources,
+                    &corpus.index,
+                    &selected,
+                    all,
+                    metadata,
+                    &timezone,
+                    &options,
+                )
+            }
+            .map_err(|error| Failure::runtime(error.to_string()))?;
+            let text = match args.output.format {
+                OutputFormat::Table | OutputFormat::Text => {
+                    crate::render::report(&document, render_options, report_args.top)
+                }
+                OutputFormat::Markdown => {
+                    crate::render::report_markdown(&document, report_args.top, args.output.no_cost)
+                }
+                OutputFormat::Json => if args.output.no_cost {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::render::strip_known_amounts_json(&mut value);
+                    serde_json::to_string_pretty(&value)
+                } else {
+                    serde_json::to_string_pretty(&document)
+                }
+                .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => crate::render::report_jsonl(&document, args.output.no_cost)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Yaml => {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    if args.output.no_cost {
+                        crate::render::strip_known_amounts_json(&mut value);
+                    }
+                    crate::yaml::value_to_yaml(&value)
+                }
             };
             (text, document.pricing)
         }
-        Command::Daily(_) => {
-            let document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
-                .map_err(|error| Failure::runtime(error.to_string()))?;
-            let text = match args.format {
-                OutputFormat::Table => crate::render::daily(&document, color),
-                OutputFormat::Json => serde_json::to_string_pretty(&document)
+        Command::Daily(daily_args) => {
+            let document = daily_with_last(
+                &sources,
+                &corpus.index,
+                &selected,
+                all,
+                metadata,
+                &timezone,
+                daily_args.last.map(|arg| arg.0),
+            )
+            .map_err(|error| Failure::runtime(error.to_string()))?;
+            let text = match args.output.format {
+                OutputFormat::Table | OutputFormat::Text => {
+                    crate::render::daily(&document, render_options)
+                }
+                OutputFormat::Markdown => {
+                    crate::render::daily_markdown(&document, args.output.no_cost)
+                }
+                OutputFormat::Json => if args.output.no_cost {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::render::strip_known_amounts_json(&mut value);
+                    serde_json::to_string_pretty(&value)
+                } else {
+                    serde_json::to_string_pretty(&document)
+                }
+                .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => crate::render::daily_jsonl(&document, args.output.no_cost)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Yaml => {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    if args.output.no_cost {
+                        crate::render::strip_known_amounts_json(&mut value);
+                    }
+                    crate::yaml::value_to_yaml(&value)
+                }
             };
             (text, document.pricing)
         }
-        Command::Sessions(_) => {
+        Command::Sessions(sessions_args) => {
             let document = sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
-            let text = match args.format {
-                OutputFormat::Table => crate::render::sessions(&document, color),
-                OutputFormat::Json => serde_json::to_string_pretty(&document)
-                    .map_err(|error| Failure::runtime(error.to_string()))?,
+            let text = match args.output.format {
+                OutputFormat::Table | OutputFormat::Text => {
+                    crate::render::sessions(&document, render_options, sessions_args.top)
+                }
+                OutputFormat::Markdown => crate::render::sessions_markdown(
+                    &document,
+                    sessions_args.top,
+                    args.output.no_cost,
+                ),
+                OutputFormat::Json => if args.output.no_cost {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::render::strip_known_amounts_json(&mut value);
+                    serde_json::to_string_pretty(&value)
+                } else {
+                    serde_json::to_string_pretty(&document)
+                }
+                .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => {
+                    crate::render::sessions_jsonl(&document, args.output.no_cost)
+                        .map_err(|error| Failure::runtime(error.to_string()))?
+                }
+                OutputFormat::Yaml => {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    if args.output.no_cost {
+                        crate::render::strip_known_amounts_json(&mut value);
+                    }
+                    crate::yaml::value_to_yaml(&value)
+                }
             };
             (text, document.pricing)
         }
@@ -1557,6 +1800,12 @@ fn color_value(value: &OsStr) -> Option<ColorWhen> {
     }
 }
 
+fn is_plain_only_format_token(value: &OsStr) -> bool {
+    value.to_str().is_some_and(|text| {
+        matches!(text.to_ascii_lowercase().as_str(), "json" | "jsonl" | "yaml" | "markdown" | "md")
+    })
+}
+
 fn machine_format_requested(args: &[OsString]) -> bool {
     let mut arguments = args.iter().skip(1);
     while let Some(argument) = arguments.next() {
@@ -1564,10 +1813,10 @@ fn machine_format_requested(args: &[OsString]) -> bool {
             break;
         }
         if argument == "--format" {
-            return arguments.next().is_some_and(|value| value == "json");
+            return arguments.next().is_some_and(|value| is_plain_only_format_token(value));
         }
-        if argument.to_str().and_then(|value| value.strip_prefix("--format=")) == Some("json") {
-            return true;
+        if let Some(value) = argument.to_str().and_then(|value| value.strip_prefix("--format=")) {
+            return is_plain_only_format_token(OsStr::new(value));
         }
     }
     false
@@ -1936,17 +2185,23 @@ mod tests {
             "--no-default-sources",
         ])
         .expect("selection flags parse");
-        let Command::Report(ReportArgs { selection, group_by }) = cli.command else {
+        let Command::Report(ReportArgs { selection, group_by, top, view, full, last }) =
+            cli.command
+        else {
             panic!("expected report command");
         };
         assert!(group_by.is_empty());
+        assert!(top.is_none());
+        assert!(view.is_empty());
+        assert!(!full);
+        assert!(last.is_none());
         assert!(selection.current);
         assert_eq!(selection.sessions, ["native-one", "thr-two"]);
         assert!(selection.all);
         assert_eq!(selection.scope, Some(ScopeArg::Descendants));
         assert_eq!(selection.sources, [PathBuf::from("logs")]);
         assert!(selection.no_default_sources);
-        assert_eq!(selection.format, OutputFormat::Table);
+        assert_eq!(selection.output.format, OutputFormat::Table);
     }
 
     #[test]
@@ -1992,7 +2247,58 @@ mod tests {
                 "{command}: {}",
                 outcome.stderr
             );
+            for flag in ["--full", "--view"] {
+                let extra = if flag == "--view" {
+                    invoke(&[command, "--all", "--no-default-sources", flag, "summary"])
+                } else {
+                    invoke(&[command, "--all", "--no-default-sources", flag])
+                };
+                assert_eq!(extra.exit, Exit::Usage, "{command} {flag}: {}", extra.stdout);
+            }
         }
+        // `daily` rejects `--top`, while `sessions` accepts positive `--top` and rejects `--last`.
+        let daily_top =
+            invoke(&["daily", "--all", "--no-default-sources", "--timezone", "UTC", "--top", "5"]);
+        assert_eq!(daily_top.exit, Exit::Usage);
+        assert!(daily_top.stderr.starts_with("error: unexpected argument '--top' found"));
+
+        let sessions_last = invoke(&[
+            "sessions",
+            "--all",
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+            "--last",
+            "5",
+        ]);
+        assert_eq!(sessions_last.exit, Exit::Usage);
+        assert!(sessions_last.stderr.starts_with("error: unexpected argument '--last' found"));
+
+        let sessions_top = invoke(&[
+            "sessions",
+            "--all",
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+            "--top",
+            "5",
+        ]);
+        assert_eq!(sessions_top.exit, Exit::Success);
+        let sessions_zero_top =
+            invoke(&["sessions", "--all", "--no-default-sources", "--top", "0"]);
+        assert_eq!(sessions_zero_top.exit, Exit::Usage);
+        // `report` accepts `--group-by agent` and positive `--top`, and rejects `--top 0`.
+        let parsed =
+            Cli::try_parse_from(["urollup", "report", "--group-by", "agent", "--top", "3"])
+                .expect("agent group and positive top parse");
+        let Command::Report(ReportArgs { group_by, top, .. }) = parsed.command else {
+            panic!("expected report command");
+        };
+        assert_eq!(group_by, vec![super::GroupByArg::Agent]);
+        assert_eq!(top, NonZeroUsize::new(3));
+
+        let zero_top = invoke(&["report", "--all", "--no-default-sources", "--top", "0"]);
+        assert_eq!(zero_top.exit, Exit::Usage);
     }
 
     #[test]

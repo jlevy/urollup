@@ -1766,9 +1766,9 @@ fn ambiguous_messages(corpus: &Corpus, owners: &Owners) -> HashSet<Digest> {
 
 /// Builds the transcripts' observations and threads, reconciles them and commits the
 /// ledger, each phase under its admission checkpoint.
-/// Newest tested Claude Code version for format-drift warnings (`uro-4z5o`).
-const NEWEST_TESTED_CLAUDE_VERSION: (u64, u64, u64) = (2, 1, 270);
-const NEWEST_TESTED_CLAUDE_LABEL: &str = "2.1.270";
+/// Newest tested Claude Code version for format-drift warnings (`uro-4z5o`, `uro-83sv`).
+const NEWEST_TESTED_CLAUDE_VERSION: (u64, u64, u64) = (2, 1, 335);
+const NEWEST_TESTED_CLAUDE_LABEL: &str = "2.1.335";
 
 fn normalize(
     corpus: Corpus,

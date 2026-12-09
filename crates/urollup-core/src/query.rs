@@ -5,7 +5,8 @@
 //! records. Presentation code can serialize or tabulate them without reimplementing
 //! accounting rules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -20,7 +21,11 @@ use crate::selection::{Agent, Scope};
 
 mod aggregate;
 
-pub use aggregate::{daily, report, sessions};
+pub use aggregate::{daily, daily_with_last, report, report_with_options, sessions};
+
+/// Default number of trailing active days shown in an embedded `daily` section for `--full`
+/// when neither `--last` nor `--since`/`--until` is specified.
+pub const DEFAULT_FULL_LAST_DAYS: usize = 14;
 
 /// The JSON schema version of alpha report renderings.
 pub const REPORT_SCHEMA_VERSION: u8 = 2;
@@ -66,6 +71,12 @@ impl ResolvedTimeZone {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_posix(spec: &str) -> Self {
+        let zone = TimeZone::posix(spec).expect("valid POSIX TZ string");
+        Self { zone, name: spec.to_owned() }
+    }
 }
 
 fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
@@ -100,9 +111,99 @@ fn resolve_tz_env(raw: &std::ffi::OsStr) -> Result<TimeZone, QueryError> {
     Err(QueryError::InvalidTimeZone { name: text.to_owned(), source })
 }
 
+/// A selectable section of a multi-view `report` query (`--view` / `--full`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ReportView {
+    /// Headline totals, list-price estimate, cache coverage, completeness, and request sizes.
+    Summary,
+    /// Dimension breakdowns (`--group-by`).
+    Breakdowns,
+    /// Daily calendar rollup over the same ingested corpus.
+    Daily,
+    /// Per-agent sections containing totals, breakdowns, sizes, and recent daily activity.
+    Agents,
+    /// Session inventory over the same ingested corpus.
+    Sessions,
+    /// Composite shorthand expanding to `summary`, `breakdowns`, `daily`, and `agents`.
+    Full,
+}
+
+impl ReportView {
+    /// The stable output token.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Breakdowns => "breakdowns",
+            Self::Daily => "daily",
+            Self::Agents => "agents",
+            Self::Sessions => "sessions",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Trailing calendar-day selection for `--last <N|all>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LastDays {
+    /// Keep at most the trailing `N` active dates in the report timezone.
+    Count(NonZeroUsize),
+    /// Keep every matching date in the window.
+    All,
+}
+
+/// Options controlling which sections and breakdowns a multi-view `report` query produces.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReportOptions {
+    /// Dimension breakdowns to compute; empty means every milestone 0.1 dimension.
+    pub groups: BTreeSet<GroupBy>,
+    /// Requested views. Empty means the default `report` layout (`summary` + `breakdowns`).
+    pub views: BTreeSet<ReportView>,
+    /// Optional trailing-day limit for embedded `daily` sections.
+    pub last_days: Option<LastDays>,
+}
+
+impl ReportOptions {
+    /// Expands requested views into the concrete set of sections to render.
+    pub fn effective_views(&self) -> BTreeSet<ReportView> {
+        if self.views.is_empty() {
+            return BTreeSet::from([ReportView::Summary, ReportView::Breakdowns]);
+        }
+        let mut expanded = BTreeSet::new();
+        for &view in &self.views {
+            if view == ReportView::Full {
+                expanded.insert(ReportView::Summary);
+                expanded.insert(ReportView::Breakdowns);
+                expanded.insert(ReportView::Daily);
+                expanded.insert(ReportView::Agents);
+            } else {
+                expanded.insert(view);
+            }
+        }
+        expanded
+    }
+
+    /// Resolves the trailing-day cap for embedded `daily` sections given whether an explicit
+    /// time window (`--since`/`--until`) is active.
+    pub fn effective_daily_limit(&self, window_active: bool) -> Option<usize> {
+        match self.last_days {
+            Some(LastDays::All) => None,
+            Some(LastDays::Count(count)) => Some(count.get()),
+            None => {
+                if self.views.contains(&ReportView::Full) && !window_active {
+                    Some(DEFAULT_FULL_LAST_DAYS)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// A report grouping supported in milestone 0.1.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum GroupBy {
+    /// Coding agent (`claude`, `codex`, `antigravity`).
+    Agent,
     /// Logical project from the owning thread.
     Project,
     /// Stable account attribution.
@@ -117,6 +218,7 @@ impl GroupBy {
     /// The stable output token.
     pub const fn token(self) -> &'static str {
         match self {
+            Self::Agent => "agent",
             Self::Project => "project",
             Self::Account => "account",
             Self::Model => "model",
@@ -571,6 +673,47 @@ pub struct SizeSummary {
     pub max: Option<u64>,
 }
 
+/// Embedded daily calendar section inside a multi-view `report`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct DailySection {
+    /// Total daily rows across the selected window before `--last` slicing.
+    pub total_days: usize,
+    /// Number of rows included in `rows`.
+    pub shown_days: usize,
+    /// Calendar rows in ascending date order, with any unknown bucket last.
+    pub rows: Vec<DailyRow>,
+}
+
+/// Per-agent report section embedded in a multi-view `report` (`--view agents` / `--full`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AgentReportSection {
+    /// Coding agent token (`claude`, `codex`, `antigravity`).
+    pub agent: String,
+    /// Coverage counters scoped to this agent.
+    pub coverage: CoverageSummary,
+    /// List-price cost estimate and pricing coverage scoped to this agent.
+    pub pricing: PricingSummary,
+    /// Cache-request coverage and volume metrics scoped to this agent.
+    pub cache: CacheSummary,
+    /// Agent-scoped diagnostics in stable code order.
+    pub diagnostics: Vec<DiagnosticSummary>,
+    /// Counted and non-additive totals for this agent.
+    pub totals: AggregateTotals,
+    /// Agent-scoped dimension breakdowns.
+    pub breakdowns: BTreeMap<String, Vec<GroupRow>>,
+    /// Exact request input-size summary for this agent.
+    pub sizes: SizeSummary,
+    /// Embedded recent daily calendar rows for this agent.
+    pub daily: DailySection,
+}
+
+/// Embedded session inventory section inside a multi-view `report` (`--view sessions`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct SessionsSection {
+    /// Session rows in canonical `sessions` order.
+    pub rows: Vec<SessionRow>,
+}
+
 /// Complete `report` command result.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ReportDocument {
@@ -592,6 +735,18 @@ pub struct ReportDocument {
     pub breakdowns: BTreeMap<String, Vec<GroupRow>>,
     /// Exact request input-size summary.
     pub sizes: SizeSummary,
+    /// Expanded view tokens when non-default views were requested (`--view` / `--full`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<String>,
+    /// Embedded daily calendar section when `daily` or `full` was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily: Option<DailySection>,
+    /// Embedded per-agent sections when `agents` or `full` was requested.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<AgentReportSection>,
+    /// Embedded session inventory when `sessions` was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<SessionsSection>,
 }
 
 /// One calendar row from `daily`.

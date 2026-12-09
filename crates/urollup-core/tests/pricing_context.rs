@@ -657,13 +657,22 @@ fn golden_repricing_conserves_exact_decimal_cost_across_report_daily_and_session
 #[test]
 fn unlisted_models_remain_unpriced_with_no_matching_rate_reason() {
     use std::collections::BTreeSet;
-    use std::path::Path;
     use urollup_core::query::{QueryMetadata, QuerySource, ResolvedTimeZone, report};
     use urollup_core::selection::{Agent, Scope, SessionIndex};
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/antigravity/planner-and-checkpoint");
-    let ingested = urollup_core::adapters::antigravity::ingest_root(&root).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let logs =
+        root.path().join("brain/00000000-0000-4000-8000-00a100000099/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript.jsonl"),
+        concat!(
+            r#"{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-15T10:00:05Z","model":"unlisted-future-model-99","input_tokens":1200,"cache_read_tokens":8000,"output_tokens":300}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let ingested = urollup_core::adapters::antigravity::ingest_root(root.path()).unwrap();
     let mut index = SessionIndex::default();
     index.add(Agent::Antigravity, &ingested).unwrap();
     let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
@@ -677,7 +686,7 @@ fn unlisted_models_remain_unpriced_with_no_matching_rate_reason() {
         &BTreeSet::new(),
     )
     .unwrap();
-    assert!(rep.pricing.has_unpriced(), "synthetic gemini-4-neon-high must stay unpriced");
-    assert!(rep.pricing.unpriced_reasons.contains_key("no-matching-rate"));
+    assert!(rep.pricing.has_unpriced(), "unlisted synthetic model must stay unpriced");
+    assert_eq!(rep.pricing.unpriced_reasons.get("no-matching-rate"), Some(&1));
     assert!(rep.pricing.known_amounts.is_empty(), "unpriced models must not appear as $0");
 }

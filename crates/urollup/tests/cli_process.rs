@@ -790,3 +790,458 @@ fn agent_and_time_window_flags_filter_and_validate() {
         String::from_utf8_lossy(&excluded.stderr)
     );
 }
+
+#[test]
+fn yaml_jsonl_and_markdown_formats_work_across_commands_and_suppress_color() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../urollup-core/tests/fixtures/claude-project/block-record-selection");
+    let source = fixture.to_str().expect("utf-8 path");
+
+    for command in ["report", "daily", "sessions"] {
+        for format in ["yaml", "jsonl", "markdown", "md"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_urollup"))
+                .args([
+                    command,
+                    "--all",
+                    "--source",
+                    source,
+                    "--no-default-sources",
+                    "--format",
+                    format,
+                    "--color",
+                    "always",
+                    "--timezone",
+                    "UTC",
+                ])
+                .env("FORCE_COLOR", "1")
+                .output()
+                .expect("urollup runs");
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{command} --format {format} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+            assert!(
+                !stdout.contains('\u{1b}'),
+                "{command} --format {format} must never emit ANSI escapes"
+            );
+            match format {
+                "yaml" => {
+                    assert!(stdout.contains("schema_version: 2\n"), "{stdout}");
+                    assert!(stdout.contains("pricing:\n"), "{stdout}");
+                    assert!(stdout.contains("coverage:\n"), "{stdout}");
+                }
+                "jsonl" => {
+                    let lines: Vec<serde_json::Value> = stdout
+                        .lines()
+                        .map(|line| {
+                            serde_json::from_str(line)
+                                .unwrap_or_else(|e| panic!("invalid jsonl line: {e}\n{line}"))
+                        })
+                        .collect();
+                    assert!(!lines.is_empty());
+                    assert_eq!(lines[0]["record"], "summary");
+                    assert_eq!(lines[0]["schema_version"], 2);
+                }
+                "markdown" | "md" => {
+                    assert!(stdout.starts_with(&format!("# urollup {command}\n")), "{stdout}");
+                    assert!(stdout.contains("| ---"), "{stdout}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn visual_text_color_bars_compact_and_no_cost_work_end_to_end() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../urollup-core/tests/fixtures/claude-project/block-record-selection");
+    let source = fixture.to_str().expect("utf-8 path");
+
+    // `--format text` defaults to 10-cell share bars, emits ANSI under `--color always`, and
+    // stays plain under `--color never`.
+    let text_plain = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--color",
+            "never",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(text_plain.status.code(), Some(0));
+    let plain_out = String::from_utf8(text_plain.stdout).unwrap();
+    assert!(plain_out.contains("BAR"), "{plain_out}");
+    assert!(plain_out.contains("SHARE"), "{plain_out}");
+    assert!(plain_out.contains("██████████"), "{plain_out}");
+    assert!(!plain_out.contains('\u{1b}'));
+
+    let text_color = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--color",
+            "always",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(text_color.status.code(), Some(0));
+    let color_out = String::from_utf8(text_color.stdout).unwrap();
+    assert!(color_out.contains('\u{1b}'));
+
+    // `--bar-size 0` hides bars even on `--format text`, and `--compact --no-cost` works cleanly.
+    let compact = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--bar-size",
+            "0",
+            "--compact",
+            "--no-cost",
+            "--color",
+            "never",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(compact.status.code(), Some(0));
+    let compact_out = String::from_utf8(compact.stdout).unwrap();
+    assert!(!compact_out.contains("BAR"), "{compact_out}");
+    assert!(!compact_out.contains("Estimate  "), "{compact_out}");
+    assert!(compact_out.contains("Coverage  "), "{compact_out}");
+
+    // Piped `--format text` defaults to plain; `FORCE_COLOR=1` enables ANSI; `NO_COLOR=1` disables it.
+    let text_forced = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .env("FORCE_COLOR", "1")
+        .env_remove("NO_COLOR")
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(text_forced.status.code(), Some(0));
+    assert!(String::from_utf8(text_forced.stdout).unwrap().contains('\u{1b}'));
+
+    let text_no_color = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .env("NO_COLOR", "1")
+        .env("FORCE_COLOR", "1")
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "text",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(text_no_color.status.code(), Some(0));
+    assert!(!String::from_utf8(text_no_color.stdout).unwrap().contains('\u{1b}'));
+
+    // `--no-cost` omits `known_amounts` from JSON, JSONL, and YAML while preserving pricing coverage counts,
+    // and omits the COST column and Estimate line from Markdown.
+    let json_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "json",
+            "--no-cost",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(json_no_cost.status.code(), Some(0));
+    let json_val: serde_json::Value = serde_json::from_slice(&json_no_cost.stdout).unwrap();
+    assert!(json_val["pricing"].get("known_amounts").is_none());
+    assert!(json_val["pricing"]["priced_tokens"].as_u64().unwrap_or(0) > 0);
+    assert!(!String::from_utf8_lossy(&json_no_cost.stdout).contains("\"known_amounts\""));
+
+    let yaml_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "yaml",
+            "--no-cost",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(yaml_no_cost.status.code(), Some(0));
+    let yaml_no_cost_out = String::from_utf8(yaml_no_cost.stdout).unwrap();
+    assert!(!yaml_no_cost_out.contains("known_amounts"));
+    assert!(yaml_no_cost_out.contains("priced_tokens:"));
+
+    let ndjson_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "jsonl",
+            "--no-cost",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(ndjson_no_cost.status.code(), Some(0));
+    assert!(!String::from_utf8(ndjson_no_cost.stdout).unwrap().contains("known_amounts"));
+
+    let md_no_cost = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            source,
+            "--no-default-sources",
+            "--format",
+            "md",
+            "--no-cost",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(md_no_cost.status.code(), Some(0));
+    let md_no_cost_out = String::from_utf8(md_no_cost.stdout).unwrap();
+    assert!(!md_no_cost_out.contains("| COST |"));
+    assert!(!md_no_cost_out.contains("**Estimate:**"));
+    assert!(md_no_cost_out.contains("**Coverage:**"));
+
+    // `--no-cost` still enforces `--require-priced` (exit 3 on unpriced data).
+    let unpriced_fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../urollup-core/tests/fixtures/antigravity/planner-and-checkpoint"
+    );
+    let req_priced = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            unpriced_fixture,
+            "--no-default-sources",
+            "--no-cost",
+            "--require-priced",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(req_priced.status.code(), Some(3));
+
+    // Oversized `--bar-size` exits 2 immediately without needing valid session selection.
+    let bad_bar = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--no-default-sources", "--bar-size", "9999"])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(bad_bar.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_bar.stderr).contains("--bar-size"));
+}
+
+#[test]
+fn multi_view_full_report_and_last_and_sessions_top_work_end_to_end() {
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../urollup-core/tests/fixtures");
+    let claude = fixtures.join("claude-project/advisor-iterations");
+    let codex = fixtures.join("codex-rollout/token-usage-records");
+    let antigravity = fixtures.join("antigravity/planner-and-checkpoint");
+    let base_sources = [
+        "--source",
+        claude.to_str().unwrap(),
+        "--source",
+        codex.to_str().unwrap(),
+        "--source",
+        antigravity.to_str().unwrap(),
+        "--no-default-sources",
+        "--timezone",
+        "UTC",
+    ];
+
+    // Single-command `--full --format text` produces combined totals, breakdowns, daily,
+    // and per-agent sections for all three agents with share bars.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--full", "--format", "text", "--color", "never"])
+        .args(base_sources);
+    let text_full = cmd.output().expect("urollup runs");
+    assert_eq!(text_full.status.code(), Some(0));
+    let text_out = String::from_utf8(text_full.stdout).unwrap();
+    assert!(text_out.contains("Views summary,breakdowns,daily,agents"), "{text_out}");
+    assert!(text_out.contains("AGENT BREAKDOWN"), "{text_out}");
+    assert!(text_out.contains("DAILY"), "{text_out}");
+    assert!(text_out.contains("AGENT: CLAUDE"), "{text_out}");
+    assert!(text_out.contains("AGENT: CODEX"), "{text_out}");
+    assert!(text_out.contains("AGENT: ANTIGRAVITY"), "{text_out}");
+    assert!(text_out.contains("BAR"), "{text_out}");
+    assert!(text_out.contains('█'), "{text_out}");
+
+    // `--full --format json` carries views, daily, and 3 agents whose tokens conserve totals.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--full", "--format", "json"]).args(base_sources);
+    let json_full = cmd.output().expect("urollup runs");
+    assert_eq!(json_full.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&json_full.stdout).unwrap();
+    assert_eq!(doc["views"], serde_json::json!(["summary", "breakdowns", "daily", "agents"]));
+    assert!(doc["daily"]["rows"].as_array().is_some_and(|rows| !rows.is_empty()));
+    let agents = doc["agents"].as_array().expect("agents array");
+    assert_eq!(agents.len(), 3);
+    let sum_agent_tokens: u64 =
+        agents.iter().map(|a| a["totals"]["tokens"]["total"].as_u64().unwrap_or(0)).sum();
+    assert_eq!(sum_agent_tokens, doc["totals"]["tokens"]["total"].as_u64().unwrap_or(0));
+
+    // `--full --format yaml` emits valid YAML including all three agent sections.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--full", "--format", "yaml"]).args(base_sources);
+    let yaml_full = cmd.output().expect("urollup runs");
+    assert_eq!(yaml_full.status.code(), Some(0));
+    let yaml_out = String::from_utf8(yaml_full.stdout).unwrap();
+    assert!(yaml_out.contains("views:\n"), "{yaml_out}");
+    assert!(yaml_out.contains("agents:\n"), "{yaml_out}");
+    assert!(yaml_out.contains("agent: claude"), "{yaml_out}");
+    assert!(yaml_out.contains("agent: codex"), "{yaml_out}");
+    assert!(yaml_out.contains("agent: antigravity"), "{yaml_out}");
+
+    // `--full --format markdown` produces hierarchical Markdown with `## Agent:` sections.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--full", "--format", "md"]).args(base_sources);
+    let md_full = cmd.output().expect("urollup runs");
+    assert_eq!(md_full.status.code(), Some(0));
+    let md_out = String::from_utf8(md_full.stdout).unwrap();
+    assert!(md_out.contains("## Agent: Claude"), "{md_out}");
+    assert!(md_out.contains("## Agent: Codex"), "{md_out}");
+    assert!(md_out.contains("## Agent: Antigravity"), "{md_out}");
+    assert!(!md_out.contains('\u{1b}'));
+
+    // `--view full,sessions --format jsonl` emits every record kind as valid compact JSON.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--view", "full,sessions", "--format", "jsonl"])
+        .args(base_sources);
+    let stream_full = cmd.output().expect("urollup runs");
+    assert_eq!(stream_full.status.code(), Some(0));
+    let stream_out = String::from_utf8(stream_full.stdout).unwrap();
+    let records: Vec<serde_json::Value> = stream_out
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid JSONL line"))
+        .collect();
+    for expected_kind in [
+        "summary",
+        "breakdown",
+        "daily",
+        "agent_summary",
+        "agent_breakdown",
+        "agent_daily",
+        "session",
+    ] {
+        assert!(
+            records.iter().any(|rec| rec["record"] == expected_kind),
+            "missing record kind {expected_kind}"
+        );
+    }
+
+    // `daily --last 1` and `sessions --top 1` work end to end.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["daily", "--all", "--last", "1", "--format", "json"]).args(base_sources);
+    let daily_last = cmd.output().expect("urollup runs");
+    assert_eq!(daily_last.status.code(), Some(0));
+    let daily_val: serde_json::Value = serde_json::from_slice(&daily_last.stdout).unwrap();
+    assert_eq!(daily_val["rows"].as_array().unwrap().len(), 1);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["sessions", "--all", "--top", "1", "--color", "never"]).args(base_sources);
+    let sessions_top = cmd.output().expect("urollup runs");
+    assert_eq!(sessions_top.status.code(), Some(0));
+    let sessions_out = String::from_utf8(sessions_top.stdout).unwrap();
+    assert!(sessions_out.contains("other ("), "{sessions_out}");
+
+    // `--full` conflicts with `--view` -> exit 2; `--last 0` -> exit 2.
+    let conflict = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--full", "--view", "summary", "--no-default-sources"])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let bad_last = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["daily", "--all", "--last", "0", "--no-default-sources"])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(bad_last.status.code(), Some(2));
+
+    // `report --last <N>` without a daily-bearing view exits 2 immediately (no silent ignore).
+    let report_last_no_daily = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--last", "7", "--no-default-sources"])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(report_last_no_daily.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&report_last_no_daily.stderr).contains("--last"));
+
+    // `--view agents` alone renders only agent sections (no top-level TOTALS).
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--view", "agents", "--color", "never"]).args(base_sources);
+    let agents_only = cmd.output().expect("urollup runs");
+    assert_eq!(agents_only.status.code(), Some(0));
+    let agents_only_out = String::from_utf8(agents_only.stdout).unwrap();
+    assert!(agents_only_out.contains("AGENT: CLAUDE"), "{agents_only_out}");
+    assert!(agents_only_out.find("AGENT:").unwrap() < agents_only_out.find("TOTALS").unwrap());
+
+    // `--full --no-cost --require-priced` omits `known_amounts` in JSON and still exits 3 on unpriced Antigravity rows.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--full", "--no-cost", "--require-priced", "--format", "json"])
+        .args(base_sources);
+    let full_nocost_req = cmd.output().expect("urollup runs");
+    assert_eq!(full_nocost_req.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&full_nocost_req.stdout).contains("\"known_amounts\""));
+
+    // `--full --since` keeps every day in the window (does not apply the default 14-day cap).
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--full", "--since", "2020-01-01", "--format", "json"])
+        .args(base_sources);
+    let full_since = cmd.output().expect("urollup runs");
+    assert_eq!(full_since.status.code(), Some(0));
+    let full_since_val: serde_json::Value = serde_json::from_slice(&full_since.stdout).unwrap();
+    assert_eq!(full_since_val["daily"]["shown_days"], full_since_val["daily"]["total_days"]);
+}

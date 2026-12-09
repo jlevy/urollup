@@ -61,6 +61,7 @@
       "owner_candidates": [],
       "model": "gemini-4-neon-high",
       "model_basis": "served",
+      "effort": "high",
       "timestamp": "2026-11-15T10:00:05.000Z",
       "tokens": {
         "uncached_input": 1200,

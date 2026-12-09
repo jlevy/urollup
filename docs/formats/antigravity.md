@@ -44,7 +44,7 @@ follow the [shared reader contract](README.md#shared-reader-contract).
 | `type: "USER_INPUT"`, `"SYSTEM_MESSAGE"`, `"GENERIC"`, `"ERROR_MESSAGE"` | Non-usage conversation events (skipped) |
 | `step_index` | Native per-conversation request key (`antigravity:<conversation-id>:<step_index>`) |
 | `created_at` | RFC 3339 UTC timestamp |
-| `model` | Served model name (`ModelBasis::Served`) when non-empty |
+| `model` | Served model name (`ModelBasis::Served`) when non-empty; `-low`/`-medium`/`-high`/`-xhigh` suffix also populates `effort` |
 | `input_tokens` | Uncached input tokens (exclusive of `cache_read_tokens`) |
 | `cache_read_tokens` | Cache-read input tokens |
 | `output_tokens` | Output tokens |
@@ -65,6 +65,9 @@ discovered conversations only:
 
 - `workspace_uris` (JSON list of `file://` URIs) populates `Thread::project` from the
   workspace directory basename.
+  Subagent worktree URIs under `.../antigravity/worktrees/<parent-id>/<worktree>` do not
+  use the ephemeral worktree directory name; instead they inherit the parent
+  conversation’s project from `conversation_summaries.db`.
 - `agent_name` populates `Thread::purpose`.
 - `parent_conversation_id` creates proven `RelationshipKind::Spawn` edges from parent to
   child conversation when both are discovered, or emits `thread-orphan` when the parent

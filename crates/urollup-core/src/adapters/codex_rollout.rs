@@ -885,9 +885,9 @@ pub fn ingest_discovery_with_capacity(
     )
 }
 
-/// Newest tested Codex CLI version for format-drift warnings (`uro-4z5o`).
-const NEWEST_TESTED_CODEX_VERSION: (u64, u64, u64) = (0, 160, 0);
-const NEWEST_TESTED_CODEX_LABEL: &str = "0.160.0";
+/// Newest tested Codex CLI version for format-drift warnings (`uro-4z5o`, `uro-83sv`).
+const NEWEST_TESTED_CODEX_VERSION: (u64, u64, u64) = (0, 173, 0);
+const NEWEST_TESTED_CODEX_LABEL: &str = "0.173.0";
 
 /// Reads discovered Codex rollouts under the invocation's admission ledger.
 ///

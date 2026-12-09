@@ -38,7 +38,7 @@ Total tokens   30,335
 
 COST (list-price estimate)
 Estimate  $0.0369
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  6 default-assumed  0 partial  0 unpriced  (30,335 priced / 0 unpriced tokens)
 
 CACHE
@@ -54,8 +54,8 @@ Count 6  p50 2,230  p90 12,000  p99 12,000  max 12,000
 MODEL BREAKDOWN
 VALUE              REQUESTS   INPUT  OUTPUT   TOTAL     COST
 -----------------  --------  ------  ------  ------  -------
-claude-sonnet-4-5         3   3,865     170   4,035  $0.0049
 gpt-5.2-codex             3  25,000   1,300  26,300  $0.0320
+claude-sonnet-4-5         3   3,865     170   4,035  $0.0049
 -----------------  --------  ------  ------  ------  -------
 TOTAL                     6  28,865   1,470  30,335  $0.0369
 
@@ -84,7 +84,7 @@ TOTAL (6)                                                      6  30,335  $0.036
 
 COST (list-price estimate)
 Estimate  $0.0369
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  6 default-assumed  0 partial  0 unpriced  (30,335 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -125,7 +125,7 @@ $ urollup sessions --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-06",
+    "reviewed": "2026-12-07",
     "stale": false,
     "known_amounts": {
       "USD": "0.036945"
@@ -364,7 +364,7 @@ TOTAL (1)                                                      2   3,480  $0.004
 
 COST (list-price estimate)
 Estimate  $0.0041
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (3,480 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -386,7 +386,7 @@ TOTAL (1)                                                      2   2,865  $0.003
 
 COST (list-price estimate)
 Estimate  $0.0034
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (2,865 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -414,7 +414,7 @@ Total tokens   2,865
 
 COST (list-price estimate)
 Estimate  $0.0034
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (2,865 priced / 0 unpriced tokens)
 
 CACHE
@@ -449,7 +449,7 @@ TOTAL (1)                                                     2  21,000  $0.0254
 
 COST (list-price estimate)
 Estimate  $0.0254
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (21,000 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -471,7 +471,7 @@ TOTAL (1)                                                     2  17,900  $0.0219
 
 COST (list-price estimate)
 Estimate  $0.0219
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (17,900 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -499,7 +499,7 @@ Total tokens   17,900
 
 COST (list-price estimate)
 Estimate  $0.0219
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (17,900 priced / 0 unpriced tokens)
 
 CACHE
@@ -542,7 +542,7 @@ TOTAL (3)                                                      3   4,035  $0.004
 
 COST (list-price estimate)
 Estimate  $0.0049
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (4,035 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -569,7 +569,7 @@ TOTAL (3)                                                     3  26,300  $0.0320
 
 COST (list-price estimate)
 Estimate  $0.0320
-Table     urollup-2026.12 (reviewed 2026-12-06)
+Table     urollup-2026.12 (reviewed 2026-12-07)
 Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (26,300 priced / 0 unpriced tokens)
 
 COVERAGE

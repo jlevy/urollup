@@ -16,6 +16,8 @@ pinned readers. Those readers provide evidence and comparison behavior, not an
 authoritative accounting oracle.
 Synthetic fixtures establish particular supported shapes; unverified Bedrock and
 side-question variants remain explicitly unverified.
+Schema compatibility is verified through Claude Code `2.1.335`; newer transcript
+versions emit a non-fatal `format-drift` diagnostic.
 
 ## Discovery and Framing
 

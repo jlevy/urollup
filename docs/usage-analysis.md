@@ -5,26 +5,32 @@ author: Joshua Levy with LLM assistance
 ---
 # Usage Analysis and List-Price Estimates
 
-urollup currently reports Claude Code and Codex token usage by day, session and selected
-report dimensions. The full workflow for jointly slicing calendar periods, providers,
-models, cache behavior, tools, time and estimated API cost is planned.
+urollup currently reports Claude Code, Codex and Gemini Antigravity token usage by day,
+session and selected report dimensions.
+The full workflow for jointly slicing calendar periods, providers, models, cache
+behavior, tools, time and estimated API cost is planned.
 The [workflow plan](project/specs/active/plan-2026-09-20-usage-analysis-workflow.md)
 tracks implementation and acceptance.
 
 ## Current Commands
 
-From a development checkout, build the current optimized binary and run a report:
+From a development checkout, build the current optimized binary and run a full
+multi-agent report from a single ingest pass:
 
 ```bash
 cargo build --locked --release -p urollup
+target/release/urollup report --all --full --format text --top 20 --timezone America/Los_Angeles
+target/release/urollup report --all --full --format yaml --timezone UTC
 target/release/urollup report --all --group-by model --format json --timezone UTC
 ```
 
-For local calendar days, choose the IANA timezone you want to use consistently:
+For standalone calendar or session rollups in any supported format (`table`, `text`,
+`markdown` / `md`, `json`, `jsonl`, or `yaml`), choose the IANA timezone you want to use
+consistently:
 
 ```bash
-target/release/urollup daily --all --format json --timezone America/Los_Angeles
-target/release/urollup sessions --all --format json --timezone America/Los_Angeles
+target/release/urollup daily --all --last 14 --format text --timezone America/Los_Angeles
+target/release/urollup sessions --all --top 20 --format markdown --timezone America/Los_Angeles
 ```
 
 Each `sessions` JSON row also has `first_date` and `last_date`, the earliest and latest
@@ -64,12 +70,25 @@ The
 [release readiness record](project/specs/active/plan-2026-09-16-first-release-publishing.md#open-correctness-fixes)
 lists each open fix.
 
-Each command currently rereads the logs.
-Separate commands can observe different input when sessions are active.
-`report --group-by project,model` produces separate project and model breakdowns, not
-project × model rows.
-Only `report` takes `--group-by`; `daily` and `sessions` reject it as a usage error
-(exit 2) until joint grouping is implemented.
+Each command rereads the logs when invoked separately, so use `report --full` (or
+`report --view summary,breakdowns,daily,agents,sessions`) to compute combined totals,
+breakdowns, recent daily activity, per-agent sections and optional session rows from a
+single ingest pass. `report --group-by agent,project,model` produces separate agent,
+project and model breakdowns, not joint cross-product rows.
+Breakdown tables sort by total tokens descending; pass `--top <N>` on `report` or
+`sessions` to cap human/Markdown tables and roll remaining rows into a conserved `other`
+row (JSON, JSONL and YAML output stay complete).
+Pass `--last <N|all>` on `report` or `daily` to limit daily tables to the trailing `N`
+active dates in the report timezone (`--full` defaults embedded daily sections to 14
+active days when `--since`, `--until` and `--last` are omitted).
+Only `report` takes `--group-by`, `--view` and `--full`; `daily` and `sessions` reject
+them as usage errors (exit 2) until joint grouping is implemented.
+
+Every command supports `--format table|text|markdown|json|jsonl|yaml` (`md` aliases
+`markdown`), `--bar-size <N>` (proportional share bars, default `10` for `text` and `0`
+for `table`), `--compact` (narrow terminal columns), `--no-cost` (omits monetary amounts
+while keeping pricing coverage counts), and `--color auto|always|never` (machine and
+Markdown formats stay plain and suppress progress).
 
 `sessions` prints one row per session, plus one `unowned` row per agent for requests no
 single session owns, such as a response two sessions both record.
@@ -92,7 +111,7 @@ diagnostic detail; keep it local unless you have reviewed it for the intended re
 | Token totals and model breakdown | Available in `report` | Joint dimensions and metric coverage |
 | Daily totals | Available in the selected timezone | Group by day together with agent/provider/model |
 | Weeks and months | No native command yet; daily token sums can be rebucketed externally | Native calendar queries and explicit week start |
-| Claude, Codex and Antigravity | Session rows identify agent; `--agent` filters discovery and reports | First-class agent grouping across joint dimensions |
+| Claude, Codex and Antigravity | `report --group-by agent` prints an `AGENT BREAKDOWN`; session rows identify agent; `--agent` filters discovery and reports | First-class agent grouping across joint dimensions |
 | Provider and account | Provider grouping absent; `report --group-by account` is accepted, but every row is `unknown` because no adapter records an account | Recorded or explicitly mapped provider basis; unknown account retained |
 | Cache-read and cache-write tokens | Available; `report` also exposes cache-read/write request counts and known/unknown cache coverage (`cache`) | Per-dimension cache breakdowns |
 | Tool calls and usage durations | Not exposed by current reports | Native evidence, tool counts and separate time measures |
@@ -119,7 +138,8 @@ JSON output uses these token fields and omits a field that no counted request re
 Tables show at most one cache-write total: `report` breakdowns fold input categories
 into an `INPUT` column, `daily` breaks out `UNCACHED`, `CACHE READ`, `CACHE WRITE` and
 `OUTPUT`, and `sessions` shows `FIRST`, `LAST`, `REQUESTS`, `TOKENS`, `COST` and
-`STATUS`; the write lifetimes appear only in JSON.
+`STATUS`; the write lifetimes appear only in structured formats (`json`, `jsonl`,
+`yaml`).
 
 Claude input counters exclude cache reads and writes.
 Codex input counters are read as including cache reads and cache writes, an inference
