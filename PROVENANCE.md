@@ -37,6 +37,15 @@ the reference repository for the
 | `SUPPLY-CHAIN-SECURITY.md` | `SUPPLY-CHAIN-SECURITY.md` | urollup commands, bootstrap scripts and the reviewed version record |
 | `SECURITY.md` | `SECURITY.md` | Adds urollup’s private-data rule for reports and fixtures |
 
+## fdu at `bd7de58de`
+
+Source:
+[jlevy/fdu at `bd7de58de`](https://github.com/jlevy/fdu/tree/bd7de58de9275919f740145a9d54926bd5f7a6e6).
+
+| urollup file | fdu source | What changed |
+| --- | --- | --- |
+| `crates/urollup/src/yaml.rs` | `crates/fdu-core/src/emit/emit_scalar.rs`, `crates/fdu-core/src/emit/emit_yaml.rs` | Adapted the dependency-free YAML 1.1/1.2 scalar policy and block `YamlSink` to emit directly from `serde_json::Value` for urollup’s `--format yaml` documents |
+
 ## metaproc at `d101cd9`
 
 Source:

@@ -7,6 +7,7 @@
 
 mod cli;
 mod render;
+mod yaml;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;

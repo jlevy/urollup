@@ -135,7 +135,7 @@ Options:
       --session <SELECTOR>       Select a native ID, analytical thr- ID, or transcript path; repeatable
       --all                      Select every discovered session
       --scope <SCOPE>            Include only selected threads or also their spawned subagent descendants [possible values: self, descendants]
-      --format <FORMAT>          Output as a terminal table or JSON document [default: table] [possible values: table, json]
+      --format <FORMAT>          Output format: table, markdown (md), json, jsonl or yaml [default: table] [possible values: table, markdown, json, jsonl, yaml]
       --timezone <ZONE>          IANA timezone for calendar grouping; defaults to the system timezone
       --agent <AGENT>            Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
       --since <DATE_OR_INSTANT>  Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
@@ -146,7 +146,7 @@ Options:
       --max-ram <SIZE>           Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
       --max-rows <N>             Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
       --require-priced           Exit with status 3 if any counted request or token lacks a matching list-price rate
-      --top <N>                  Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON output stays complete
+      --top <N>                  Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
   -h, --help                     Print help (see more with '--help')
 ? 0
 ```

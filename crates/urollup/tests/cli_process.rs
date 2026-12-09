@@ -790,3 +790,67 @@ fn agent_and_time_window_flags_filter_and_validate() {
         String::from_utf8_lossy(&excluded.stderr)
     );
 }
+
+#[test]
+fn yaml_jsonl_and_markdown_formats_work_across_commands_and_suppress_color() {
+    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../urollup-core/tests/fixtures/claude-project/block-record-selection");
+    let source = fixture.to_str().expect("utf-8 path");
+
+    for command in ["report", "daily", "sessions"] {
+        for format in ["yaml", "jsonl", "markdown", "md"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_urollup"))
+                .args([
+                    command,
+                    "--all",
+                    "--source",
+                    source,
+                    "--no-default-sources",
+                    "--format",
+                    format,
+                    "--color",
+                    "always",
+                    "--timezone",
+                    "UTC",
+                ])
+                .env("FORCE_COLOR", "1")
+                .output()
+                .expect("urollup runs");
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{command} --format {format} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+            assert!(
+                !stdout.contains('\u{1b}'),
+                "{command} --format {format} must never emit ANSI escapes"
+            );
+            match format {
+                "yaml" => {
+                    assert!(stdout.contains("schema_version: 2\n"), "{stdout}");
+                    assert!(stdout.contains("pricing:\n"), "{stdout}");
+                    assert!(stdout.contains("coverage:\n"), "{stdout}");
+                }
+                "jsonl" => {
+                    let lines: Vec<serde_json::Value> = stdout
+                        .lines()
+                        .map(|line| {
+                            serde_json::from_str(line)
+                                .unwrap_or_else(|e| panic!("invalid jsonl line: {e}\n{line}"))
+                        })
+                        .collect();
+                    assert!(!lines.is_empty());
+                    assert_eq!(lines[0]["record"], "summary");
+                    assert_eq!(lines[0]["schema_version"], 2);
+                }
+                "markdown" | "md" => {
+                    assert!(stdout.starts_with(&format!("# urollup {command}\n")), "{stdout}");
+                    assert!(stdout.contains("| ---"), "{stdout}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}

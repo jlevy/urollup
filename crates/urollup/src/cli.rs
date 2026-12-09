@@ -192,7 +192,7 @@ struct SelectionArgs {
     #[arg(long, value_enum, value_name = "SCOPE")]
     scope: Option<ScopeArg>,
 
-    /// Output as a terminal table or JSON document
+    /// Output format: table, markdown (md), json, jsonl or yaml
     #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
     format: OutputFormat,
 
@@ -256,7 +256,7 @@ struct ReportArgs {
     #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 9)]
     group_by: Vec<GroupByArg>,
 
-    /// Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON output stays complete
+    /// Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
     #[arg(long, value_name = "N")]
     top: Option<NonZeroUsize>,
 }
@@ -298,7 +298,19 @@ impl From<ScopeArg> for Scope {
 enum OutputFormat {
     #[default]
     Table,
+    #[value(alias = "md")]
+    Markdown,
     Json,
+    Jsonl,
+    Yaml,
+}
+
+impl OutputFormat {
+    /// Whether this format is structured or document markup that must remain strictly
+    /// ANSI-free and suppress interactive progress.
+    const fn is_plain_only(self) -> bool {
+        matches!(self, Self::Markdown | Self::Json | Self::Jsonl | Self::Yaml)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -379,7 +391,7 @@ where
             return Exit::Usage;
         }
     };
-    let machine = cli.command.args().format == OutputFormat::Json;
+    let machine = cli.command.args().format.is_plain_only();
     let stdout_color = ColorContext { when: cli.color, machine, environment: color_environment }
         .enabled(terminals.stdout_is_terminal);
     let stderr_color = ColorContext { when: cli.color, machine, environment: color_environment }
@@ -1459,8 +1471,18 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
                 .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.format {
                 OutputFormat::Table => crate::render::report(&document, color, report_args.top),
+                OutputFormat::Markdown => {
+                    crate::render::report_markdown(&document, report_args.top)
+                }
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => crate::render::report_jsonl(&document)
+                    .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Yaml => {
+                    let value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::yaml::value_to_yaml(&value)
+                }
             };
             (text, document.pricing)
         }
@@ -1469,8 +1491,16 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
                 .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.format {
                 OutputFormat::Table => crate::render::daily(&document, color),
+                OutputFormat::Markdown => crate::render::daily_markdown(&document),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => crate::render::daily_jsonl(&document)
+                    .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Yaml => {
+                    let value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::yaml::value_to_yaml(&value)
+                }
             };
             (text, document.pricing)
         }
@@ -1479,8 +1509,16 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
                 .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.format {
                 OutputFormat::Table => crate::render::sessions(&document, color),
+                OutputFormat::Markdown => crate::render::sessions_markdown(&document),
                 OutputFormat::Json => serde_json::to_string_pretty(&document)
                     .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Jsonl => crate::render::sessions_jsonl(&document)
+                    .map_err(|error| Failure::runtime(error.to_string()))?,
+                OutputFormat::Yaml => {
+                    let value = serde_json::to_value(&document)
+                        .map_err(|error| Failure::runtime(error.to_string()))?;
+                    crate::yaml::value_to_yaml(&value)
+                }
             };
             (text, document.pricing)
         }
@@ -1563,6 +1601,12 @@ fn color_value(value: &OsStr) -> Option<ColorWhen> {
     }
 }
 
+fn is_plain_only_format_token(value: &OsStr) -> bool {
+    value.to_str().is_some_and(|text| {
+        matches!(text.to_ascii_lowercase().as_str(), "json" | "jsonl" | "yaml" | "markdown" | "md")
+    })
+}
+
 fn machine_format_requested(args: &[OsString]) -> bool {
     let mut arguments = args.iter().skip(1);
     while let Some(argument) = arguments.next() {
@@ -1570,10 +1614,10 @@ fn machine_format_requested(args: &[OsString]) -> bool {
             break;
         }
         if argument == "--format" {
-            return arguments.next().is_some_and(|value| value == "json");
+            return arguments.next().is_some_and(|value| is_plain_only_format_token(value));
         }
-        if argument.to_str().and_then(|value| value.strip_prefix("--format=")) == Some("json") {
-            return true;
+        if let Some(value) = argument.to_str().and_then(|value| value.strip_prefix("--format=")) {
+            return is_plain_only_format_token(OsStr::new(value));
         }
     }
     false

@@ -9,8 +9,8 @@ use clap::builder::styling::{AnsiColor, Style as AnsiStyle};
 
 use urollup_core::accounting::money::Decimal;
 use urollup_core::query::{
-    CacheSummary, CostSummary, CoverageSummary, DailyDocument, PricingSummary, ReportDocument,
-    RequestCounts, SessionRow, SessionsDocument, TokenCounts,
+    CacheSummary, CostSummary, CoverageSummary, DailyDocument, GroupRow, PricingSummary,
+    ReportDocument, RequestCounts, SessionRow, SessionsDocument, TokenCounts,
 };
 
 const STYLE_HEADING: AnsiStyle = AnsiColor::Cyan.on_default().bold();
@@ -188,16 +188,7 @@ pub(crate) fn report(document: &ReportDocument, color: bool, top: Option<NonZero
             ("TOTAL", Align::Right),
             ("COST", Align::Right),
         ]);
-        let mut sorted_rows: Vec<_> = rows.iter().collect();
-        sorted_rows.sort_by(|left, right| {
-            Reverse(left.tokens.total.unwrap_or(0))
-                .cmp(&Reverse(right.tokens.total.unwrap_or(0)))
-                .then_with(|| {
-                    Reverse(request_total(left.requests))
-                        .cmp(&Reverse(request_total(right.requests)))
-                })
-                .then_with(|| left.value.cmp(&right.value))
-        });
+        let sorted_rows = sort_breakdown_rows(rows);
         let visible_limit = top.map_or(sorted_rows.len(), NonZeroUsize::get);
         let mut sum_requests = 0_u64;
         let mut sum_input = OptionalSum::default();
@@ -696,6 +687,562 @@ fn write_coverage(output: &mut String, coverage: &CoverageSummary, color: bool) 
     }
 }
 
+pub(crate) fn report_markdown(document: &ReportDocument, top: Option<NonZeroUsize>) -> String {
+    let mut output = String::new();
+    write_markdown_query_header(&mut output, "# urollup report", &document.query);
+    let total_requests = request_total(document.totals.requests);
+    if total_requests == 0 && document.coverage.complete && document.diagnostics.is_empty() {
+        let _ = writeln!(output);
+        write_empty_hint(&mut output, &document.query);
+    }
+    let _ = writeln!(output, "\n## Totals\n");
+    let _ = writeln!(
+        output,
+        "- **Requests:** {} (owned {}, ambiguous {}, unknown {})",
+        number(total_requests),
+        number(document.totals.requests.owned),
+        number(document.totals.requests.ambiguous),
+        number(document.totals.requests.unknown),
+    );
+    let _ = writeln!(
+        output,
+        "- **Tokens:** {} total ({} uncached input, {} cache read, {} cache write, {} output, {} reasoning)",
+        optional_number(document.totals.tokens.total),
+        optional_number(document.totals.tokens.uncached_input),
+        optional_number(document.totals.tokens.cache_read),
+        optional_number(document.totals.tokens.cache_write),
+        optional_number(document.totals.tokens.output),
+        optional_number(document.totals.tokens.reasoning),
+    );
+    write_markdown_pricing(&mut output, &document.pricing);
+    write_markdown_cache(&mut output, &document.cache);
+    write_markdown_coverage(&mut output, &document.coverage);
+    let _ = writeln!(output, "\n## Request Sizes (inclusive input tokens)\n");
+    let _ = writeln!(
+        output,
+        "- **Count:** {} · **p50:** {} · **p90:** {} · **p99:** {} · **max:** {}",
+        number(document.sizes.count),
+        optional_number(document.sizes.p50),
+        optional_number(document.sizes.p90),
+        optional_number(document.sizes.p99),
+        optional_number(document.sizes.max),
+    );
+    for (group, rows) in &document.breakdowns {
+        let _ = writeln!(output, "\n## {} Breakdown\n", capitalize_group(group));
+        let mut md_rows: Vec<Vec<String>> = Vec::new();
+        let sorted_rows = sort_breakdown_rows(rows);
+        let visible_limit = top.map_or(sorted_rows.len(), NonZeroUsize::get);
+        let mut sum_requests = 0_u64;
+        let mut sum_input = OptionalSum::default();
+        let mut sum_output = OptionalSum::default();
+        let mut sum_total = OptionalSum::default();
+        let mut sum_cost = CostRollup::default();
+        let mut other_count = 0_u64;
+        let mut other_requests = 0_u64;
+        let mut other_input = OptionalSum::default();
+        let mut other_output = OptionalSum::default();
+        let mut other_total = OptionalSum::default();
+        let mut other_cost = CostRollup::default();
+        for (index, row) in sorted_rows.into_iter().enumerate() {
+            let reqs = request_total(row.requests);
+            sum_requests = sum_requests.saturating_add(reqs);
+            sum_input.add(inclusive_input_value(&row.tokens));
+            sum_output.add(row.tokens.output);
+            sum_total.add(row.tokens.total);
+            sum_cost.add(&row.cost);
+            if index < visible_limit {
+                md_rows.push(vec![
+                    escape_md_cell(&truncate_label(&row.value, MAX_LABEL_WIDTH)),
+                    number(reqs),
+                    input(&row.tokens),
+                    optional_number(row.tokens.output),
+                    optional_number(row.tokens.total),
+                    format_cost(&row.cost),
+                ]);
+            } else {
+                other_count = other_count.saturating_add(1);
+                other_requests = other_requests.saturating_add(reqs);
+                other_input.add(inclusive_input_value(&row.tokens));
+                other_output.add(row.tokens.output);
+                other_total.add(row.tokens.total);
+                other_cost.add(&row.cost);
+            }
+        }
+        if other_count > 0 {
+            let other_requests_cell =
+                if group == "model" && sum_requests != total_requests && other_count > 1 {
+                    "-".to_owned()
+                } else {
+                    number(other_requests)
+                };
+            md_rows.push(vec![
+                format!("other ({} more)", number(other_count)),
+                other_requests_cell,
+                optional_number(other_input.value),
+                optional_number(other_output.value),
+                optional_number(other_total.value),
+                other_cost.format(),
+            ]);
+        }
+        if !rows.is_empty() {
+            let footer_requests = if group == "model" && sum_requests != total_requests {
+                "-".to_owned()
+            } else {
+                number(sum_requests)
+            };
+            md_rows.push(vec![
+                "**TOTAL**".to_owned(),
+                format!("**{footer_requests}**"),
+                format!("**{}**", optional_number(sum_input.value)),
+                format!("**{}**", optional_number(sum_output.value)),
+                format!("**{}**", optional_number(sum_total.value)),
+                format!("**{}**", sum_cost.format()),
+            ]);
+        }
+        write_markdown_table(
+            &mut output,
+            &[
+                ("VALUE", Align::Left),
+                ("REQUESTS", Align::Right),
+                ("INPUT", Align::Right),
+                ("OUTPUT", Align::Right),
+                ("TOTAL", Align::Right),
+                ("COST", Align::Right),
+            ],
+            &md_rows,
+        );
+    }
+    write_markdown_diagnostics(&mut output, &document.diagnostics);
+    output
+}
+
+pub(crate) fn daily_markdown(document: &DailyDocument) -> String {
+    let mut output = String::new();
+    write_markdown_query_header(&mut output, "# urollup daily", &document.query);
+    let _ = writeln!(output);
+    let mut md_rows: Vec<Vec<String>> = Vec::new();
+    let mut sum_requests = 0_u64;
+    let mut sum_uncached = OptionalSum::default();
+    let mut sum_cache_read = OptionalSum::default();
+    let mut sum_cache_write = OptionalSum::default();
+    let mut sum_output = OptionalSum::default();
+    let mut sum_total = OptionalSum::default();
+    for row in &document.rows {
+        let reqs = request_total(row.requests);
+        sum_requests = sum_requests.saturating_add(reqs);
+        sum_uncached.add(row.tokens.uncached_input);
+        sum_cache_read.add(row.tokens.cache_read);
+        sum_cache_write.add(row.tokens.cache_write);
+        sum_output.add(row.tokens.output);
+        sum_total.add(row.tokens.total);
+        md_rows.push(vec![
+            escape_md_cell(row.date.as_deref().unwrap_or("unknown")),
+            number(reqs),
+            optional_number(row.tokens.uncached_input),
+            optional_number(row.tokens.cache_read),
+            optional_number(row.tokens.cache_write),
+            optional_number(row.tokens.output),
+            optional_number(row.tokens.total),
+            format_cost(&row.cost),
+        ]);
+    }
+    if !document.rows.is_empty() {
+        md_rows.push(vec![
+            "**TOTAL**".to_owned(),
+            format!("**{}**", number(sum_requests)),
+            format!("**{}**", optional_number(sum_uncached.value)),
+            format!("**{}**", optional_number(sum_cache_read.value)),
+            format!("**{}**", optional_number(sum_cache_write.value)),
+            format!("**{}**", optional_number(sum_output.value)),
+            format!("**{}**", optional_number(sum_total.value)),
+            format!(
+                "**{}**",
+                format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced())
+            ),
+        ]);
+    }
+    write_markdown_table(
+        &mut output,
+        &[
+            ("DATE", Align::Left),
+            ("REQUESTS", Align::Right),
+            ("UNCACHED", Align::Right),
+            ("CACHE READ", Align::Right),
+            ("CACHE WRITE", Align::Right),
+            ("OUTPUT", Align::Right),
+            ("TOTAL", Align::Right),
+            ("COST", Align::Right),
+        ],
+        &md_rows,
+    );
+    if document.rows.is_empty() && document.coverage.complete && document.diagnostics.is_empty() {
+        let _ = writeln!(output);
+        write_empty_hint(&mut output, &document.query);
+    }
+    write_markdown_pricing(&mut output, &document.pricing);
+    write_markdown_coverage(&mut output, &document.coverage);
+    write_markdown_diagnostics(&mut output, &document.diagnostics);
+    output
+}
+
+pub(crate) fn sessions_markdown(document: &SessionsDocument) -> String {
+    let mut output = String::new();
+    write_markdown_query_header(&mut output, "# urollup sessions", &document.query);
+    let _ = writeln!(output);
+    let mut md_rows: Vec<Vec<String>> = Vec::new();
+    let mut sum_requests = 0_u64;
+    let mut sum_tokens = OptionalSum::default();
+    let mut any_partial = false;
+    for row in &document.rows {
+        let reqs = request_total(row.requests);
+        sum_requests = sum_requests.saturating_add(reqs);
+        sum_tokens.add(row.tokens.total);
+        any_partial |= row.partial;
+        let project = match row.thread {
+            None => "-",
+            Some(_) => row.project.as_deref().unwrap_or("unknown"),
+        };
+        md_rows.push(vec![
+            escape_md_cell(&display_session_id(row)),
+            escape_md_cell(&row.agent),
+            escape_md_cell(&truncate_label(project, MAX_LABEL_WIDTH)),
+            escape_md_cell(row.first_date.as_deref().unwrap_or("-")),
+            escape_md_cell(row.last_date.as_deref().unwrap_or("-")),
+            number(reqs),
+            optional_number(row.tokens.total),
+            format_cost(&row.cost),
+            if row.partial { "partial".to_owned() } else { String::new() },
+        ]);
+    }
+    if !document.rows.is_empty() {
+        md_rows.push(vec![
+            format!("**TOTAL ({})**", number(document.rows.len() as u64)),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            format!("**{}**", number(sum_requests)),
+            format!("**{}**", optional_number(sum_tokens.value)),
+            format!(
+                "**{}**",
+                format_amounts(&document.pricing.known_amounts, !document.pricing.has_unpriced())
+            ),
+            if any_partial || !document.coverage.complete {
+                "**partial**".to_owned()
+            } else {
+                String::new()
+            },
+        ]);
+    }
+    write_markdown_table(
+        &mut output,
+        &[
+            ("SESSION", Align::Left),
+            ("AGENT", Align::Left),
+            ("PROJECT", Align::Left),
+            ("FIRST", Align::Left),
+            ("LAST", Align::Left),
+            ("REQUESTS", Align::Right),
+            ("TOKENS", Align::Right),
+            ("COST", Align::Right),
+            ("STATUS", Align::Left),
+        ],
+        &md_rows,
+    );
+    if document.rows.is_empty() && document.coverage.complete && document.diagnostics.is_empty() {
+        let _ = writeln!(output);
+        write_empty_hint(&mut output, &document.query);
+    }
+    write_markdown_pricing(&mut output, &document.pricing);
+    write_markdown_coverage(&mut output, &document.coverage);
+    write_markdown_diagnostics(&mut output, &document.diagnostics);
+    output
+}
+
+pub(crate) fn report_jsonl(document: &ReportDocument) -> Result<String, serde_json::Error> {
+    let mut out = String::new();
+    push_jsonl_line(
+        &mut out,
+        &serde_json::json!({
+            "record": "summary",
+            "schema_version": document.schema_version,
+            "query": &document.query,
+            "totals": &document.totals,
+            "pricing": &document.pricing,
+            "cache": &document.cache,
+            "coverage": &document.coverage,
+            "sizes": &document.sizes,
+        }),
+    )?;
+    for rows in document.breakdowns.values() {
+        for row in rows {
+            push_jsonl_record(&mut out, "breakdown", serde_json::to_value(row)?)?;
+        }
+    }
+    for diag in &document.diagnostics {
+        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?)?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn daily_jsonl(document: &DailyDocument) -> Result<String, serde_json::Error> {
+    let mut out = String::new();
+    push_jsonl_line(
+        &mut out,
+        &serde_json::json!({
+            "record": "summary",
+            "schema_version": document.schema_version,
+            "query": &document.query,
+            "pricing": &document.pricing,
+            "coverage": &document.coverage,
+        }),
+    )?;
+    for row in &document.rows {
+        push_jsonl_record(&mut out, "daily", serde_json::to_value(row)?)?;
+    }
+    for diag in &document.diagnostics {
+        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?)?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn sessions_jsonl(document: &SessionsDocument) -> Result<String, serde_json::Error> {
+    let mut out = String::new();
+    push_jsonl_line(
+        &mut out,
+        &serde_json::json!({
+            "record": "summary",
+            "schema_version": document.schema_version,
+            "query": &document.query,
+            "pricing": &document.pricing,
+            "coverage": &document.coverage,
+        }),
+    )?;
+    for row in &document.rows {
+        push_jsonl_record(&mut out, "session", serde_json::to_value(row)?)?;
+    }
+    for diag in &document.diagnostics {
+        push_jsonl_record(&mut out, "diagnostic", serde_json::to_value(diag)?)?;
+    }
+    Ok(out)
+}
+
+fn push_jsonl_record(
+    out: &mut String,
+    kind: &str,
+    mut value: serde_json::Value,
+) -> Result<(), serde_json::Error> {
+    if let Some(map) = value.as_object_mut() {
+        map.insert("record".to_owned(), serde_json::Value::String(kind.to_owned()));
+    }
+    push_jsonl_line(out, &value)
+}
+
+fn push_jsonl_line(out: &mut String, value: &serde_json::Value) -> Result<(), serde_json::Error> {
+    out.push_str(&serde_json::to_string(value)?);
+    out.push('\n');
+    Ok(())
+}
+
+fn sort_breakdown_rows(rows: &[GroupRow]) -> Vec<&GroupRow> {
+    let mut sorted_rows: Vec<_> = rows.iter().collect();
+    sorted_rows.sort_by(|left, right| {
+        Reverse(left.tokens.total.unwrap_or(0))
+            .cmp(&Reverse(right.tokens.total.unwrap_or(0)))
+            .then_with(|| {
+                Reverse(request_total(left.requests)).cmp(&Reverse(request_total(right.requests)))
+            })
+            .then_with(|| left.value.cmp(&right.value))
+    });
+    sorted_rows
+}
+
+fn capitalize_group(group: &str) -> String {
+    let mut chars = group.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+    }
+}
+
+fn escape_md_cell(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if c.is_control() => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn write_markdown_query_header(
+    output: &mut String,
+    title: &str,
+    query: &urollup_core::query::QueryMetadata,
+) {
+    let _ = writeln!(output, "{title}\n");
+    let _ = write!(
+        output,
+        "- **Selection:** `{}` · **Scope:** `{}` · **Timezone:** `{}`",
+        query.selection, query.scope, query.timezone
+    );
+    if !query.agents.is_empty() {
+        let _ = write!(output, " · **Agents:** `{}`", query.agents.join(","));
+    }
+    if let Some(since) = &query.since {
+        let _ = write!(output, " · **Since:** `{since}`");
+    }
+    if let Some(until) = &query.until {
+        let _ = write!(output, " · **Until:** `{until}`");
+    }
+    output.push('\n');
+}
+
+fn write_markdown_table(output: &mut String, columns: &[(&str, Align)], rows: &[Vec<String>]) {
+    let _ = write!(output, "|");
+    for (header, _) in columns {
+        let _ = write!(output, " {header} |");
+    }
+    output.push('\n');
+    let _ = write!(output, "|");
+    for (_, align) in columns {
+        let sep = match align {
+            Align::Left => " --- |",
+            Align::Right => " ---: |",
+        };
+        output.push_str(sep);
+    }
+    output.push('\n');
+    for row in rows {
+        output.push('|');
+        for cell in row {
+            if cell.is_empty() {
+                output.push_str("  |");
+            } else {
+                let _ = write!(output, " {cell} |");
+            }
+        }
+        output.push('\n');
+    }
+}
+
+fn write_markdown_pricing(output: &mut String, pricing: &PricingSummary) {
+    let _ = writeln!(output, "\n## Cost (list-price estimate)\n");
+    let amounts = format_amounts(&pricing.known_amounts, !pricing.has_unpriced());
+    let stale_note = if pricing.stale { "; stale" } else { "" };
+    let _ = writeln!(
+        output,
+        "- **Estimate:** {amounts} (table `{}` reviewed `{}`{})",
+        pricing.table, pricing.reviewed, stale_note
+    );
+    let _ = writeln!(
+        output,
+        "- **Coverage:** {} priced · {} default-assumed · {} partial · {} unpriced ({} priced / {} unpriced tokens)",
+        number(pricing.priced_requests),
+        number(pricing.default_assumed_requests),
+        number(pricing.partially_priced_requests),
+        number(pricing.unpriced_requests),
+        number(pricing.priced_tokens),
+        number(pricing.unpriced_tokens),
+    );
+    if !pricing.unpriced_reasons.is_empty() {
+        let reasons: Vec<String> = pricing
+            .unpriced_reasons
+            .iter()
+            .map(|(reason, count)| format!("`{reason}` ×{}", number(*count)))
+            .collect();
+        let _ = writeln!(output, "- **Unpriced:** {}", reasons.join(", "));
+    }
+}
+
+fn write_markdown_cache(output: &mut String, cache: &CacheSummary) {
+    let _ = writeln!(output, "\n## Cache\n");
+    let share = match (cache.cache_read_tokens, cache.inclusive_input_tokens) {
+        (Some(read), Some(input)) if input > 0 => {
+            let tenths = (u128::from(read) * 2000 + u128::from(input)) / (u128::from(input) * 2);
+            format!("{}.{}%", tenths / 10, tenths % 10)
+        }
+        _ => "-".to_owned(),
+    };
+    let _ = writeln!(
+        output,
+        "- **Requests:** {} cache-read · {} cache-write ({} known / {} unknown cache) · **Read share:** {share}",
+        number(cache.requests_with_cache_read),
+        number(cache.requests_with_cache_write),
+        number(cache.requests_with_known_cache),
+        number(cache.requests_with_unknown_cache),
+    );
+}
+
+fn write_markdown_coverage(output: &mut String, coverage: &CoverageSummary) {
+    let _ = writeln!(output, "\n## Coverage\n");
+    let status = if coverage.complete {
+        "complete".to_owned()
+    } else if coverage.partial_reasons.is_empty() {
+        "partial".to_owned()
+    } else {
+        format!("partial ({})", coverage.partial_reasons.join(", "))
+    };
+    let _ = writeln!(
+        output,
+        "- **Status:** {status} · **Copies excluded:** {} · **Limit observations:** {}",
+        number(coverage.copies_excluded),
+        number(coverage.limit_observations),
+    );
+    let _ = writeln!(
+        output,
+        "- **Unresolved:** {} · **Possible:** {} · **Requests without usage:** {}",
+        number(coverage.unresolved.requests),
+        number(coverage.possible.requests),
+        number(coverage.requests_without_usage),
+    );
+    if coverage.unowned_excluded.requests > 0 {
+        let _ = writeln!(
+            output,
+            "- **Unowned excluded:** {} requests ({} tokens)",
+            number(coverage.unowned_excluded.requests),
+            optional_number(coverage.unowned_excluded.tokens.total),
+        );
+    }
+    for gap in &coverage.gaps {
+        let mut line = format!("- **Gap `{}`:** {} gap(s)", gap.reason, number(gap.count));
+        if gap.threads > 0 {
+            let _ = write!(line, ", {} thread(s)", number(gap.threads));
+        }
+        if gap.excluded_requests > 0 {
+            let _ = write!(line, ", {} excluded request(s)", number(gap.excluded_requests));
+        }
+        if let Some(tokens) = gap.excluded_tokens.total {
+            let _ = write!(line, ", {} excluded tokens", number(tokens));
+        }
+        let _ = writeln!(output, "{line}");
+    }
+}
+
+fn write_markdown_diagnostics(
+    output: &mut String,
+    diagnostics: &[urollup_core::query::DiagnosticSummary],
+) {
+    if diagnostics.is_empty() {
+        return;
+    }
+    let _ = writeln!(output, "\n## Diagnostics\n");
+    for diagnostic in diagnostics {
+        let _ = writeln!(
+            output,
+            "- `{}` ×{}: {}",
+            diagnostic.code,
+            number(diagnostic.count),
+            escape_md_cell(&diagnostic.detail),
+        );
+    }
+}
+
 fn write_diagnostics(
     output: &mut String,
     diagnostics: &[urollup_core::query::DiagnosticSummary],
@@ -846,6 +1393,15 @@ mod tests {
             "00000000…0002  claude  project  2026-09-04  2026-09-05         1       5     -"
         ));
         assert!(table.contains("TOTAL (3)"));
+
+        // `sessions_jsonl` preserves `SessionRow`'s `skip_serializing_if` rules (unowned omits `project`).
+        let jsonl = super::sessions_jsonl(&document).expect("sessions jsonl");
+        let lines: Vec<serde_json::Value> =
+            jsonl.lines().map(|line| serde_json::from_str(line).expect("valid jsonl")).collect();
+        assert_eq!(lines[0]["record"], "summary");
+        assert_eq!(lines[1]["record"], "session");
+        assert!(lines[1].get("project").is_none(), "unowned JSONL row must omit absent project");
+        assert_eq!(lines[3]["project"], "project");
     }
 
     #[test]
@@ -958,5 +1514,27 @@ mod tests {
         };
         let multi_top1 = super::report(&multi_doc, false, NonZeroUsize::new(1));
         assert!(multi_top1.contains("other (2 more)         -"));
+
+        let md = super::report_markdown(&multi_doc, NonZeroUsize::new(1));
+        assert!(md.starts_with("# urollup report\n"));
+        assert!(md.contains("| VALUE | REQUESTS | INPUT | OUTPUT | TOTAL | COST |"));
+        assert!(md.contains("| other (2 more) | - |"));
+        assert!(md.contains("| **TOTAL** | **-** |"));
+        assert!(!md.contains('\u{1b}'));
+
+        let jsonl = super::report_jsonl(&multi_doc).expect("jsonl");
+        let lines: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each jsonl line is valid JSON"))
+            .collect();
+        assert_eq!(lines[0]["record"], "summary");
+        assert_eq!(lines.iter().filter(|line| line["record"] == "breakdown").count(), 3);
+    }
+
+    #[test]
+    fn markdown_cell_escaping_neutralizes_pipes_html_and_controls() {
+        assert_eq!(super::escape_md_cell("a|b\nc\td"), "a\\|b c d");
+        assert_eq!(super::escape_md_cell("<synthetic>"), "&lt;synthetic&gt;");
+        assert_eq!(super::escape_md_cell("a\\|b"), "a\\\\\\|b");
     }
 }
