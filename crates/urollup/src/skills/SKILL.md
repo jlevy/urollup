@@ -31,12 +31,15 @@ If no local executable is installed, use this order and stop at the first channe
 available for the exact version `{{VERSION}}` (do not use `@latest` or unpinned
 runners):
 
-1. Prebuilt PyPI binary wheel (once published):
+1. Verified GitHub Release native archive (once published): select the exact version and
+   target archive and verify its `SHA256SUMS` digest and build-provenance attestation
+   before running.
+2. Prebuilt PyPI binary wheel (once published):
    - Ephemeral run: `uvx --isolated --no-build urollup@{{VERSION}} --version`
    - Persistent tool: `uv tool install --no-build urollup=={{VERSION}}`
-2. Exact crates.io source install (once published, compiles locally):
+3. Exact crates.io source install (once published, compiles locally):
    - `cargo install --locked urollup@{{VERSION}}`
-3. Local checkout (for unreleased builds):
+4. Local checkout (for unreleased builds):
    - `uv tool install --force --reinstall ./crates/urollup`
    - or `cargo install --locked --path crates/urollup`
 
@@ -107,24 +110,30 @@ Key behavioral rules:
 
 Always check these invariants before reporting or automating on `urollup` output:
 
-- **Schema and completeness**: in JSON/JSONL/YAML, verify `schema_version` (currently
+- **Schema and completeness**: in JSON and YAML, verify `schema_version` (currently
   `2`), `coverage.complete`, and `diagnostics` before treating totals as exhaustive.
+  In JSONL, `schema_version` and `coverage.complete` appear on the `summary` record,
+  while diagnostics are emitted as separate `diagnostic` and `agent_diagnostic` records.
   Damaged or truncated files become coverage gaps rather than silent drops.
-- **Unknown is never zero**: missing token counts stay `null` (JSON/YAML) or `-` (human
-  tables); never treat unknown values as `0`.
-- **Token conservation and subsets**: `total` equals
-  `uncached_input + cache_read + cache_write + output`. `reasoning` is a subset of
-  `output` (never add it to `total`). When recorded, `cache_write_5m` and
-  `cache_write_1h` partition `cache_write`.
+- **Unknown is never zero**: unknown token categories are omitted from `tokens` objects
+  in JSON, JSONL, and YAML (while nullable metadata fields such as `date`, `thread`, and
+  `session` serialize as `null`) and render as `-` in human and Markdown tables; never
+  treat missing values as `0`.
+- **Token conservation and subsets**: `total` sums
+  `uncached_input + cache_read + cache_write + output` (plus `provider_only` when
+  present). `reasoning` is a subset of `output` (never add it to `total`). `cache_write`
+  partitions across `cache_write_5m`, `cache_write_1h`, and `cache_write_unspecified`.
 - **List-price estimates vs billing**: cost figures are offline API list-price estimates
   from the embedded catalog (`urollup-2026.12`), not provider invoices or subscription
   charges. Always check `pricing` coverage (`priced_requests`,
   `default_assumed_requests`, `partially_priced_requests`, `unpriced_requests`,
   `priced_tokens`, `unpriced_tokens`). Pass `--require-priced` when unpriced requests
   must fail the command (exit `3`).
-- **Ownership and multi-model overlap**: `owned` counts requests attributed to a thread;
-  `inclusive` adds spawned subagent descendants.
-  In `BY MODEL` breakdowns, summed model request counts can exceed unique total requests
+- **Ownership, scope, and multi-model overlap**: `RequestCounts` splits requests by
+  ownership into `owned`, `ambiguous`, and `unknown`; descendant inclusion is controlled
+  by `--scope self|descendants` (while `inclusive_input_tokens` means
+  `uncached_input + cache_read + cache_write`). In `MODEL BREAKDOWN`
+  (`breakdowns.model`), summed model request counts can exceed unique total requests
   when one request records multiple model components, while token totals remain
   conserved.
 

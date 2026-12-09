@@ -168,7 +168,21 @@ pub(crate) fn install(content: &str, targets: &[PathBuf]) -> Result<Vec<Outcome>
     for target in targets {
         let current = match fs::read(target) {
             Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // `fs::read` follows symlinks, so a dangling symlink reports `NotFound`.
+                // Refuse any existing symlink entry as foreign rather than replacing it.
+                match fs::symlink_metadata(target) {
+                    Ok(_) => return Err(InstallError::Foreign(target.clone())),
+                    Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => None,
+                    Err(source) => {
+                        return Err(InstallError::Io {
+                            path: target.clone(),
+                            source,
+                            completed: Vec::new(),
+                        });
+                    }
+                }
+            }
             Err(source) => {
                 return Err(InstallError::Io {
                     path: target.clone(),
@@ -256,6 +270,10 @@ mod tests {
         assert!(rendered.contains("urollup `0.1.0`"), "{rendered}");
         assert!(!rendered.contains(VERSION_PLACEHOLDER), "{rendered}");
         assert!(is_generated(rendered.as_bytes()));
+        assert!(
+            !rendered.contains("urollup@latest"),
+            "skill must never suggest unpinned @latest runners"
+        );
     }
 
     #[test]
@@ -392,6 +410,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_dangling_symlink_is_refused_as_foreign_before_anything_is_written() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let files = targets(sandbox.path(), TargetScope::Project);
+        let dangling = &files[1];
+        fs::create_dir_all(dangling.parent().expect("parent")).expect("create dir");
+        std::os::unix::fs::symlink(sandbox.path().join("does-not-exist"), dangling)
+            .expect("create dangling symlink");
+
+        match install(GENERATED, &files) {
+            Err(InstallError::Foreign(path)) => assert_eq!(&path, dangling),
+            other => panic!("expected a foreign refusal for dangling symlink, got {other:?}"),
+        }
+        assert!(!files[0].exists(), "the first target is not written when the second is refused");
+        assert!(
+            fs::symlink_metadata(dangling).expect("symlink still exists").file_type().is_symlink()
+        );
+    }
+
+    #[test]
     fn user_home_resolution_rejects_missing_or_empty_values() {
         assert!(resolve_user_home_from(None, None, None, None).is_err());
         assert!(resolve_user_home_from(Some(OsString::new()), None, None, None).is_err());
@@ -399,5 +437,36 @@ mod tests {
             resolve_user_home_from(Some(OsString::from("/tmp/example")), None, None, None).unwrap(),
             PathBuf::from("/tmp/example")
         );
+        #[cfg(not(windows))]
+        {
+            assert!(
+                resolve_user_home_from(None, Some(OsString::from("C:\\Users\\demo")), None, None)
+                    .is_err(),
+                "non-Windows must ignore USERPROFILE"
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_user_home_from(
+                    Some(OsString::from("C:\\fallback")),
+                    Some(OsString::from("C:\\Users\\demo")),
+                    Some(OsString::from("D:")),
+                    Some(OsString::from("\\other")),
+                )
+                .unwrap(),
+                PathBuf::from("C:\\Users\\demo")
+            );
+            assert_eq!(
+                resolve_user_home_from(
+                    None,
+                    None,
+                    Some(OsString::from("C:")),
+                    Some(OsString::from("\\Users\\drive")),
+                )
+                .unwrap(),
+                PathBuf::from("C:\\Users\\drive")
+            );
+        }
     }
 }
