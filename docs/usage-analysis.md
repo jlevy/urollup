@@ -5,9 +5,10 @@ author: Joshua Levy with LLM assistance
 ---
 # Usage Analysis and List-Price Estimates
 
-urollup currently reports Claude Code and Codex token usage by day, session and selected
-report dimensions. The full workflow for jointly slicing calendar periods, providers,
-models, cache behavior, tools, time and estimated API cost is planned.
+urollup currently reports Claude Code, Codex and Gemini Antigravity token usage by day,
+session and selected report dimensions.
+The full workflow for jointly slicing calendar periods, providers, models, cache
+behavior, tools, time and estimated API cost is planned.
 The [workflow plan](project/specs/active/plan-2026-09-20-usage-analysis-workflow.md)
 tracks implementation and acceptance.
 
@@ -137,7 +138,8 @@ JSON output uses these token fields and omits a field that no counted request re
 Tables show at most one cache-write total: `report` breakdowns fold input categories
 into an `INPUT` column, `daily` breaks out `UNCACHED`, `CACHE READ`, `CACHE WRITE` and
 `OUTPUT`, and `sessions` shows `FIRST`, `LAST`, `REQUESTS`, `TOKENS`, `COST` and
-`STATUS`; the write lifetimes appear only in JSON.
+`STATUS`; the write lifetimes appear only in structured formats (`json`, `jsonl`,
+`yaml`).
 
 Claude input counters exclude cache reads and writes.
 Codex input counters are read as including cache reads and cache writes, an inference

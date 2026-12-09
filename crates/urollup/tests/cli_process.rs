@@ -1210,4 +1210,38 @@ fn multi_view_full_report_and_last_and_sessions_top_work_end_to_end() {
         .output()
         .expect("urollup runs");
     assert_eq!(bad_last.status.code(), Some(2));
+
+    // `report --last <N>` without a daily-bearing view exits 2 immediately (no silent ignore).
+    let report_last_no_daily = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--last", "7", "--no-default-sources"])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(report_last_no_daily.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&report_last_no_daily.stderr).contains("--last"));
+
+    // `--view agents` alone renders only agent sections (no top-level TOTALS).
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--view", "agents", "--color", "never"]).args(base_sources);
+    let agents_only = cmd.output().expect("urollup runs");
+    assert_eq!(agents_only.status.code(), Some(0));
+    let agents_only_out = String::from_utf8(agents_only.stdout).unwrap();
+    assert!(agents_only_out.contains("AGENT: CLAUDE"), "{agents_only_out}");
+    assert!(agents_only_out.find("AGENT:").unwrap() < agents_only_out.find("TOTALS").unwrap());
+
+    // `--full --no-cost --require-priced` omits `known_amounts` in JSON and still exits 3 on unpriced Antigravity rows.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--full", "--no-cost", "--require-priced", "--format", "json"])
+        .args(base_sources);
+    let full_nocost_req = cmd.output().expect("urollup runs");
+    assert_eq!(full_nocost_req.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&full_nocost_req.stdout).contains("\"known_amounts\""));
+
+    // `--full --since` keeps every day in the window (does not apply the default 14-day cap).
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+    cmd.args(["report", "--all", "--full", "--since", "2020-01-01", "--format", "json"])
+        .args(base_sources);
+    let full_since = cmd.output().expect("urollup runs");
+    assert_eq!(full_since.status.code(), Some(0));
+    let full_since_val: serde_json::Value = serde_json::from_slice(&full_since.stdout).unwrap();
+    assert_eq!(full_since_val["daily"]["shown_days"], full_since_val["daily"]["total_days"]);
 }

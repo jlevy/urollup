@@ -3839,7 +3839,7 @@ Sources and session selection, accepted by every reading command:
 | `--until` | End a half-open time interval; on summary input, bounds clip to 15-minute buckets | [§6.1](#61-workflows-and-session-selection), [§5.2](#52-usage-summary-format) | 1 |
 | `--timezone` | Set the zone for time filters and calendar buckets, the system timezone by default | [§4.3](#43-time-grouping-and-percentiles) | 1 |
 | `--week-start` | Set the first day of calendar weeks, Monday by default | [§4.3](#43-time-grouping-and-percentiles) | 1 |
-| `--last` | Select the n most recent calendar periods of a calendar report, resolved to absolute bounds | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.5), Candidate |
+| `--last` | Limit `daily` or embedded `report` daily sections to the trailing N active dates (`N` or `all`) | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--whole-sessions` | Include all usage of every session with usage inside the interval | [§6.1](#61-workflows-and-session-selection) | 1 (0.5), Candidate |
 | `--scope` | Choose `self` or `descendants`, whether selected sessions bring their spawned subagent threads | [§4.2](#42-ownership-and-totals), [§6.1](#61-workflows-and-session-selection) | 1 (0.1) |
 | `--source` | Add a root, log, summary or bundle; the one input flag for every kind; repeatable | [§2.1](#21-dialects-and-discovery), [§6.3](#63-commands) | 1, Candidate |
@@ -3850,19 +3850,22 @@ Queries and output:
 
 | Flag | Purpose | Home section | Phase |
 | --- | --- | --- | --- |
-| `--format` | Choose table, JSON, JSONL, CSV or Markdown output, or `summary` or `bundle` for `export` and `merge` | [§6.4](#64-queries-output-formats-and-streams), [§5.1](#51-portable-inputs-and-artifacts) | 1 (0.1–0.5) |
+| `--format` | Choose `table`, `text`, `markdown` (`md`), `json`, `jsonl`, `yaml`, or planned `csv`/`summary`/`bundle` output | [§6.4](#64-queries-output-formats-and-streams), [§5.1](#51-portable-inputs-and-artifacts) | 1 (0.1–0.5) |
+| `--bar-size` | Width of proportional share bars in human output (`10` default for `text`, `0` for `table`; `0` hides bars) | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
+| `--view` | Select `report` sections (`summary`, `breakdowns`, `daily`, `agents`, `sessions`, `full`) from a single ingest pass | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
+| `--full` | Shorthand for `report --view full` (summary, breakdowns, recent daily and per-agent sections) | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--output` | Write the result to a file or bundle, published atomically | [§6.4](#64-queries-output-formats-and-streams) | 1 |
 | `--group-by` | Group rows by properties such as agent, project, account, model, effort, purpose or tool | [§4.3](#43-time-grouping-and-percentiles), [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1–0.5) |
-| `--top` | Show only the top N rows per `report` breakdown table (rolling remaining rows into an `other` row); JSON output stays complete | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
+| `--top` | Show only the top N rows per `report` breakdown or `sessions` table (rolling remaining rows into an `other` row); JSON, JSONL and YAML output stay complete | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--query` | Rerun a saved `QuerySpec`, which is also the input to `check` | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.5); `check` in 2 |
 | `--sort` | Set the ordering of result rows | [§6.4](#64-queries-output-formats-and-streams) | 1 |
 | `--limit` | Cap the number of result rows | [§6.4](#64-queries-output-formats-and-streams) | 1 |
 | `--strict` | Exit 3 on any coverage gap, including unresolved usage | [§6.4](#64-queries-output-formats-and-streams), [§5.3](#53-exact-aggregation) | 1 (0.5), Candidate |
 | `--require-priced` | Exit 3 when any tokens are unpriced | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.4) |
-| `--compact` | Force the narrow terminal table layout | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.5), Candidate |
+| `--compact` | Force the narrow terminal table layout | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--color` | Choose `auto`, `always` or `never` for human-facing terminal color; `NO_COLOR` turns it off unconditionally and `FORCE_COLOR` forces automatic mode | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1), Confirmed |
 | `--no-progress` | Disable interactive progress unconditionally | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1), Confirmed |
-| `--no-cost` | Omit amounts from tables and JSON while pricing coverage still appears | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.5), Candidate |
+| `--no-cost` | Omit monetary amounts from tables, Markdown, JSON, JSONL and YAML while pricing coverage still appears | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--annotation-set` | Group by a named, imported annotation set | [§3.5](#35-purpose-and-annotations) | 2, Candidate |
 | `--baseline` | Name the baseline saved JSON report for `compare` | [§6.3](#63-commands) | 2 |
 | `--candidate` | Name the saved JSON report that `compare` checks against the baseline | [§6.3](#63-commands) | 2 |

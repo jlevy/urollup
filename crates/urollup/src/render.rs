@@ -673,9 +673,8 @@ fn write_sessions_table(
             };
             let mut cells = Vec::with_capacity(columns.len());
             if show_bars {
-                let row_tokens = row.tokens.total.unwrap_or(0);
-                cells.push(Cell::bar(row_tokens, section_total_tokens, options.bar_size));
-                cells.push(Cell::share(row_tokens, section_total_tokens));
+                cells.push(Cell::bar(row.tokens.total, section_total_tokens, options.bar_size));
+                cells.push(Cell::share(row.tokens.total, section_total_tokens));
             }
             cells.push(Cell::name(display_session_id(row)));
             cells.push(Cell::plain(row.agent.clone()));
@@ -864,6 +863,13 @@ pub(crate) fn report(
         let _ = writeln!(output, "{}", paint(&heading, STYLE_HEADING, color));
         write_daily_table(&mut output, &daily_section.rows, None, options);
     }
+    let rendered_agents = view_enabled(document, "agents") && !document.agents.is_empty();
+    if rendered_agents && view_enabled(document, "summary") {
+        write_diagnostics(&mut output, &document.diagnostics, color);
+        if !document.diagnostics.is_empty() {
+            leading_blank = true;
+        }
+    }
     if view_enabled(document, "agents") {
         for section in &document.agents {
             write_agent_section(&mut output, section, options, top, &mut leading_blank);
@@ -875,7 +881,15 @@ pub(crate) fn report(
         if leading_blank {
             let _ = writeln!(output);
         }
-        let _ = writeln!(output, "{}", paint("SESSIONS", STYLE_HEADING, color));
+        if rendered_agents {
+            let divider = "=".repeat(72);
+            let _ = writeln!(output, "{}", paint(&divider, STYLE_DETAIL, color));
+            let _ = writeln!(output, "{}", paint("COMBINED SESSIONS", STYLE_HEADING, color));
+            let _ = writeln!(output, "{}", paint(&divider, STYLE_DETAIL, color));
+            let _ = writeln!(output);
+        } else {
+            let _ = writeln!(output, "{}", paint("SESSIONS", STYLE_HEADING, color));
+        }
         write_sessions_table(
             &mut output,
             &sessions_section.rows,
@@ -885,7 +899,7 @@ pub(crate) fn report(
             top,
         );
     }
-    if view_enabled(document, "summary") || document.agents.is_empty() {
+    if !rendered_agents {
         write_diagnostics(&mut output, &document.diagnostics, color);
     }
     output
@@ -1621,6 +1635,10 @@ pub(crate) fn report_markdown(
         let _ = writeln!(output, "\n## {}\n", daily_section_markdown_heading(daily_section));
         write_markdown_daily_table(&mut output, &daily_section.rows, None, no_cost);
     }
+    let rendered_agents = view_enabled(document, "agents") && !document.agents.is_empty();
+    if rendered_agents && view_enabled(document, "summary") {
+        write_markdown_diagnostics(&mut output, "##", &document.diagnostics);
+    }
     if view_enabled(document, "agents") {
         for section in &document.agents {
             let _ = writeln!(output, "\n---\n\n## Agent: {}", capitalize_group(&section.agent));
@@ -1655,7 +1673,11 @@ pub(crate) fn report_markdown(
     if view_enabled(document, "sessions")
         && let Some(sessions_section) = &document.sessions
     {
-        let _ = writeln!(output, "\n## Sessions\n");
+        if rendered_agents {
+            let _ = writeln!(output, "\n---\n\n## Combined Sessions\n");
+        } else {
+            let _ = writeln!(output, "\n## Sessions\n");
+        }
         write_markdown_sessions_table(
             &mut output,
             &sessions_section.rows,
@@ -1665,7 +1687,7 @@ pub(crate) fn report_markdown(
             no_cost,
         );
     }
-    if view_enabled(document, "summary") || document.agents.is_empty() {
+    if !rendered_agents {
         write_markdown_diagnostics(&mut output, "##", &document.diagnostics);
     }
     output
@@ -2532,10 +2554,12 @@ mod tests {
         let plain_sessions = super::sessions(
             &sessions_doc,
             super::RenderOptions { color: false, bar_size: 10, compact: false, no_cost: false },
+            std::num::NonZeroUsize::new(1),
         );
         let color_sessions = super::sessions(
             &sessions_doc,
             super::RenderOptions { color: true, bar_size: 10, compact: false, no_cost: false },
+            std::num::NonZeroUsize::new(1),
         );
         assert!(color_sessions.contains('\u{1b}'));
         assert_eq!(strip_ansi(&color_sessions), plain_sessions);
@@ -2543,10 +2567,112 @@ mod tests {
         let compact_sessions = super::sessions(
             &sessions_doc,
             super::RenderOptions { color: false, bar_size: 0, compact: true, no_cost: true },
+            None,
         );
         assert!(!compact_sessions.contains("FIRST"));
         assert!(!compact_sessions.contains("STATUS"));
         assert!(!compact_sessions.contains("Estimate  "));
+    }
+
+    #[test]
+    fn multi_view_full_report_ansi_strip_parity_and_combined_sessions_divider() {
+        use std::collections::BTreeMap;
+        use std::num::NonZeroUsize;
+        use urollup_core::query::{
+            AgentReportSection, AggregateTotals, CacheSummary, DailyRow, DailySection,
+            DiagnosticSummary, ReportDocument, SessionsSection, SideTotals, SizeSummary,
+        };
+
+        let timezone = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let totals = AggregateTotals {
+            requests: RequestCounts { owned: 2, ..RequestCounts::default() },
+            tokens: TokenCounts { total: Some(200), ..TokenCounts::default() },
+            unresolved: SideTotals::default(),
+            possible: SideTotals::default(),
+        };
+        let daily_section = DailySection {
+            total_days: 20,
+            shown_days: 1,
+            rows: vec![DailyRow {
+                date: Some("2026-05-01".to_owned()),
+                requests: RequestCounts { owned: 2, ..RequestCounts::default() },
+                tokens: TokenCounts { total: Some(200), ..TokenCounts::default() },
+                cost: CostSummary::default(),
+            }],
+        };
+        let diag = DiagnosticSummary {
+            code: "corrupted-line".to_owned(),
+            count: 1,
+            detail: "bad record".to_owned(),
+        };
+        let doc = ReportDocument {
+            schema_version: 2,
+            query: QueryMetadata::new("report", "all", Scope::SelfOnly, &timezone),
+            coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
+            pricing: PricingSummary::default(),
+            cache: CacheSummary::default(),
+            diagnostics: vec![diag.clone()],
+            totals: totals.clone(),
+            breakdowns: BTreeMap::new(),
+            sizes: SizeSummary::default(),
+            views: vec![
+                "summary".to_owned(),
+                "breakdowns".to_owned(),
+                "daily".to_owned(),
+                "agents".to_owned(),
+                "sessions".to_owned(),
+            ],
+            daily: Some(daily_section.clone()),
+            agents: vec![AgentReportSection {
+                agent: "codex".to_owned(),
+                coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
+                pricing: PricingSummary::default(),
+                cache: CacheSummary::default(),
+                diagnostics: vec![diag],
+                totals,
+                breakdowns: BTreeMap::new(),
+                sizes: SizeSummary::default(),
+                daily: daily_section,
+            }],
+            sessions: Some(SessionsSection {
+                rows: vec![SessionRow {
+                    thread: Some("thr-1".to_owned()),
+                    session: Some("sess-1".to_owned()),
+                    agent: "codex".to_owned(),
+                    project: Some("demo".to_owned()),
+                    requests: RequestCounts { owned: 2, ..RequestCounts::default() },
+                    tokens: TokenCounts { total: Some(200), ..TokenCounts::default() },
+                    cost: CostSummary::default(),
+                    first_date: Some("2026-05-01".to_owned()),
+                    last_date: Some("2026-05-01".to_owned()),
+                    undated_requests: 0,
+                    partial: false,
+                }],
+            }),
+        };
+        let plain = super::report(
+            &doc,
+            super::RenderOptions { color: false, bar_size: 10, compact: false, no_cost: false },
+            NonZeroUsize::new(5),
+        );
+        let colored = super::report(
+            &doc,
+            super::RenderOptions { color: true, bar_size: 10, compact: false, no_cost: false },
+            NonZeroUsize::new(5),
+        );
+        assert!(colored.contains('\u{1b}'));
+        assert_eq!(strip_ansi(&colored), plain);
+        assert!(plain.contains("COMBINED SESSIONS"), "{plain}");
+        assert!(plain.find("DIAGNOSTICS").unwrap() < plain.find("AGENT: CODEX").unwrap());
+
+        let md = super::report_markdown(&doc, NonZeroUsize::new(5), false);
+        assert!(md.contains("---\n\n## Combined Sessions\n"), "{md}");
+        assert!(md.find("## Diagnostics").unwrap() < md.find("## Agent: Codex").unwrap());
+
+        let jsonl = super::report_jsonl(&doc, false).expect("multi-view jsonl");
+        let first: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+        assert_eq!(first["daily_section"]["shown_days"], 1);
+        assert_eq!(first["daily_section"]["total_days"], 20);
     }
 
     fn strip_ansi(input: &str) -> String {

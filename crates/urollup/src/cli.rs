@@ -1506,6 +1506,19 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             crate::render::MAX_BAR_SIZE
         )));
     }
+    if let Command::Report(report_args) = command
+        && report_args.last.is_some()
+    {
+        let has_daily_view = report_args.full
+            || report_args.view.iter().any(|view| {
+                matches!(view, ReportViewArg::Daily | ReportViewArg::Agents | ReportViewArg::Full)
+            });
+        if !has_daily_view {
+            return Err(Failure::usage(
+                "--last on `report` requires `--full` or `--view` including `daily` or `agents`",
+            ));
+        }
+    }
     let render_options = crate::render::RenderOptions {
         color,
         bar_size,

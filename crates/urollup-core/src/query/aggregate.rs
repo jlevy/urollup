@@ -236,12 +236,18 @@ fn report_inner(
     let daily_limit = options.effective_daily_limit(window.is_active());
 
     let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
-    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref(), window)?;
+    let scope = SelectionScope {
+        selected,
+        all,
+        selected_agents: selected_agents.as_ref(),
+        total_source_count: sources.len(),
+    };
+    let filter = RequestFilter::from_window(window);
+    let aggregate = aggregate_totals(sources, scope, filter)?;
     // The report reads the selected requests multiple times, so collect pointer-wide
     // references once along with per-source slices so `SelectedRequest` stays 8 bytes.
-    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all, window);
-    let coverage =
-        coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
+    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all, filter);
+    let coverage = coverage_summary(sources, scope, &requests, &aggregate)?;
     let (pricing, breakdowns, daily_map) = pricing_breakdowns_and_daily(
         &requests,
         &source_ranges,
@@ -256,9 +262,8 @@ fn report_inner(
             sources,
             &AgentSectionContext {
                 index,
-                selected,
-                all,
-                window,
+                scope,
+                filter,
                 timezone,
                 groups: &options.groups,
                 daily_limit,
@@ -300,7 +305,7 @@ fn report_inner(
         coverage,
         pricing,
         cache,
-        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
+        diagnostics: diagnostic_summaries(sources, scope)?,
         breakdowns,
         sizes: size_summary(&requests)?,
         totals: aggregate.totals,
@@ -311,11 +316,40 @@ fn report_inner(
     })
 }
 
-struct AgentSectionContext<'a> {
-    index: &'a SessionIndex,
+#[derive(Clone, Copy)]
+struct RequestFilter<'a> {
+    window: TimeWindow,
+    min_local_date: Option<(Date, &'a ResolvedTimeZone)>,
+}
+
+impl RequestFilter<'_> {
+    const fn from_window(window: TimeWindow) -> Self {
+        Self { window, min_local_date: None }
+    }
+
+    fn matches(self, request: &Request) -> bool {
+        if !self.window.contains(request_timestamp(request)) {
+            return false;
+        }
+        if let Some((min_date, tz)) = self.min_local_date {
+            return request_date(request, tz).is_some_and(|date| date >= min_date);
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SelectionScope<'a> {
     selected: &'a BTreeSet<AnalyticalId>,
     all: bool,
-    window: TimeWindow,
+    selected_agents: Option<&'a BTreeSet<Agent>>,
+    total_source_count: usize,
+}
+
+struct AgentSectionContext<'a> {
+    index: &'a SessionIndex,
+    scope: SelectionScope<'a>,
+    filter: RequestFilter<'a>,
     timezone: Option<&'a ResolvedTimeZone>,
     groups: &'a BTreeSet<GroupBy>,
     daily_limit: Option<usize>,
@@ -332,27 +366,15 @@ fn build_agent_sections(
     let agent_groups = agent_section_groups(ctx.groups);
     let mut sections = Vec::with_capacity(by_agent.len());
     for (agent, agent_sources) in by_agent {
-        let selected_agents =
-            (!ctx.all).then(|| selected_agents_from_index(ctx.index, ctx.selected));
-        let aggregate = aggregate_totals(
+        let aggregate = aggregate_totals(&agent_sources, ctx.scope, ctx.filter)?;
+        let (requests, source_ranges) = collect_selected_by_source(
             &agent_sources,
-            ctx.selected,
-            ctx.all,
-            selected_agents.as_ref(),
-            ctx.window,
-        )?;
-        let (requests, source_ranges) =
-            collect_selected_by_source(&agent_sources, ctx.selected, ctx.all, ctx.window);
-        let coverage = coverage_summary(
-            &agent_sources,
-            ctx.selected,
-            ctx.all,
-            selected_agents.as_ref(),
-            &requests,
-            &aggregate,
-        )?;
-        let diagnostics =
-            diagnostic_summaries(&agent_sources, ctx.selected, ctx.all, selected_agents.as_ref())?;
+            ctx.scope.selected,
+            ctx.scope.all,
+            ctx.filter,
+        );
+        let coverage = coverage_summary(&agent_sources, ctx.scope, &requests, &aggregate)?;
+        let diagnostics = diagnostic_summaries(&agent_sources, ctx.scope)?;
         let has_activity = aggregate.totals.requests.total()? > 0
             || aggregate.totals.unresolved.requests > 0
             || aggregate.totals.possible.requests > 0
@@ -420,15 +442,14 @@ fn build_daily_section(
 ) -> Result<DailySection, QueryError> {
     let mut rows = daily_rows_from_map(dated)?;
     let total_days = rows.len();
+    let dated_count = rows.iter().filter(|row| row.date.is_some()).count();
     if let Some(limit) = last_days
-        && rows.len() > limit
+        && dated_count > limit
     {
         let mut dated_rows: Vec<DailyRow> =
             rows.into_iter().filter(|row| row.date.is_some()).collect();
-        if dated_rows.len() > limit {
-            let keep_from = dated_rows.len() - limit;
-            dated_rows.drain(..keep_from);
-        }
+        let keep_from = dated_rows.len() - limit;
+        dated_rows.drain(..keep_from);
         rows = dated_rows;
     }
     let shown_days = rows.len();
@@ -481,10 +502,11 @@ pub fn daily_with_last(
     timezone: &ResolvedTimeZone,
     last_days: Option<LastDays>,
 ) -> Result<DailyDocument, QueryError> {
-    let mut window = metadata.window;
+    let window = metadata.window;
+    let mut filter = RequestFilter::from_window(window);
     if let Some(LastDays::Count(limit)) = last_days {
         let mut distinct_dates: BTreeSet<Date> = BTreeSet::new();
-        for request in selected_requests(sources, selected, all, window) {
+        for request in selected_requests(sources, selected, all, filter) {
             if let Some(date) = request_date(request.0, timezone) {
                 distinct_dates.insert(date);
             }
@@ -492,24 +514,19 @@ pub fn daily_with_last(
         if distinct_dates.len() > limit.get()
             && let Some(min_date) = distinct_dates.iter().rev().nth(limit.get() - 1).copied()
         {
-            let zoned = timezone
-                .zone
-                .to_ambiguous_zoned_datetime(min_date.at(0, 0, 0, 0))
-                .compatible()
-                .map_err(|error| QueryError::InvalidTimeBound {
-                    flag: "--last",
-                    value: limit.to_string(),
-                    detail: error.to_string(),
-                })?;
-            let cutoff = zoned.timestamp();
-            window.since = Some(window.since.map_or(cutoff, |existing| existing.max(cutoff)));
+            filter.min_local_date = Some((min_date, timezone));
         }
     }
     let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
-    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref(), window)?;
-    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all, window);
-    let coverage =
-        coverage_summary(sources, selected, all, selected_agents.as_ref(), &requests, &aggregate)?;
+    let scope = SelectionScope {
+        selected,
+        all,
+        selected_agents: selected_agents.as_ref(),
+        total_source_count: sources.len(),
+    };
+    let aggregate = aggregate_totals(sources, scope, filter)?;
+    let (requests, source_ranges) = collect_selected_by_source(sources, selected, all, filter);
+    let coverage = coverage_summary(sources, scope, &requests, &aggregate)?;
     let mut dated: BTreeMap<Option<String>, Accumulator> = BTreeMap::new();
     let mut pricing_acc = PricingAccumulator::default();
     for (agent, range) in source_ranges {
@@ -531,7 +548,7 @@ pub fn daily_with_last(
         coverage,
         pricing: pricing_acc.into_summary(),
         rows,
-        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
+        diagnostics: diagnostic_summaries(sources, scope)?,
     })
 }
 
@@ -573,16 +590,16 @@ pub fn sessions(
 ) -> Result<SessionsDocument, QueryError> {
     let window = metadata.window;
     let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
-    let aggregate = aggregate_totals(sources, selected, all, selected_agents.as_ref(), window)?;
-    let selected_reqs: Vec<_> = selected_requests(sources, selected, all, window).collect();
-    let coverage = coverage_summary(
-        sources,
+    let scope = SelectionScope {
         selected,
         all,
-        selected_agents.as_ref(),
-        &selected_reqs,
-        &aggregate,
-    )?;
+        selected_agents: selected_agents.as_ref(),
+        total_source_count: sources.len(),
+    };
+    let filter = RequestFilter::from_window(window);
+    let aggregate = aggregate_totals(sources, scope, filter)?;
+    let selected_reqs: Vec<_> = selected_requests(sources, selected, all, filter).collect();
+    let coverage = coverage_summary(sources, scope, &selected_reqs, &aggregate)?;
     let (rows, pricing) = build_session_rows(sources, index, selected, all, window, timezone)?;
     Ok(SessionsDocument {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -590,7 +607,7 @@ pub fn sessions(
         coverage,
         pricing,
         rows,
-        diagnostics: diagnostic_summaries(sources, selected, all, selected_agents.as_ref())?,
+        diagnostics: diagnostic_summaries(sources, scope)?,
     })
 }
 
@@ -654,7 +671,9 @@ fn build_session_rows(
                 Counting::CopyOnly => {}
             }
         }
-        for selected_request in source_requests(source.ingested, selected, all, window) {
+        for selected_request in
+            source_requests(source.ingested, selected, all, RequestFilter::from_window(window))
+        {
             let ownership = &selected_request.0.ownership;
             let group = match ownership {
                 Ownership::Owned { thread } => SessionGroup::Thread(thread.clone()),
@@ -778,10 +797,8 @@ struct AggregatedTotals {
 
 fn aggregate_totals(
     sources: &[QuerySource<'_>],
-    selected: &BTreeSet<AnalyticalId>,
-    all: bool,
-    selected_agents: Option<&BTreeSet<Agent>>,
-    window: TimeWindow,
+    scope: SelectionScope<'_>,
+    filter: RequestFilter<'_>,
 ) -> Result<AggregatedTotals, QueryError> {
     let mut partial_reasons = BTreeSet::new();
     let mut requests = RequestCounts::default();
@@ -792,9 +809,9 @@ fn aggregate_totals(
     let mut possible_tokens = TokenMeasures::default();
     let mut unowned_excluded_requests = 0_u64;
     let mut unowned_excluded_tokens = TokenMeasures::default();
-    let in_window = |request: &Request| window.contains(request_timestamp(request));
+    let in_window = |request: &Request| filter.matches(request);
     for source in sources {
-        if all {
+        if scope.all {
             let source_totals = ledger_totals_filtered(&source.ingested.ledger, in_window)?;
             if let Completeness::Partial(reasons) = source_totals.completeness {
                 partial_reasons.extend(reasons);
@@ -815,11 +832,16 @@ fn aggregate_totals(
             )?;
             unresolved_tokens = unresolved_tokens.checked_add(&source_totals.unresolved.tokens)?;
         } else {
-            if !source_is_active(source, selected, selected_agents, sources.len()) {
+            if !source_is_active(
+                source,
+                scope.selected,
+                scope.selected_agents,
+                scope.total_source_count,
+            ) {
                 continue;
             }
             let source_totals =
-                selection_totals_filtered(&source.ingested.ledger, selected, in_window)?;
+                selection_totals_filtered(&source.ingested.ledger, scope.selected, in_window)?;
             if let Completeness::Partial(reasons) = source_totals.completeness {
                 partial_reasons.extend(reasons);
             }
@@ -874,9 +896,7 @@ fn aggregate_totals(
 
 fn coverage_summary(
     sources: &[QuerySource<'_>],
-    selected: &BTreeSet<AnalyticalId>,
-    all: bool,
-    selected_agents: Option<&BTreeSet<Agent>>,
+    scope: SelectionScope<'_>,
     requests: &[SelectedRequest<'_>],
     aggregate: &AggregatedTotals,
 ) -> Result<CoverageSummary, QueryError> {
@@ -891,14 +911,21 @@ fn coverage_summary(
         requests_without_usage,
         complete,
         partial_reasons,
-        gaps: gap_summaries(sources, selected, all, selected_agents)?,
+        gaps: gap_summaries(sources, scope)?,
         unresolved: aggregate.totals.unresolved.clone(),
         possible: aggregate.totals.possible.clone(),
         unowned_excluded: aggregate.unowned_excluded.clone(),
         ..CoverageSummary::default()
     };
     for source in sources {
-        if !all && !source_is_active(source, selected, selected_agents, sources.len()) {
+        if !scope.all
+            && !source_is_active(
+                source,
+                scope.selected,
+                scope.selected_agents,
+                scope.total_source_count,
+            )
+        {
             continue;
         }
         summary.copies_excluded = checked_count(
@@ -937,9 +964,7 @@ fn request_touches_selection(request: &Request, selected: &BTreeSet<AnalyticalId
 
 fn gap_summaries(
     sources: &[QuerySource<'_>],
-    selected: &BTreeSet<AnalyticalId>,
-    all: bool,
-    selected_agents: Option<&BTreeSet<Agent>>,
+    scope: SelectionScope<'_>,
 ) -> Result<Vec<GapSummary>, QueryError> {
     struct GapAcc<'a> {
         count: u64,
@@ -949,11 +974,17 @@ fn gap_summaries(
     }
     let mut by_reason: BTreeMap<String, GapAcc<'_>> = BTreeMap::new();
     for source in sources {
-        let active = all || source_is_active(source, selected, selected_agents, sources.len());
+        let active = scope.all
+            || source_is_active(
+                source,
+                scope.selected,
+                scope.selected_agents,
+                scope.total_source_count,
+            );
         for gap in &source.ingested.ledger.gaps {
-            let relevant = all
+            let relevant = scope.all
                 || match &gap.thread {
-                    Some(thread) => selected.contains(thread),
+                    Some(thread) => scope.selected.contains(thread),
                     None => active,
                 };
             if !relevant {
@@ -998,13 +1029,11 @@ fn gap_summaries(
 /// with subject-less diagnostics from sources touching the selection.
 fn diagnostic_summaries(
     sources: &[QuerySource<'_>],
-    selected: &BTreeSet<AnalyticalId>,
-    all: bool,
-    selected_agents: Option<&BTreeSet<Agent>>,
+    scope: SelectionScope<'_>,
 ) -> Result<Vec<DiagnosticSummary>, QueryError> {
     let mut by_code: BTreeMap<DiagnosticCode, (u64, &Diagnostic)> = BTreeMap::new();
     for source in sources {
-        let relevant_requests: BTreeSet<&AnalyticalId> = if all {
+        let relevant_requests: BTreeSet<&AnalyticalId> = if scope.all {
             BTreeSet::new()
         } else {
             source
@@ -1012,19 +1041,26 @@ fn diagnostic_summaries(
                 .ledger
                 .requests
                 .values()
-                .filter(|request| request_touches_selection(request, selected))
+                .filter(|request| request_touches_selection(request, scope.selected))
                 .map(|request| &request.id)
                 .collect()
         };
-        let source_active =
-            all || source_is_active(source, selected, selected_agents, sources.len());
+        let source_active = scope.all
+            || source_is_active(
+                source,
+                scope.selected,
+                scope.selected_agents,
+                scope.total_source_count,
+            );
         let relevant = source.ingested.ledger.diagnostics.iter().filter(|diagnostic| {
-            if all {
+            if scope.all {
                 return true;
             }
             match &diagnostic.subject {
                 None => source_active,
-                Some(subject) => selected.contains(subject) || relevant_requests.contains(subject),
+                Some(subject) => {
+                    scope.selected.contains(subject) || relevant_requests.contains(subject)
+                }
             }
         });
         for diagnostic in relevant {
@@ -1071,13 +1107,16 @@ fn request_timestamp(request: &Request) -> Option<Timestamp> {
 
 /// Every source's counted requests inside the selection and time window, in source then
 /// ledger order.
-fn selected_requests<'a>(
-    sources: &[QuerySource<'a>],
-    selected: &BTreeSet<AnalyticalId>,
+fn selected_requests<'a, 'b>(
+    sources: &'b [QuerySource<'a>],
+    selected: &'b BTreeSet<AnalyticalId>,
     all: bool,
-    window: TimeWindow,
-) -> impl Iterator<Item = SelectedRequest<'a>> {
-    sources.iter().flat_map(move |source| source_requests(source.ingested, selected, all, window))
+    filter: RequestFilter<'b>,
+) -> impl Iterator<Item = SelectedRequest<'a>> + 'b
+where
+    'a: 'b,
+{
+    sources.iter().flat_map(move |source| source_requests(source.ingested, selected, all, filter))
 }
 
 /// Collects pointer-wide selected request references once and records each source's slice
@@ -1086,32 +1125,35 @@ fn collect_selected_by_source<'a>(
     sources: &[QuerySource<'a>],
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
-    window: TimeWindow,
+    filter: RequestFilter<'_>,
 ) -> (Vec<SelectedRequest<'a>>, Vec<(Agent, std::ops::Range<usize>)>) {
     let mut requests = Vec::new();
     let mut ranges = Vec::with_capacity(sources.len());
     for source in sources {
         let start = requests.len();
-        requests.extend(source_requests(source.ingested, selected, all, window));
+        requests.extend(source_requests(source.ingested, selected, all, filter));
         ranges.push((source.agent, start..requests.len()));
     }
     (requests, ranges)
 }
 
 /// One source's counted requests inside the selection and time window, in ledger order.
-fn source_requests<'a>(
+fn source_requests<'a, 'b>(
     ingested: &'a Ingested,
-    selected: &BTreeSet<AnalyticalId>,
+    selected: &'b BTreeSet<AnalyticalId>,
     all: bool,
-    window: TimeWindow,
-) -> impl Iterator<Item = SelectedRequest<'a>> {
+    filter: RequestFilter<'b>,
+) -> impl Iterator<Item = SelectedRequest<'a>> + 'b
+where
+    'a: 'b,
+{
     ingested
         .ledger
         .requests
         .values()
         .filter(|request| request.counting == Counting::Counted)
         .filter(move |request| all || request_is_inside(request, selected))
-        .filter(move |request| window.contains(request_timestamp(request)))
+        .filter(move |request| filter.matches(request))
         .map(SelectedRequest)
 }
 
@@ -2326,5 +2368,144 @@ mod tests {
         )
         .expect("daily --last all");
         assert_eq!(all_days.rows.len(), 3);
+
+        // Undated row consistency between `daily_with_last` and `report_with_options`:
+        // when dated_count == limit both keep undated; when dated_count > limit both drop it.
+        let mut undated = observation(3, "undated", true);
+        undated.timestamp = None;
+        let with_undated = reconciled(ReconcileInput {
+            requests: vec![
+                make_obs(0, "day-1", "2026-10-01T10:00:00Z"),
+                make_obs(1, "day-2", "2026-10-03T10:00:00Z"),
+                undated,
+            ],
+            ..ReconcileInput::default()
+        });
+        let undated_sources = [QuerySource { agent: Agent::Codex, ingested: &with_undated }];
+        let daily_keep = daily_with_last(
+            &undated_sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("daily", "all", Scope::SelfOnly, &tz),
+            &tz,
+            Some(LastDays::Count(NonZeroUsize::new(2).unwrap())),
+        )
+        .unwrap();
+        let report_keep = report_with_options(
+            &undated_sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &tz),
+            &tz,
+            &ReportOptions {
+                groups: BTreeSet::new(),
+                views: BTreeSet::from([ReportView::Daily]),
+                last_days: Some(LastDays::Count(NonZeroUsize::new(2).unwrap())),
+            },
+        )
+        .unwrap();
+        assert_eq!(daily_keep.rows, report_keep.daily.as_ref().unwrap().rows);
+        assert_eq!(daily_keep.rows.len(), 3);
+
+        let daily_drop = daily_with_last(
+            &undated_sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("daily", "all", Scope::SelfOnly, &tz),
+            &tz,
+            Some(LastDays::Count(NonZeroUsize::new(1).unwrap())),
+        )
+        .unwrap();
+        let report_drop = report_with_options(
+            &undated_sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &tz),
+            &tz,
+            &ReportOptions {
+                groups: BTreeSet::new(),
+                views: BTreeSet::from([ReportView::Daily]),
+                last_days: Some(LastDays::Count(NonZeroUsize::new(1).unwrap())),
+            },
+        )
+        .unwrap();
+        assert_eq!(daily_drop.rows, report_drop.daily.as_ref().unwrap().rows);
+        assert_eq!(daily_drop.rows.len(), 1);
+        assert_eq!(daily_drop.rows[0].date.as_deref(), Some("2026-10-03"));
+
+        // Post-midnight DST fall-back (`America/St_Johns` on 2010-11-07 rolled back 00:01 -> 23:01
+        // on 2010-11-06): `--last 1` must never leak 2010-11-06 via timestamp midnight cutoff.
+        let st_johns = ResolvedTimeZone::resolve(Some("America/St_Johns")).unwrap();
+        let dst_ingested = reconciled(ReconcileInput {
+            requests: vec![
+                // 2010-11-07T03:00:00Z is 2010-11-06 23:30:00-03:30 (NST after fall-back).
+                make_obs(10, "dst-prev", "2010-11-07T03:00:00Z"),
+                // 2010-11-07T04:00:00Z is 2010-11-07 00:30:00-03:30 (NST).
+                make_obs(11, "dst-curr", "2010-11-07T04:00:00Z"),
+            ],
+            ..ReconcileInput::default()
+        });
+        let dst_sources = [QuerySource { agent: Agent::Codex, ingested: &dst_ingested }];
+        let dst_last1 = daily_with_last(
+            &dst_sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("daily", "all", Scope::SelfOnly, &st_johns),
+            &st_johns,
+            Some(LastDays::Count(NonZeroUsize::new(1).unwrap())),
+        )
+        .unwrap();
+        assert_eq!(dst_last1.rows.len(), 1);
+        assert_eq!(dst_last1.rows[0].date.as_deref(), Some("2010-11-07"));
+
+        // Multi-agent unindexed selection must not mark inactive agents active via `source_count == 1`.
+        let mut inactive = reconciled(ReconcileInput::default());
+        inactive.ledger.diagnostics.push(crate::ledger::diagnostics::Diagnostic {
+            code: DiagnosticCode::UsageInconsistency,
+            occurrences: 1,
+            detail: "unrelated agent diagnostic".to_owned(),
+            subject: None,
+            evidence: Vec::new(),
+        });
+        let active = reconciled(ReconcileInput {
+            requests: vec![make_obs(20, "only-active", "2026-10-05T10:00:00Z")],
+            ..ReconcileInput::default()
+        });
+        let unindexed_thread = crate::ledger::identity::IdentityKey::new(
+            crate::ledger::identity::IdPrefix::Thread,
+            "coverage-test",
+            vec![crate::ledger::identity::KeyComponent::text("missing-thread")],
+        )
+        .derive_id()
+        .unwrap();
+        let explicit_selected = BTreeSet::from([unindexed_thread]);
+        let two_sources = [
+            QuerySource { agent: Agent::Claude, ingested: &inactive },
+            QuerySource { agent: Agent::Codex, ingested: &active },
+        ];
+        let scoped_doc = report_with_options(
+            &two_sources,
+            &SessionIndex::default(),
+            &explicit_selected,
+            false,
+            QueryMetadata::new("report", "session", Scope::SelfOnly, &tz),
+            &tz,
+            &ReportOptions {
+                groups: BTreeSet::new(),
+                views: BTreeSet::from([ReportView::Agents]),
+                last_days: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            scoped_doc.agents.is_empty(),
+            "inactive agents must stay excluded when total source_count > 1"
+        );
+        assert!(scoped_doc.diagnostics.is_empty());
     }
 }

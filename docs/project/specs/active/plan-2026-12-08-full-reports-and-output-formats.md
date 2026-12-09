@@ -185,37 +185,37 @@ All new work stacks formally on top of PR #50 (`feat/real-world-rollup-cleanups`
 
 ### Phase 1: Plan Spec & Structured/Document Formats (Layer 2)
 
-- [ ] Commit this spec and record `fdu` YAML emitter provenance in `PROVENANCE.md`.
-- [ ] Add dependency-free `crates/urollup/src/yaml.rs` adapted from `fdu`
+- [x] Commit this spec and record `fdu` YAML emitter provenance in `PROVENANCE.md`.
+- [x] Add dependency-free `crates/urollup/src/yaml.rs` adapted from `fdu`
   (`emit_scalar.rs`
   + `emit_yaml.rs`) with full YAML 1.1/1.2 scalar conformance corpus tests.
-- [ ] Add `OutputFormat::{Jsonl, Yaml, Markdown}` (with `md` alias) across `report`,
+- [x] Add `OutputFormat::{Jsonl, Yaml, Markdown}` (with `md` alias) across `report`,
   `daily` and `sessions`, ensuring machine and Markdown formats never emit ANSI escapes.
-- [ ] Add unit and CLI process tests covering JSON/YAML round-trip parity, JSONL line
+- [x] Add unit and CLI process tests covering JSON/YAML round-trip parity, JSONL line
   validity, and Markdown table formatting.
 
 ### Phase 2: Visual Text, Interactive Color & Presentation Flags (Layer 3)
 
-- [ ] Implement `fdu`-inspired semantic ANSI styling in `crates/urollup/src/render.rs`
+- [x] Implement `fdu`-inspired semantic ANSI styling in `crates/urollup/src/render.rs`
   with pad-before-style table rendering so colored output strips cleanly to plain
   output.
-- [ ] Add `OutputFormat::Text` with proportional share bars (`█`/`░`) and share
+- [x] Add `OutputFormat::Text` with proportional share bars (`█`/`░`) and share
   percentages, plus `--bar-size <N>`, `--compact` and `--no-cost` flags.
-- [ ] Add unit and CLI process tests verifying TTY color auto-detection, `--color
+- [x] Add unit and CLI process tests verifying TTY color auto-detection, `--color
   always|never|auto`, `NO_COLOR`, `FORCE_COLOR`, ANSI-strip alignment parity, bar width
   bounds, compact layout and `--no-cost`.
 
 ### Phase 3: Single-Ingest Full Multi-View Reports (Layer 4)
 
-- [ ] Add `ReportView`, `ReportOptions`, `DailySection`, `AgentReportSection`,
+- [x] Add `ReportView`, `ReportOptions`, `DailySection`, `AgentReportSection`,
   `SessionsSection` and `report_with_options` in `urollup-core::query`, plus `--last`
   calendar slicing in `daily` and `report`.
-- [ ] Wire `report --view <VIEW>`, `report --full`, `report`/`daily --last <N|all>`, and
+- [x] Wire `report --view <VIEW>`, `report --full`, `report`/`daily --last <N|all>`, and
   `sessions --top <N>` in `crates/urollup/src/cli.rs`.
-- [ ] Render all multi-view sections (`summary`, `breakdowns`, `daily`, `agents`,
+- [x] Render all multi-view sections (`summary`, `breakdowns`, `daily`, `agents`,
   `sessions`, `full`) across all 6 formats (`table`, `text`, `markdown`, `json`,
   `jsonl`, `yaml`).
-- [ ] Update `docs/usage-analysis.md`, `docs/urollup-design.md`, goldens, and run
+- [x] Update `docs/usage-analysis.md`, `docs/urollup-design.md`, goldens, and run
   end-to-end verification on local multi-agent logs.
 
 ## Testing Strategy
