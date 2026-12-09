@@ -149,7 +149,10 @@ Options:
       --max-ram <SIZE>           Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
       --max-rows <N>             Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
       --require-priced           Exit with status 3 if any counted request or token lacks a matching list-price rate
-      --top <N>                  Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
+      --view <VIEW>              Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents) [possible values: summary, breakdowns, daily, agents, sessions, full]
+      --full                     Shorthand for `--view full` (summary, breakdowns, recent daily, and per-agent sections)
+      --last <N|all>             Limit embedded `daily` sections to the trailing N active dates, or `all` (default: 14 under `--full` when no time window is set)
+      --top <N>                  Show only the top N rows per breakdown or sessions table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
   -h, --help                     Print help (see more with '--help')
 ? 0
 ```

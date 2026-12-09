@@ -25,7 +25,8 @@ use urollup_core::ledger::capacity::{
 };
 use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::query::{
-    GroupBy, QueryMetadata, QuerySource, ResolvedTimeZone, TimeWindow, daily, report, sessions,
+    GroupBy, LastDays, QueryMetadata, QuerySource, ReportOptions, ReportView, ResolvedTimeZone,
+    TimeWindow, daily_with_last, report, report_with_options, sessions,
 };
 use urollup_core::selection::{
     Agent, CurrentEnvironment, Scope, SelectionError, SelectionQuery, SessionIndex,
@@ -147,9 +148,9 @@ enum Command {
     /// Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
     Report(ReportArgs),
     /// Calendar rollup by day (default: --all)
-    Daily(SelectionArgs),
+    Daily(DailyArgs),
     /// One row per session (default: --all)
-    Sessions(SelectionArgs),
+    Sessions(SessionsArgs),
 }
 
 impl Command {
@@ -164,7 +165,8 @@ impl Command {
     fn args(&self) -> &SelectionArgs {
         match self {
             Self::Report(args) => &args.selection,
-            Self::Daily(args) | Self::Sessions(args) => args,
+            Self::Daily(args) => &args.selection,
+            Self::Sessions(args) => &args.selection,
         }
     }
 
@@ -258,7 +260,7 @@ struct PricingArgs {
     require_priced: bool,
 }
 
-/// `report` arguments: the shared selection plus the breakdowns only `report` prints.
+/// `report` arguments: the shared selection plus multi-view sections and breakdowns.
 ///
 /// `daily` and `sessions` do not take `--group-by`, so clap rejects it there as a usage
 /// error instead of accepting a flag the rollups would ignore. Joint calendar and
@@ -275,9 +277,84 @@ struct ReportArgs {
     #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 12)]
     group_by: Vec<GroupByArg>,
 
-    /// Show only the top N rows per breakdown table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
+    /// Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents)
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "VIEW")]
+    view: Vec<ReportViewArg>,
+
+    /// Shorthand for `--view full` (summary, breakdowns, recent daily, and per-agent sections)
+    #[arg(long, conflicts_with = "view")]
+    full: bool,
+
+    /// Limit embedded `daily` sections to the trailing N active dates, or `all` (default: 14 under `--full` when no time window is set)
+    #[arg(long, value_name = "N|all")]
+    last: Option<LastDaysArg>,
+
+    /// Show only the top N rows per breakdown or sessions table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
     #[arg(long, value_name = "N")]
     top: Option<NonZeroUsize>,
+}
+
+/// `daily` arguments: the shared selection plus trailing-day limiting.
+#[derive(Clone, Debug, Default, Args)]
+struct DailyArgs {
+    #[command(flatten)]
+    selection: SelectionArgs,
+
+    /// Keep only the trailing N active dates in the report timezone, or `all`
+    #[arg(long, value_name = "N|all")]
+    last: Option<LastDaysArg>,
+}
+
+/// `sessions` arguments: the shared selection plus top-N row limiting.
+#[derive(Clone, Debug, Default, Args)]
+struct SessionsArgs {
+    #[command(flatten)]
+    selection: SelectionArgs,
+
+    /// Show only the top N sessions by token usage (rolling remaining rows into an other row); JSON/JSONL/YAML stay complete
+    #[arg(long, value_name = "N")]
+    top: Option<NonZeroUsize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ReportViewArg {
+    Summary,
+    Breakdowns,
+    Daily,
+    Agents,
+    Sessions,
+    Full,
+}
+
+impl From<ReportViewArg> for ReportView {
+    fn from(value: ReportViewArg) -> Self {
+        match value {
+            ReportViewArg::Summary => Self::Summary,
+            ReportViewArg::Breakdowns => Self::Breakdowns,
+            ReportViewArg::Daily => Self::Daily,
+            ReportViewArg::Agents => Self::Agents,
+            ReportViewArg::Sessions => Self::Sessions,
+            ReportViewArg::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LastDaysArg(LastDays);
+
+impl std::str::FromStr for LastDaysArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("all") {
+            return Ok(Self(LastDays::All));
+        }
+        let count = trimmed.parse::<NonZeroUsize>().map_err(|_| {
+            format!("invalid --last value {raw:?}: expected a positive integer or 'all'")
+        })?;
+        Ok(Self(LastDays::Count(count)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1503,9 +1580,29 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
 
     let (mut output, pricing) = match command {
         Command::Report(report_args) => {
-            let groups = report_args.group_by.iter().copied().map(GroupBy::from).collect();
-            let document = report(&sources, &corpus.index, &selected, all, metadata, &groups)
-                .map_err(|error| Failure::runtime(error.to_string()))?;
+            let groups: BTreeSet<GroupBy> =
+                report_args.group_by.iter().copied().map(GroupBy::from).collect();
+            let mut views: BTreeSet<ReportView> =
+                report_args.view.iter().copied().map(ReportView::from).collect();
+            if report_args.full {
+                views.insert(ReportView::Full);
+            }
+            let document = if views.is_empty() && report_args.last.is_none() {
+                report(&sources, &corpus.index, &selected, all, metadata, &groups)
+            } else {
+                let options =
+                    ReportOptions { groups, views, last_days: report_args.last.map(|arg| arg.0) };
+                report_with_options(
+                    &sources,
+                    &corpus.index,
+                    &selected,
+                    all,
+                    metadata,
+                    &timezone,
+                    &options,
+                )
+            }
+            .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::report(&document, render_options, report_args.top)
@@ -1535,9 +1632,17 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             };
             (text, document.pricing)
         }
-        Command::Daily(_) => {
-            let document = daily(&sources, &corpus.index, &selected, all, metadata, &timezone)
-                .map_err(|error| Failure::runtime(error.to_string()))?;
+        Command::Daily(daily_args) => {
+            let document = daily_with_last(
+                &sources,
+                &corpus.index,
+                &selected,
+                all,
+                metadata,
+                &timezone,
+                daily_args.last.map(|arg| arg.0),
+            )
+            .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::daily(&document, render_options)
@@ -1567,16 +1672,18 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             };
             (text, document.pricing)
         }
-        Command::Sessions(_) => {
+        Command::Sessions(sessions_args) => {
             let document = sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
-                    crate::render::sessions(&document, render_options)
+                    crate::render::sessions(&document, render_options, sessions_args.top)
                 }
-                OutputFormat::Markdown => {
-                    crate::render::sessions_markdown(&document, args.output.no_cost)
-                }
+                OutputFormat::Markdown => crate::render::sessions_markdown(
+                    &document,
+                    sessions_args.top,
+                    args.output.no_cost,
+                ),
                 OutputFormat::Json => if args.output.no_cost {
                     let mut value = serde_json::to_value(&document)
                         .map_err(|error| Failure::runtime(error.to_string()))?;
@@ -2065,11 +2172,16 @@ mod tests {
             "--no-default-sources",
         ])
         .expect("selection flags parse");
-        let Command::Report(ReportArgs { selection, group_by, top }) = cli.command else {
+        let Command::Report(ReportArgs { selection, group_by, top, view, full, last }) =
+            cli.command
+        else {
             panic!("expected report command");
         };
         assert!(group_by.is_empty());
         assert!(top.is_none());
+        assert!(view.is_empty());
+        assert!(!full);
+        assert!(last.is_none());
         assert!(selection.current);
         assert_eq!(selection.sessions, ["native-one", "thr-two"]);
         assert!(selection.all);
@@ -2122,22 +2234,46 @@ mod tests {
                 "{command}: {}",
                 outcome.stderr
             );
-            let top_outcome = invoke(&[
-                command,
-                "--all",
-                "--no-default-sources",
-                "--timezone",
-                "UTC",
-                "--top",
-                "5",
-            ]);
-            assert_eq!(top_outcome.exit, Exit::Usage, "{command} --top: {}", top_outcome.stdout);
-            assert!(
-                top_outcome.stderr.starts_with("error: unexpected argument '--top' found"),
-                "{command}: {}",
-                top_outcome.stderr
-            );
+            for flag in ["--full", "--view"] {
+                let extra = if flag == "--view" {
+                    invoke(&[command, "--all", "--no-default-sources", flag, "summary"])
+                } else {
+                    invoke(&[command, "--all", "--no-default-sources", flag])
+                };
+                assert_eq!(extra.exit, Exit::Usage, "{command} {flag}: {}", extra.stdout);
+            }
         }
+        // `daily` rejects `--top`, while `sessions` accepts positive `--top` and rejects `--last`.
+        let daily_top =
+            invoke(&["daily", "--all", "--no-default-sources", "--timezone", "UTC", "--top", "5"]);
+        assert_eq!(daily_top.exit, Exit::Usage);
+        assert!(daily_top.stderr.starts_with("error: unexpected argument '--top' found"));
+
+        let sessions_last = invoke(&[
+            "sessions",
+            "--all",
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+            "--last",
+            "5",
+        ]);
+        assert_eq!(sessions_last.exit, Exit::Usage);
+        assert!(sessions_last.stderr.starts_with("error: unexpected argument '--last' found"));
+
+        let sessions_top = invoke(&[
+            "sessions",
+            "--all",
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+            "--top",
+            "5",
+        ]);
+        assert_eq!(sessions_top.exit, Exit::Success);
+        let sessions_zero_top =
+            invoke(&["sessions", "--all", "--no-default-sources", "--top", "0"]);
+        assert_eq!(sessions_zero_top.exit, Exit::Usage);
         // `report` accepts `--group-by agent` and positive `--top`, and rejects `--top 0`.
         let parsed =
             Cli::try_parse_from(["urollup", "report", "--group-by", "agent", "--top", "3"])

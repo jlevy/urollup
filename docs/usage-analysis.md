@@ -13,18 +13,23 @@ tracks implementation and acceptance.
 
 ## Current Commands
 
-From a development checkout, build the current optimized binary and run a report:
+From a development checkout, build the current optimized binary and run a full
+multi-agent report from a single ingest pass:
 
 ```bash
 cargo build --locked --release -p urollup
+target/release/urollup report --all --full --format text --top 20 --timezone America/Los_Angeles
+target/release/urollup report --all --full --format yaml --timezone UTC
 target/release/urollup report --all --group-by model --format json --timezone UTC
 ```
 
-For local calendar days, choose the IANA timezone you want to use consistently:
+For standalone calendar or session rollups in any supported format (`table`, `text`,
+`markdown` / `md`, `json`, `jsonl`, or `yaml`), choose the IANA timezone you want to use
+consistently:
 
 ```bash
-target/release/urollup daily --all --format json --timezone America/Los_Angeles
-target/release/urollup sessions --all --format json --timezone America/Los_Angeles
+target/release/urollup daily --all --last 14 --format text --timezone America/Los_Angeles
+target/release/urollup sessions --all --top 20 --format markdown --timezone America/Los_Angeles
 ```
 
 Each `sessions` JSON row also has `first_date` and `last_date`, the earliest and latest
@@ -64,14 +69,25 @@ The
 [release readiness record](project/specs/active/plan-2026-09-16-first-release-publishing.md#open-correctness-fixes)
 lists each open fix.
 
-Each command currently rereads the logs.
-Separate commands can observe different input when sessions are active.
-`report --group-by agent,project,model` produces separate agent, project and model
-breakdowns, not joint cross-product rows.
-Breakdown tables sort by total tokens descending; pass `--top <N>` to cap each breakdown
-table and roll remaining rows into an `other` row (JSON output stays complete).
-Only `report` takes `--group-by` and `--top`; `daily` and `sessions` reject them as
-usage errors (exit 2) until joint grouping is implemented.
+Each command rereads the logs when invoked separately, so use `report --full` (or
+`report --view summary,breakdowns,daily,agents,sessions`) to compute combined totals,
+breakdowns, recent daily activity, per-agent sections and optional session rows from a
+single ingest pass. `report --group-by agent,project,model` produces separate agent,
+project and model breakdowns, not joint cross-product rows.
+Breakdown tables sort by total tokens descending; pass `--top <N>` on `report` or
+`sessions` to cap human/Markdown tables and roll remaining rows into a conserved `other`
+row (JSON, JSONL and YAML output stay complete).
+Pass `--last <N|all>` on `report` or `daily` to limit daily tables to the trailing `N`
+active dates in the report timezone (`--full` defaults embedded daily sections to 14
+active days when `--since`, `--until` and `--last` are omitted).
+Only `report` takes `--group-by`, `--view` and `--full`; `daily` and `sessions` reject
+them as usage errors (exit 2) until joint grouping is implemented.
+
+Every command supports `--format table|text|markdown|json|jsonl|yaml` (`md` aliases
+`markdown`), `--bar-size <N>` (proportional share bars, default `10` for `text` and `0`
+for `table`), `--compact` (narrow terminal columns), `--no-cost` (omits monetary amounts
+while keeping pricing coverage counts), and `--color auto|always|never` (machine and
+Markdown formats stay plain and suppress progress).
 
 `sessions` prints one row per session, plus one `unowned` row per agent for requests no
 single session owns, such as a response two sessions both record.
