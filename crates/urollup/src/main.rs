@@ -7,6 +7,7 @@
 
 mod cli;
 mod render;
+mod skill_install;
 mod yaml;
 
 use std::io::{self, IsTerminal};

@@ -151,10 +151,31 @@ enum Command {
     Daily(DailyArgs),
     /// One row per session (default: --all)
     Sessions(SessionsArgs),
+    /// Print or install the urollup agent skill
+    Skill(SkillArgs),
 }
 
+#[cfg(test)]
 impl Command {
-    fn name(&self) -> &'static str {
+    fn as_report(&self) -> Option<ReportCommand<'_>> {
+        match self {
+            Self::Report(args) => Some(ReportCommand::Report(args)),
+            Self::Daily(args) => Some(ReportCommand::Daily(args)),
+            Self::Sessions(args) => Some(ReportCommand::Sessions(args)),
+            Self::Skill(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReportCommand<'a> {
+    Report(&'a ReportArgs),
+    Daily(&'a DailyArgs),
+    Sessions(&'a SessionsArgs),
+}
+
+impl<'a> ReportCommand<'a> {
+    const fn name(self) -> &'static str {
         match self {
             Self::Report(_) => "report",
             Self::Daily(_) => "daily",
@@ -162,7 +183,7 @@ impl Command {
         }
     }
 
-    fn args(&self) -> &SelectionArgs {
+    const fn args(self) -> &'a SelectionArgs {
         match self {
             Self::Report(args) => &args.selection,
             Self::Daily(args) => &args.selection,
@@ -170,9 +191,25 @@ impl Command {
         }
     }
 
-    const fn defaults_to_all(&self) -> bool {
+    const fn defaults_to_all(self) -> bool {
         matches!(self, Self::Daily(_) | Self::Sessions(_))
     }
+}
+
+/// `skill` arguments: print the embedded agent skill, or install it for coding agents.
+#[derive(Clone, Debug, Default, Args)]
+struct SkillArgs {
+    /// Install `SKILL.md` into `.agents/skills/urollup/` and `.claude/skills/urollup/` (project root by default, or `~` with `--user`)
+    #[arg(long)]
+    install: bool,
+
+    /// With `--install`, write to user scope (`~/.agents/skills/urollup/` and `~/.claude/skills/urollup/`) instead of the project root
+    #[arg(long, requires = "install", conflicts_with = "agent_base")]
+    user: bool,
+
+    /// With `--install`, write only under `<DIR>/skills/urollup/SKILL.md` (relative to the current directory)
+    #[arg(long, value_name = "DIR", requires = "install", conflicts_with = "user")]
+    agent_base: Option<PathBuf>,
 }
 
 /// Session selection shared by every milestone 0.1 report command.
@@ -488,7 +525,18 @@ where
             return Exit::Usage;
         }
     };
-    let machine = cli.command.args().output.format.is_plain_only();
+    let report_command = match &cli.command {
+        Command::Skill(skill_args) => {
+            let stderr_color =
+                ColorContext { when: cli.color, machine: false, environment: color_environment }
+                    .enabled(terminals.stderr_is_terminal);
+            return execute_skill(skill_args, stdout, stderr, stderr_color);
+        }
+        Command::Report(args) => ReportCommand::Report(args),
+        Command::Daily(args) => ReportCommand::Daily(args),
+        Command::Sessions(args) => ReportCommand::Sessions(args),
+    };
+    let machine = report_command.args().output.format.is_plain_only();
     let stdout_color = ColorContext { when: cli.color, machine, environment: color_environment }
         .enabled(terminals.stdout_is_terminal);
     let stderr_color = ColorContext { when: cli.color, machine, environment: color_environment }
@@ -503,7 +551,7 @@ where
     }
     let mut stats = Stats::default();
     let started = Instant::now();
-    let result = execute(&cli.command, stdout_color, &mut stats);
+    let result = execute(report_command, stdout_color, &mut stats);
     let total = started.elapsed();
     if progress {
         clear_progress(stderr);
@@ -1493,7 +1541,99 @@ struct CommandOutput {
     coverage_unmet: Option<String>,
 }
 
-fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandOutput, Failure> {
+fn execute_skill(
+    args: &SkillArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stderr_color: bool,
+) -> Exit {
+    let rendered = crate::skill_install::render_skill(urollup_core::VERSION);
+    if !args.install {
+        return finish_stdout(
+            stdout.write_all(rendered.as_bytes()).and_then(|()| stdout.flush()),
+            stderr,
+            stderr_color,
+        );
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            return report_failure(
+                stderr,
+                &Failure::runtime(format!("cannot read the current directory: {error}")),
+                stderr_color,
+            );
+        }
+    };
+    install_skill_from(args, &rendered, &cwd, stdout, stderr, stderr_color)
+}
+
+fn install_skill_from(
+    args: &SkillArgs,
+    rendered: &str,
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stderr_color: bool,
+) -> Exit {
+    let user_home = if args.user {
+        match crate::skill_install::resolve_user_home() {
+            Ok(home) => Some(home),
+            Err(message) => {
+                return report_failure(stderr, &Failure::runtime(message), stderr_color);
+            }
+        }
+    } else {
+        None
+    };
+    let scope = if let Some(base) = args.agent_base.as_deref() {
+        crate::skill_install::TargetScope::AgentBase(base)
+    } else if let Some(home) = user_home.as_deref() {
+        crate::skill_install::TargetScope::User(home)
+    } else {
+        crate::skill_install::TargetScope::Project
+    };
+    let targets = crate::skill_install::targets(cwd, scope);
+    let write_outcomes = |out: &mut dyn Write, outcomes: &[crate::skill_install::Outcome]| {
+        for outcome in outcomes {
+            writeln!(
+                out,
+                "{} {}",
+                outcome.action,
+                crate::skill_install::display_path(&outcome.path, cwd)
+            )?;
+        }
+        out.flush()
+    };
+    match crate::skill_install::install(rendered, &targets) {
+        Ok(outcomes) => finish_stdout(write_outcomes(stdout, &outcomes), stderr, stderr_color),
+        Err(crate::skill_install::InstallError::Foreign(path)) => report_failure(
+            stderr,
+            &Failure::usage(format!(
+                "refusing to overwrite {}: urollup did not generate it (move or remove it and rerun)",
+                crate::skill_install::display_path(&path, cwd)
+            )),
+            stderr_color,
+        ),
+        Err(crate::skill_install::InstallError::Io { path, source, completed }) => {
+            let _ = write_outcomes(stdout, &completed);
+            report_failure(
+                stderr,
+                &Failure::runtime(format!(
+                    "cannot install the skill at {}: {source}",
+                    crate::skill_install::display_path(&path, cwd)
+                )),
+                stderr_color,
+            )
+        }
+    }
+}
+
+fn execute(
+    command: ReportCommand<'_>,
+    color: bool,
+    stats: &mut Stats,
+) -> Result<CommandOutput, Failure> {
     let args = command.args();
     let bar_size = args.output.bar_size.unwrap_or(if args.output.format == OutputFormat::Text {
         crate::render::DEFAULT_TEXT_BAR_SIZE
@@ -1506,7 +1646,7 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             crate::render::MAX_BAR_SIZE
         )));
     }
-    if let Command::Report(report_args) = command
+    if let ReportCommand::Report(report_args) = command
         && report_args.last.is_some()
     {
         let has_daily_view = report_args.full
@@ -1592,7 +1732,7 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
         .with_time_window(args.since.clone(), args.until.clone(), window);
 
     let (mut output, pricing) = match command {
-        Command::Report(report_args) => {
+        ReportCommand::Report(report_args) => {
             let groups: BTreeSet<GroupBy> =
                 report_args.group_by.iter().copied().map(GroupBy::from).collect();
             let mut views: BTreeSet<ReportView> =
@@ -1645,7 +1785,7 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             };
             (text, document.pricing)
         }
-        Command::Daily(daily_args) => {
+        ReportCommand::Daily(daily_args) => {
             let document = daily_with_last(
                 &sources,
                 &corpus.index,
@@ -1685,7 +1825,7 @@ fn execute(command: &Command, color: bool, stats: &mut Stats) -> Result<CommandO
             };
             (text, document.pricing)
         }
-        Command::Sessions(sessions_args) => {
+        ReportCommand::Sessions(sessions_args) => {
             let document = sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
                 .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
@@ -1999,7 +2139,7 @@ mod tests {
     fn help_goes_to_stdout_and_lists_the_commands() {
         let outcome = invoke(&["--help"]);
         assert_eq!(outcome.exit, Exit::Success);
-        for command in ["report", "daily", "sessions"] {
+        for command in ["report", "daily", "sessions", "skill"] {
             assert!(outcome.stdout.contains(command), "help lacks {command}:\n{}", outcome.stdout);
         }
         assert_eq!(outcome.stderr, "");
@@ -3042,7 +3182,7 @@ mod tests {
     fn a_command_records_every_phase_and_both_agents() {
         let cli = Cli::try_parse_from(fixture_report_args(&["--format", "json"])).unwrap();
         let mut stats = Stats::default();
-        execute(&cli.command, false, &mut stats).unwrap();
+        execute(cli.command.as_report().unwrap(), false, &mut stats).unwrap();
 
         assert!(stats.workers.is_some());
         let phases: Vec<_> = stats.phases.iter().map(|(name, _)| *name).collect();
@@ -3119,7 +3259,8 @@ mod tests {
         let cli =
             Cli::try_parse_from(fixture_report_args(&["--max-rows", "1", "--format", "json"]))
                 .unwrap();
-        let error = execute(&cli.command, false, &mut Stats::default()).unwrap_err();
+        let error =
+            execute(cli.command.as_report().unwrap(), false, &mut Stats::default()).unwrap_err();
         assert_eq!(error.exit, Exit::Runtime);
         assert!(
             error.message.contains("exceed the reconciliation capacity of 1 compact rows (1 rows)"),
@@ -3203,7 +3344,7 @@ mod tests {
                 "json",
             ])
             .expect("parse args");
-            let output = execute(&cli.command, false, &mut Stats::default())
+            let output = execute(cli.command.as_report().unwrap(), false, &mut Stats::default())
                 .expect("direct brain/ or conversation dir ingests cleanly");
             let json: serde_json::Value = serde_json::from_str(&output.text).expect("valid json");
             assert_eq!(json["totals"]["requests"]["owned"], 1, "for {explicit:?}: {}", output.text);
