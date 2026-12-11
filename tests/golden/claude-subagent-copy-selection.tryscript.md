@@ -27,17 +27,17 @@ $ urollup sessions --session 00000000-0000-4000-8000-001800000001 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
-00000000…0001                claude  project  2026-09-06  2026-09-06         2   3,312  $0.0047
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (2)                                                                    4   5,192  $0.0063
+SESSION                      AGENT   PROJECT  MODEL              FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+00000000…0001/a0000000…0001  claude  project  claude-haiku-4-5   2026-09-06  2026-09-06         2   1,880  44.1%  $0.0017
+00000000…0001                claude  project  claude-sonnet-4-5  2026-09-06  2026-09-06         2   3,312  81.2%  $0.0047
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+TOTAL (2)                                                                                       4   5,192  67.8%  $0.0063
 
 COST (list-price estimate)
 Estimate  $0.0063
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  4 default-assumed  0 partial  0 unpriced  (5,192 priced / 0 unpriced tokens)
+Coverage  4 priced (4 default-assumed)  0 partial  0 unpriced  (5,192 / 5,192 tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 2  Limit observations 0
@@ -55,17 +55,17 @@ $ urollup sessions --session 00000000-0000-4000-8000-001800000002 --timezone UTC
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0002/a0000000…0002  claude  project  2026-09-06  2026-09-06         1     642  $0.0009
-00000000…0002                claude  project  2026-09-06  2026-09-06         2   4,160  $0.0038
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (2)                                                                    3   4,802  $0.0048
+SESSION                      AGENT   PROJECT  MODEL              FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+00000000…0002/a0000000…0002  claude  project  claude-haiku-4-5   2026-09-06  2026-09-06         1     642   0.0%  $0.0009
+00000000…0002                claude  project  claude-sonnet-4-5  2026-09-06  2026-09-06         2   4,160  90.9%  $0.0038
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+TOTAL (2)                                                                                       3   4,802  79.1%  $0.0048
 
 COST (list-price estimate)
 Estimate  $0.0048
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (4,802 priced / 0 unpriced tokens)
+Coverage  3 priced (3 default-assumed)  0 partial  0 unpriced  (4,802 / 4,802 tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 2  Limit observations 0
@@ -83,16 +83,16 @@ $ urollup sessions --session projects/-Users-example-project/00000000-0000-4000-
 urollup sessions
 Selection session  Scope descendants  Timezone UTC
 
-SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (1)                                                                    2   1,880  $0.0017
+SESSION                      AGENT   PROJECT  MODEL             FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+---------------------------  ------  -------  ----------------  ----------  ----------  --------  ------  -----  -------  ------
+00000000…0001/a0000000…0001  claude  project  claude-haiku-4-5  2026-09-06  2026-09-06         2   1,880  44.1%  $0.0017
+---------------------------  ------  -------  ----------------  ----------  ----------  --------  ------  -----  -------  ------
+TOTAL (1)                                                                                      2   1,880  44.1%  $0.0017
 
 COST (list-price estimate)
 Estimate  $0.0017
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (1,880 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (1,880 / 1,880 tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 2  Limit observations 0

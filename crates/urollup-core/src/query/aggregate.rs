@@ -245,6 +245,11 @@ fn resolve_metadata_timezone(name: &str) -> Option<ResolvedTimeZone> {
 }
 
 /// Builds the default session report (`summary` + `breakdowns`) over selected threads.
+///
+/// Period bounds (`first_date`, `last_date`, `active_days`) are computed by re-resolving
+/// `metadata.timezone`; if that name cannot be resolved (for example `Etc/Unknown`), those
+/// date fields are omitted (`active_days: 0`). Callers that already hold a
+/// [`ResolvedTimeZone`] should prefer [`report_with_options`].
 pub fn report(
     sources: &[QuerySource<'_>],
     index: &SessionIndex,

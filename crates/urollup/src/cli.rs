@@ -288,6 +288,10 @@ struct OutputArgs {
     /// Omit monetary cost amounts while keeping pricing coverage counts
     #[arg(long)]
     no_cost: bool,
+
+    /// Show exact comma-separated token integers instead of scaled K/M/B/T units in human output
+    #[arg(long)]
+    exact: bool,
 }
 
 #[derive(Clone, Debug, Default, Args)]
@@ -309,9 +313,9 @@ struct ReportArgs {
 
     /// One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension
     // Help lists options by display order, then by long name. Clap numbers the flattened
-    // selection from 0, so 12 is `--source`'s slot: `--group-by` follows `--timezone`,
+    // selection from 0, so 13 is `--source`'s slot: `--group-by` follows `--timezone`,
     // `--agent`, `--since`, and `--until` and precedes `--source`.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 12)]
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 13)]
     group_by: Vec<GroupByArg>,
 
     /// Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents)
@@ -1659,11 +1663,17 @@ fn execute(
             ));
         }
     }
+    let explicit_groups = matches!(
+        command,
+        ReportCommand::Report(report_args) if !report_args.group_by.is_empty()
+    );
     let render_options = crate::render::RenderOptions {
-        color,
+        color: crate::render::ColorMode::from_bool(color),
         bar_size,
-        compact: args.output.compact,
+        density: crate::render::TableDensity::from_compact(args.output.compact),
         no_cost: args.output.no_cost,
+        exact: args.output.exact,
+        explicit_groups,
     };
     let timezone = ResolvedTimeZone::resolve(args.timezone.as_deref())
         .map_err(|error| Failure::usage(error.to_string()))?;
@@ -1757,7 +1767,7 @@ fn execute(
                     crate::render::report(&document, render_options, report_args.top)
                 }
                 OutputFormat::Markdown => {
-                    crate::render::report_markdown(&document, report_args.top, args.output.no_cost)
+                    crate::render::report_markdown(&document, render_options, report_args.top)
                 }
                 OutputFormat::Json => if args.output.no_cost {
                     let mut value = serde_json::to_value(&document)
@@ -1796,9 +1806,7 @@ fn execute(
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::daily(&document, render_options)
                 }
-                OutputFormat::Markdown => {
-                    crate::render::daily_markdown(&document, args.output.no_cost)
-                }
+                OutputFormat::Markdown => crate::render::daily_markdown(&document, render_options),
                 OutputFormat::Json => if args.output.no_cost {
                     let mut value = serde_json::to_value(&document)
                         .map_err(|error| Failure::runtime(error.to_string()))?;
@@ -1828,11 +1836,9 @@ fn execute(
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::sessions(&document, render_options, sessions_args.top)
                 }
-                OutputFormat::Markdown => crate::render::sessions_markdown(
-                    &document,
-                    sessions_args.top,
-                    args.output.no_cost,
-                ),
+                OutputFormat::Markdown => {
+                    crate::render::sessions_markdown(&document, render_options, sessions_args.top)
+                }
                 OutputFormat::Json => if args.output.no_cost {
                     let mut value = serde_json::to_value(&document)
                         .map_err(|error| Failure::runtime(error.to_string()))?;

@@ -25,21 +25,20 @@ urollup report
 Selection all  Scope self  Timezone UTC
 
 TOTALS
-Requests  2
-Owned     2
-Ambiguous 0
-Unknown   0
+Period         2026-11-15  (1 active day, 1 session)
+Requests       2
 Uncached input 1,700
-Cache read     17,200
+Cache read     17.2K
 Cache write    -
 Output         750
 Reasoning      -
-Total tokens   19,650
+Total tokens   19.7K
+Averages       9,825 tok/req  $0.0093+/day  $0.98/M tok
 
 COST (list-price estimate)
 Estimate  $0.0093+
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  1 default-assumed  0 partial  1 unpriced  (9,500 priced / 10,150 unpriced tokens)
+Coverage  1 priced (1 default-assumed)  0 partial  1 unpriced  (9,500 / 19.7K tokens, 48.3%)
 Unpriced  missing-model x1
 
 CACHE
@@ -52,42 +51,35 @@ Unresolved 0  Possible 0  Requests without usage 0
 REQUEST SIZES (inclusive input tokens)
 Count 2  p50 9,200  p90 9,700  p99 9,700  max 9,700
 
-ACCOUNT BREAKDOWN
-VALUE    REQUESTS   INPUT  OUTPUT   TOTAL      COST
--------  --------  ------  ------  ------  --------
-unknown         2  18,900     750  19,650  $0.0093+
--------  --------  ------  ------  ------  --------
-TOTAL           2  18,900     750  19,650  $0.0093+
-
 AGENT BREAKDOWN
-VALUE        REQUESTS   INPUT  OUTPUT   TOTAL      COST
------------  --------  ------  ------  ------  --------
-antigravity         2  18,900     750  19,650  $0.0093+
------------  --------  ------  ------  ------  --------
-TOTAL               2  18,900     750  19,650  $0.0093+
-
-EFFORT BREAKDOWN
-VALUE    REQUESTS   INPUT  OUTPUT   TOTAL      COST
--------  --------  ------  ------  ------  --------
-unknown         1   9,700     450  10,150         -
-high            1   9,200     300   9,500   $0.0093
--------  --------  ------  ------  ------  --------
-TOTAL           2  18,900     750  19,650  $0.0093+
+VALUE        REQUESTS  INPUT  OUTPUT  TOTAL      COST
+-----------  --------  -----  ------  -----  --------
+antigravity         2  18.9K     750  19.7K  $0.0093+
+-----------  --------  -----  ------  -----  --------
+TOTAL               2  18.9K     750  19.7K  $0.0093+
 
 MODEL BREAKDOWN
-VALUE               REQUESTS   INPUT  OUTPUT   TOTAL      COST
-------------------  --------  ------  ------  ------  --------
-unknown                    1   9,700     450  10,150         -
-gemini-4-neon-high         1   9,200     300   9,500   $0.0093
-------------------  --------  ------  ------  ------  --------
-TOTAL                      2  18,900     750  19,650  $0.0093+
+VALUE               REQUESTS  INPUT  OUTPUT  TOTAL      COST
+------------------  --------  -----  ------  -----  --------
+unknown                    1  9,700     450  10.2K         -
+gemini-4-neon-high         1  9,200     300  9,500   $0.0093
+------------------  --------  -----  ------  -----  --------
+TOTAL                      2  18.9K     750  19.7K  $0.0093+
 
 PROJECT BREAKDOWN
-VALUE    REQUESTS   INPUT  OUTPUT   TOTAL      COST
--------  --------  ------  ------  ------  --------
-unknown         2  18,900     750  19,650  $0.0093+
--------  --------  ------  ------  ------  --------
-TOTAL           2  18,900     750  19,650  $0.0093+
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL      COST
+-------  --------  -----  ------  -----  --------
+unknown         2  18.9K     750  19.7K  $0.0093+
+-------  --------  -----  ------  -----  --------
+TOTAL           2  18.9K     750  19.7K  $0.0093+
+
+EFFORT BREAKDOWN
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL      COST
+-------  --------  -----  ------  -----  --------
+unknown         1  9,700     450  10.2K         -
+high            1  9,200     300  9,500   $0.0093
+-------  --------  -----  ------  -----  --------
+TOTAL           2  18.9K     750  19.7K  $0.0093+
 ? 0
 ```
 
@@ -356,16 +348,16 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL      COST
-----------  --------  --------  ----------  -----------  ------  ------  --------
-2026-11-15         2     1,700      17,200            -     750  19,650  $0.0093+
-----------  --------  --------  ----------  -----------  ------  ------  --------
-TOTAL              2     1,700      17,200            -     750  19,650  $0.0093+
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL      COST
+----------  --------  --------  ----------  -----------  ------  -----  --------
+2026-11-15         2     1,700       17.2K            -     750  19.7K  $0.0093+
+----------  --------  --------  ----------  -----------  ------  -----  --------
+TOTAL              2     1,700       17.2K            -     750  19.7K  $0.0093+
 
 COST (list-price estimate)
 Estimate  $0.0093+
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  1 default-assumed  0 partial  1 unpriced  (9,500 priced / 10,150 unpriced tokens)
+Coverage  1 priced (1 default-assumed)  0 partial  1 unpriced  (9,500 / 19.7K tokens, 48.3%)
 Unpriced  missing-model x1
 
 COVERAGE
@@ -454,16 +446,16 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT        PROJECT  FIRST       LAST        REQUESTS  TOKENS      COST  STATUS
--------------  -----------  -------  ----------  ----------  --------  ------  --------  ------
-00000000…0001  antigravity  unknown  2026-11-15  2026-11-15         2  19,650  $0.0093+
--------------  -----------  -------  ----------  ----------  --------  ------  --------  ------
-TOTAL (1)                                                           2  19,650  $0.0093+
+SESSION        AGENT        PROJECT  MODEL               FIRST       LAST        REQUESTS  TOKENS  CACHE      COST  STATUS
+-------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  --------  ------
+00000000…0001  antigravity  unknown  gemini-4-neon-high  2026-11-15  2026-11-15         2   19.7K  91.0%  $0.0093+
+-------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  --------  ------
+TOTAL (1)                                                                               2   19.7K  91.0%  $0.0093+
 
 COST (list-price estimate)
 Estimate  $0.0093+
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  1 default-assumed  0 partial  1 unpriced  (9,500 priced / 10,150 unpriced tokens)
+Coverage  1 priced (1 default-assumed)  0 partial  1 unpriced  (9,500 / 19.7K tokens, 48.3%)
 Unpriced  missing-model x1
 
 COVERAGE
@@ -567,16 +559,16 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT        PROJECT  FIRST       LAST        REQUESTS  TOKENS      COST  STATUS
--------------  -----------  -------  ----------  ----------  --------  ------  --------  ------
-00000000…0001  antigravity  unknown  2026-11-15  2026-11-15         2  19,650  $0.0093+
--------------  -----------  -------  ----------  ----------  --------  ------  --------  ------
-TOTAL (1)                                                           2  19,650  $0.0093+
+SESSION        AGENT        PROJECT  MODEL               FIRST       LAST        REQUESTS  TOKENS  CACHE      COST  STATUS
+-------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  --------  ------
+00000000…0001  antigravity  unknown  gemini-4-neon-high  2026-11-15  2026-11-15         2   19.7K  91.0%  $0.0093+
+-------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  --------  ------
+TOTAL (1)                                                                               2   19.7K  91.0%  $0.0093+
 
 COST (list-price estimate)
 Estimate  $0.0093+
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  1 default-assumed  0 partial  1 unpriced  (9,500 priced / 10,150 unpriced tokens)
+Coverage  1 priced (1 default-assumed)  0 partial  1 unpriced  (9,500 / 19.7K tokens, 48.3%)
 Unpriced  missing-model x1
 
 COVERAGE

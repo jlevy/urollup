@@ -89,13 +89,20 @@ Run `urollup --help` or `urollup <command> --help` for the complete flag referen
 | Selection | `--current`, `--session <SELECTOR>` (repeatable), `--all`, `--scope self\|descendants`, `--agent claude\|codex\|antigravity` (repeatable/comma), `--since <DATE_OR_INSTANT>`, `--until <DATE_OR_INSTANT>`, `--timezone <IANA>` |
 | Views (`report`) | `--full` (shorthand for `--view full`), `--view summary,breakdowns,daily,agents,sessions,full`, `--group-by agent,project,account,model,effort` |
 | Row Bounds | `--last <N\|all>` (`daily`, or `report` with `daily`/`agents`/`full`; `--full` defaults to trailing 14 active days unless `--last` or `--since`/`--until` is set), `--top <N>` (`report` and `sessions`; rolls remaining rows into an `other` row in human/Markdown output while keeping JSON/JSONL/YAML complete) |
-| Formats | `--format table\|text\|markdown\|md\|json\|jsonl\|yaml`, `--bar-size <N>` (default `10` for `text`, `0` for `table`; `0` hides bars), `--compact`, `--no-cost`, `--color auto\|always\|never`, `--no-progress` |
+| Formats | `--format table\|text\|markdown\|md\|json\|jsonl\|yaml`, `--bar-size <N>` (default `10` for `text`, `0` for `table`; `0` hides bars; 8-step fractional Unicode bars, peak-scaled on `daily`), `--exact` (exact comma-separated token integers in human/Markdown output instead of scaled `K`/`M`/`B`/`T` units), `--compact`, `--no-cost`, `--color auto\|always\|never`, `--no-progress` |
 | Pricing & Sources | `--require-priced`, `--source <PATH>` (repeatable), `--no-default-sources`, `--max-ram <SIZE\|PCT>`, `--max-rows <N>` |
 
 Key behavioral rules:
 
 - `report --group-by` produces one separate breakdown per dimension; dimensions are
   never combined, and each breakdown sums to the totals on its own.
+  Human and Markdown reports order breakdowns analytically (`agent`, `model`, `project`,
+  `effort`, `account`) and suppress an all-`unknown` `ACCOUNT` breakdown unless
+  `--group-by` was explicitly requested; JSON, JSONL, and YAML stay complete.
+- Human and Markdown output scales token counts `>= 10,000` into `K`/`M`/`B`/`T` units
+  by default (pass `--exact` for full comma-separated integers), shows executive period
+  and averages in `TOTALS`, and includes `MODEL` and `CACHE` columns on `sessions`.
+  JSON, JSONL, and YAML always emit exact integer token counts.
 - `markdown` (`md`), `json`, `jsonl`, and `yaml` are always plain (no ANSI escape codes)
   and suppress the interactive stderr progress indicator.
 - `--since` accepts `YYYY-MM-DD` (inclusive local start of day) or RFC 3339 timestamps;

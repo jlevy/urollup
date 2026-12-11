@@ -24,21 +24,20 @@ urollup report
 Selection all  Scope self  Timezone UTC
 
 TOTALS
-Requests  2
-Owned     2
-Ambiguous 0
-Unknown   0
-Uncached input 12,000
+Period         2026-09-02  (1 active day, 1 session)
+Requests       2
+Uncached input 12.0K
 Cache read     8,000
 Cache write    0
 Output         5,000
 Reasoning      1,500
-Total tokens   25,000
+Total tokens   25.0K
+Averages       12.5K tok/req  $0.09/day  $3.70/M tok
 
 COST (list-price estimate)
-Estimate  $0.0924
+Estimate  $0.09
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (25,000 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (25.0K / 25.0K tokens, 100.0%)
 
 CACHE
 Requests  2 cache-read  0 cache-write  (2 known / 0 unknown cache)  Read share 40.0%
@@ -48,42 +47,35 @@ Status complete  Copies excluded 0  Limit observations 4
 Unresolved 0  Possible 0  Requests without usage 0
 
 REQUEST SIZES (inclusive input tokens)
-Count 2  p50 8,000  p90 12,000  p99 12,000  max 12,000
-
-ACCOUNT BREAKDOWN
-VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
--------  --------  ------  ------  ------  -------
-unknown         2  20,000   5,000  25,000  $0.0924
--------  --------  ------  ------  ------  -------
-TOTAL           2  20,000   5,000  25,000  $0.0924
+Count 2  p50 8,000  p90 12.0K  p99 12.0K  max 12.0K
 
 AGENT BREAKDOWN
-VALUE  REQUESTS   INPUT  OUTPUT   TOTAL     COST
------  --------  ------  ------  ------  -------
-codex         2  20,000   5,000  25,000  $0.0924
------  --------  ------  ------  ------  -------
-TOTAL         2  20,000   5,000  25,000  $0.0924
-
-EFFORT BREAKDOWN
-VALUE   REQUESTS   INPUT  OUTPUT   TOTAL     COST
-------  --------  ------  ------  ------  -------
-medium         2  20,000   5,000  25,000  $0.0924
-------  --------  ------  ------  ------  -------
-TOTAL          2  20,000   5,000  25,000  $0.0924
+VALUE  REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-----  --------  -----  ------  -----  -----
+codex         2  20.0K   5,000  25.0K  $0.09
+-----  --------  -----  ------  -----  -----
+TOTAL         2  20.0K   5,000  25.0K  $0.09
 
 MODEL BREAKDOWN
-VALUE          REQUESTS   INPUT  OUTPUT   TOTAL     COST
--------------  --------  ------  ------  ------  -------
-gpt-5.2-codex         2  20,000   5,000  25,000  $0.0924
--------------  --------  ------  ------  ------  -------
-TOTAL                 2  20,000   5,000  25,000  $0.0924
+VALUE          REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-------------  --------  -----  ------  -----  -----
+gpt-5.2-codex         2  20.0K   5,000  25.0K  $0.09
+-------------  --------  -----  ------  -----  -----
+TOTAL                 2  20.0K   5,000  25.0K  $0.09
 
 PROJECT BREAKDOWN
-VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
--------  --------  ------  ------  ------  -------
-project         2  20,000   5,000  25,000  $0.0924
--------  --------  ------  ------  ------  -------
-TOTAL           2  20,000   5,000  25,000  $0.0924
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-------  --------  -----  ------  -----  -----
+project         2  20.0K   5,000  25.0K  $0.09
+-------  --------  -----  ------  -----  -----
+TOTAL           2  20.0K   5,000  25.0K  $0.09
+
+EFFORT BREAKDOWN
+VALUE   REQUESTS  INPUT  OUTPUT  TOTAL   COST
+------  --------  -----  ------  -----  -----
+medium         2  20.0K   5,000  25.0K  $0.09
+------  --------  -----  ------  -----  -----
+TOTAL          2  20.0K   5,000  25.0K  $0.09
 ? 0
 ```
 
@@ -325,16 +317,16 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL     COST
-----------  --------  --------  ----------  -----------  ------  ------  -------
-2026-09-02         2    12,000       8,000            0   5,000  25,000  $0.0924
-----------  --------  --------  ----------  -----------  ------  ------  -------
-TOTAL              2    12,000       8,000            0   5,000  25,000  $0.0924
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL   COST
+----------  --------  --------  ----------  -----------  ------  -----  -----
+2026-09-02         2     12.0K       8,000            0   5,000  25.0K  $0.09
+----------  --------  --------  ----------  -----------  ------  -----  -----
+TOTAL              2     12.0K       8,000            0   5,000  25.0K  $0.09
 
 COST (list-price estimate)
-Estimate  $0.0924
+Estimate  $0.09
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (25,000 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (25.0K / 25.0K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 4
@@ -422,16 +414,16 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
--------------  -----  -------  ----------  ----------  --------  ------  -------  ------
-019f0000…0001  codex  project  2026-09-02  2026-09-02         2  25,000  $0.0924
--------------  -----  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (1)                                                     2  25,000  $0.0924
+SESSION        AGENT  PROJECT  MODEL          FIRST       LAST        REQUESTS  TOKENS  CACHE   COST  STATUS
+-------------  -----  -------  -------------  ----------  ----------  --------  ------  -----  -----  ------
+019f0000…0001  codex  project  gpt-5.2-codex  2026-09-02  2026-09-02         2   25.0K  40.0%  $0.09
+-------------  -----  -------  -------------  ----------  ----------  --------  ------  -----  -----  ------
+TOTAL (1)                                                                    2   25.0K  40.0%  $0.09
 
 COST (list-price estimate)
-Estimate  $0.0924
+Estimate  $0.09
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (25,000 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (25.0K / 25.0K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 4
@@ -535,16 +527,16 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
--------------  -----  -------  ----------  ----------  --------  ------  -------  ------
-019f0000…0001  codex  project  2026-09-02  2026-09-02         2  25,000  $0.0924
--------------  -----  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (1)                                                     2  25,000  $0.0924
+SESSION        AGENT  PROJECT  MODEL          FIRST       LAST        REQUESTS  TOKENS  CACHE   COST  STATUS
+-------------  -----  -------  -------------  ----------  ----------  --------  ------  -----  -----  ------
+019f0000…0001  codex  project  gpt-5.2-codex  2026-09-02  2026-09-02         2   25.0K  40.0%  $0.09
+-------------  -----  -------  -------------  ----------  ----------  --------  ------  -----  -----  ------
+TOTAL (1)                                                                    2   25.0K  40.0%  $0.09
 
 COST (list-price estimate)
-Estimate  $0.0924
+Estimate  $0.09
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (25,000 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (25.0K / 25.0K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 4

@@ -1348,3 +1348,142 @@ fn skill_command_prints_and_installs_across_project_user_and_agent_base_scopes()
         Some(2)
     );
 }
+
+#[test]
+fn ux_polish_scaled_tokens_exact_ordering_bars_and_enriched_sessions_work_end_to_end() {
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../urollup-core/tests/fixtures");
+    let claude = fixtures.join("claude-project/advisor-iterations");
+    let codex = fixtures.join("codex-rollout/token-usage-records");
+    let antigravity = fixtures.join("antigravity/planner-and-checkpoint");
+    let base_sources = [
+        "--source",
+        claude.to_str().unwrap(),
+        "--source",
+        codex.to_str().unwrap(),
+        "--source",
+        antigravity.to_str().unwrap(),
+        "--no-default-sources",
+        "--timezone",
+        "UTC",
+    ];
+
+    // 1. Default human report uses scaled tokens, analytical breakdown order, smart ACCOUNT
+    //    suppression, executive Period/Averages, and compact Requests.
+    let scaled_report = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--color", "never"])
+        .args(base_sources)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(scaled_report.status.code(), Some(0));
+    let scaled_out = String::from_utf8(scaled_report.stdout).unwrap();
+    assert!(scaled_out.contains("Period         "), "{scaled_out}");
+    assert!(scaled_out.contains("Averages       "), "{scaled_out}");
+    assert!(!scaled_out.contains("ACCOUNT BREAKDOWN"), "{scaled_out}");
+    let agent_pos = scaled_out.find("AGENT BREAKDOWN").unwrap();
+    let model_pos = scaled_out.find("MODEL BREAKDOWN").unwrap();
+    let project_pos = scaled_out.find("PROJECT BREAKDOWN").unwrap();
+    let effort_pos = scaled_out.find("EFFORT BREAKDOWN").unwrap();
+    assert!(agent_pos < model_pos && model_pos < project_pos && project_pos < effort_pos);
+    // Advisor fixture has 413,975 tokens, so combined total (506,825) scales to 506.8K in default human output.
+    assert!(scaled_out.contains("506.8K"), "{scaled_out}");
+
+    // 2. `--exact` restores exact comma-separated integers; `--group-by account` forces ACCOUNT.
+    let exact_report = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--exact", "--group-by", "account", "--color", "never"])
+        .args(base_sources)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(exact_report.status.code(), Some(0));
+    let exact_out = String::from_utf8(exact_report.stdout).unwrap();
+    assert!(exact_out.contains("ACCOUNT BREAKDOWN"), "{exact_out}");
+    assert!(exact_out.contains("506,825"), "{exact_out}");
+
+    // 3. Markdown respects `--exact` and analytical ordering too; JSON always keeps exact ints and account.
+    let md_exact = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--exact", "--format", "md"])
+        .args(base_sources)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(md_exact.status.code(), Some(0));
+    let md_out = String::from_utf8(md_exact.stdout).unwrap();
+    assert!(md_out.contains("- **Period:** "), "{md_out}");
+    assert!(md_out.contains("- **Averages:** "), "{md_out}");
+    assert!(md_out.contains("506,825"), "{md_out}");
+    assert!(!md_out.contains("## Account Breakdown"), "{md_out}");
+
+    let json_report = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--format", "json"])
+        .args(base_sources)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(json_report.status.code(), Some(0));
+    let json_val: serde_json::Value = serde_json::from_slice(&json_report.stdout).unwrap();
+    assert_eq!(json_val["totals"]["tokens"]["total"], 506_825);
+    assert!(json_val["breakdowns"].get("account").is_some());
+
+    // 4. `daily --format text` peak-scales day bars so the busiest day fills the bar width.
+    let daily_text = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["daily", "--all", "--format", "text", "--color", "never"])
+        .args(base_sources)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(daily_text.status.code(), Some(0));
+    let daily_out = String::from_utf8(daily_text.stdout).unwrap();
+    let day_lines: Vec<&str> = daily_out.lines().filter(|line| line.contains("2026-")).collect();
+    assert!(day_lines.len() >= 2, "expected multiple dates:\n{daily_out}");
+    assert!(
+        day_lines.iter().any(|line| line.contains("██████████")),
+        "busiest day must fill peak-scaled bar:\n{daily_out}"
+    );
+
+    // 5. `sessions` includes MODEL and CACHE columns in both table and Markdown formats.
+    let sessions_table = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["sessions", "--all", "--color", "never"])
+        .args(base_sources)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(sessions_table.status.code(), Some(0));
+    let sessions_out = String::from_utf8(sessions_table.stdout).unwrap();
+    assert!(sessions_out.contains("MODEL"), "{sessions_out}");
+    assert!(sessions_out.contains("CACHE"), "{sessions_out}");
+    assert!(sessions_out.contains('%'), "{sessions_out}");
+
+    let sessions_md = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["sessions", "--all", "--format", "md"])
+        .args(base_sources)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(sessions_md.status.code(), Some(0));
+    let sessions_md_out = String::from_utf8(sessions_md.stdout).unwrap();
+    assert!(
+        sessions_md_out.contains("| SESSION | AGENT | PROJECT | MODEL | FIRST | LAST | REQUESTS | TOKENS | CACHE | COST | STATUS |"),
+        "{sessions_md_out}"
+    );
+
+    // 6. `--full` deduplicates top-level DIAGNOSTICS when covered by per-agent sections.
+    let unverified = fixtures.join("codex-rollout/unverified-fork-boundary");
+    let full_diag = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--full",
+            "--source",
+            claude.to_str().unwrap(),
+            "--source",
+            unverified.to_str().unwrap(),
+            "--no-default-sources",
+            "--timezone",
+            "UTC",
+            "--color",
+            "never",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(full_diag.status.code(), Some(0));
+    let full_diag_out = String::from_utf8(full_diag.stdout).unwrap();
+    assert!(
+        full_diag_out.contains("1 code across 1 agent (see per-agent sections below)"),
+        "{full_diag_out}"
+    );
+}
