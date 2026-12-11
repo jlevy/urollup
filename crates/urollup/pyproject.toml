@@ -15,11 +15,11 @@ build-backend = "maturin"
 [project]
 name = "urollup"
 dynamic = ["version"]
-description = "Trustworthy token and usage rollups from Claude Code and Codex session logs"
+description = "Trustworthy token, cost and usage rollups from Claude Code, Codex and Antigravity session logs"
 readme = "../../README.md"
 license = "MIT"
 authors = [{ name = "urollup contributors" }]
-keywords = ["usage", "tokens", "claude", "codex", "cli"]
+keywords = ["usage", "tokens", "claude", "codex", "antigravity", "cli"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",

@@ -38,6 +38,7 @@ Commands:
   report    Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
   daily     Calendar rollup by day (default: --all)
   sessions  One row per session (default: --all)
+  skill     Print or install the urollup agent skill
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -204,6 +205,7 @@ $ urollup
 !   report    Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
 !   daily     Calendar rollup by day (default: --all)
 !   sessions  One row per session (default: --all)
+!   skill     Print or install the urollup agent skill
 !   help      Print this message or the help of the given subcommand(s)
 !
 ! Options:

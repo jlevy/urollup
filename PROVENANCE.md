@@ -45,6 +45,7 @@ Source:
 | urollup file | fdu source | What changed |
 | --- | --- | --- |
 | `crates/urollup/src/yaml.rs` | `crates/fdu-core/src/emit/emit_scalar.rs`, `crates/fdu-core/src/emit/emit_yaml.rs` | Adapted the dependency-free YAML 1.1/1.2 scalar policy and block `YamlSink` to emit directly from `serde_json::Value` for urollup’s `--format yaml` documents |
+| `crates/urollup/src/skill_install.rs` | `crates/fdu/src/skill_install.rs` | Adapted the marker-guarded, atomic staged-rename skill installer for `urollup skill --install`, adding `--user` dual-directory scope and runtime version rendering |
 
 ## metaproc at `d101cd9`
 
