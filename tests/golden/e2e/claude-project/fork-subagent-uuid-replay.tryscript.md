@@ -100,6 +100,10 @@ $ urollup report --all --format json --timezone UTC
     "scope": "self",
     "timezone": "UTC"
   },
+  "first_date": "2026-09-01",
+  "last_date": "2026-09-01",
+  "active_days": 1,
+  "session_count": 2,
   "coverage": {
     "copies_excluded": 2,
     "limit_observations": 0,
@@ -484,6 +488,7 @@ $ urollup sessions --all --format json --timezone UTC
       "session": "00000000-0000-4000-8000-000500000001",
       "agent": "claude",
       "project": "project",
+      "primary_model": "claude-sonnet-4-5",
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -506,6 +511,14 @@ $ urollup sessions --all --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "cache": {
+        "requests_with_cache_read": 1,
+        "requests_with_cache_write": 2,
+        "requests_with_known_cache": 2,
+        "requests_with_unknown_cache": 0,
+        "cache_read_tokens": 3000,
+        "inclusive_input_tokens": 6160
+      },
       "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
@@ -516,6 +529,7 @@ $ urollup sessions --all --format json --timezone UTC
       "session": "00000000-0000-4000-8000-000500000001/a0000000000050001",
       "agent": "claude",
       "project": "project",
+      "primary_model": "claude-sonnet-4-5",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -537,6 +551,14 @@ $ urollup sessions --all --format json --timezone UTC
         "priced_tokens": 4174,
         "unpriced_tokens": 0,
         "complete": true
+      },
+      "cache": {
+        "requests_with_cache_read": 1,
+        "requests_with_cache_write": 1,
+        "requests_with_known_cache": 1,
+        "requests_with_unknown_cache": 0,
+        "cache_read_tokens": 3150,
+        "inclusive_input_tokens": 4054
       },
       "first_date": "2026-09-01",
       "last_date": "2026-09-01",
@@ -621,6 +643,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "session": "00000000-0000-4000-8000-000500000001",
       "agent": "claude",
       "project": "project",
+      "primary_model": "claude-sonnet-4-5",
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -643,6 +666,14 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "unpriced_tokens": 0,
         "complete": true
       },
+      "cache": {
+        "requests_with_cache_read": 1,
+        "requests_with_cache_write": 2,
+        "requests_with_known_cache": 2,
+        "requests_with_unknown_cache": 0,
+        "cache_read_tokens": 3000,
+        "inclusive_input_tokens": 6160
+      },
       "first_date": "2026-09-01",
       "last_date": "2026-09-01",
       "undated_requests": 0,
@@ -653,6 +684,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "session": "00000000-0000-4000-8000-000500000001/a0000000000050001",
       "agent": "claude",
       "project": "project",
+      "primary_model": "claude-sonnet-4-5",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -674,6 +706,14 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "priced_tokens": 4174,
         "unpriced_tokens": 0,
         "complete": true
+      },
+      "cache": {
+        "requests_with_cache_read": 1,
+        "requests_with_cache_write": 1,
+        "requests_with_known_cache": 1,
+        "requests_with_unknown_cache": 0,
+        "cache_read_tokens": 3150,
+        "inclusive_input_tokens": 4054
       },
       "first_date": "2026-09-01",
       "last_date": "2026-09-01",

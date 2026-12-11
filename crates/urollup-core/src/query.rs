@@ -689,6 +689,17 @@ pub struct DailySection {
 pub struct AgentReportSection {
     /// Coding agent token (`claude`, `codex`, `antigravity`).
     pub agent: String,
+    /// Earliest local `YYYY-MM-DD` date among this agent's counted requests, if any are dated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_date: Option<String>,
+    /// Latest local `YYYY-MM-DD` date among this agent's counted requests, if any are dated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_date: Option<String>,
+    /// Number of distinct local calendar dates with at least one counted request for this
+    /// agent; excludes undated requests.
+    pub active_days: u64,
+    /// Number of distinct owned threads with at least one counted request for this agent.
+    pub session_count: u64,
     /// Coverage counters scoped to this agent.
     pub coverage: CoverageSummary,
     /// List-price cost estimate and pricing coverage scoped to this agent.
@@ -721,6 +732,17 @@ pub struct ReportDocument {
     pub schema_version: u8,
     /// Normalized query.
     pub query: QueryMetadata,
+    /// Earliest local `YYYY-MM-DD` date among counted requests, if any are dated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_date: Option<String>,
+    /// Latest local `YYYY-MM-DD` date among counted requests, if any are dated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_date: Option<String>,
+    /// Number of distinct local calendar dates with at least one counted request; excludes
+    /// undated requests.
+    pub active_days: u64,
+    /// Number of distinct owned threads with at least one counted request.
+    pub session_count: u64,
     /// Coverage counters.
     pub coverage: CoverageSummary,
     /// List-price cost estimate and pricing coverage.
@@ -783,12 +805,20 @@ pub struct SessionRow {
     /// whose project was not recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Recorded model with the highest total tokens in this session row (splitting
+    /// multi-model requests by model usage, breaking ties by highest request count and
+    /// then lexicographically smallest model name); `None` when no counted request in
+    /// the row has a recorded model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_model: Option<String>,
     /// Counted requests by ownership.
     pub requests: RequestCounts,
     /// Counted tokens.
     pub tokens: TokenCounts,
     /// List-price cost estimate for this session row.
     pub cost: CostSummary,
+    /// Cache-request coverage and volume metrics for this session row.
+    pub cache: CacheSummary,
     /// Calendar date, in the report timezone, of the row's earliest dated counted request.
     /// `None` when none is dated.
     #[serde(skip_serializing_if = "Option::is_none")]

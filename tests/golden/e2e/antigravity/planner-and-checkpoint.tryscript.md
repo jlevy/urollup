@@ -103,6 +103,10 @@ $ urollup report --all --format json --timezone UTC
     "scope": "self",
     "timezone": "UTC"
   },
+  "first_date": "2026-11-15",
+  "last_date": "2026-11-15",
+  "active_days": 1,
+  "session_count": 1,
   "coverage": {
     "copies_excluded": 0,
     "limit_observations": 0,
@@ -517,6 +521,7 @@ $ urollup sessions --all --format json --timezone UTC
       "thread": "thr-v1-4fqmzrxr24450d10g95hf43s2w",
       "session": "00000000-0000-4000-8000-00a100000001",
       "agent": "antigravity",
+      "primary_model": "gemini-4-neon-high",
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -535,6 +540,14 @@ $ urollup sessions --all --format json --timezone UTC
         "priced_tokens": 9500,
         "unpriced_tokens": 10150,
         "complete": false
+      },
+      "cache": {
+        "requests_with_cache_read": 2,
+        "requests_with_cache_write": 0,
+        "requests_with_known_cache": 2,
+        "requests_with_unknown_cache": 0,
+        "cache_read_tokens": 17200,
+        "inclusive_input_tokens": 18900
       },
       "first_date": "2026-11-15",
       "last_date": "2026-11-15",
@@ -621,6 +634,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "thread": "thr-v1-4fqmzrxr24450d10g95hf43s2w",
       "session": "00000000-0000-4000-8000-00a100000001",
       "agent": "antigravity",
+      "primary_model": "gemini-4-neon-high",
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -639,6 +653,14 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "priced_tokens": 9500,
         "unpriced_tokens": 10150,
         "complete": false
+      },
+      "cache": {
+        "requests_with_cache_read": 2,
+        "requests_with_cache_write": 0,
+        "requests_with_known_cache": 2,
+        "requests_with_unknown_cache": 0,
+        "cache_read_tokens": 17200,
+        "inclusive_input_tokens": 18900
       },
       "first_date": "2026-11-15",
       "last_date": "2026-11-15",

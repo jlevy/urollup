@@ -26,7 +26,7 @@ use urollup_core::ledger::capacity::{
 use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::query::{
     GroupBy, LastDays, QueryMetadata, QuerySource, ReportOptions, ReportView, ResolvedTimeZone,
-    TimeWindow, daily_with_last, report, report_with_options, sessions,
+    TimeWindow, daily_with_last, report_with_options, sessions,
 };
 use urollup_core::selection::{
     Agent, CurrentEnvironment, Scope, SelectionError, SelectionQuery, SessionIndex,
@@ -1740,21 +1740,17 @@ fn execute(
             if report_args.full {
                 views.insert(ReportView::Full);
             }
-            let document = if views.is_empty() && report_args.last.is_none() {
-                report(&sources, &corpus.index, &selected, all, metadata, &groups)
-            } else {
-                let options =
-                    ReportOptions { groups, views, last_days: report_args.last.map(|arg| arg.0) };
-                report_with_options(
-                    &sources,
-                    &corpus.index,
-                    &selected,
-                    all,
-                    metadata,
-                    &timezone,
-                    &options,
-                )
-            }
+            let options =
+                ReportOptions { groups, views, last_days: report_args.last.map(|arg| arg.0) };
+            let document = report_with_options(
+                &sources,
+                &corpus.index,
+                &selected,
+                all,
+                metadata,
+                &timezone,
+                &options,
+            )
             .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {

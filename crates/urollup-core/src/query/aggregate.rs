@@ -145,31 +145,33 @@ fn price_selected(agent: Agent, request: &Request) -> Result<RequestPrice, Query
     Ok(price_request(request, table, defaults, None)?)
 }
 
-fn cache_summary(requests: &[SelectedRequest<'_>]) -> Result<CacheSummary, QueryError> {
-    let mut summary = CacheSummary::default();
-    let mut cache_read_sum: Option<u64> = None;
-    let mut inclusive_input_sum: Option<u64> = None;
-    for selected in requests {
-        let Some(usage) = &selected.0.usage else {
-            summary.requests_with_unknown_cache =
-                checked_count(summary.requests_with_unknown_cache, 1, "cache requests")?;
-            continue;
+#[derive(Clone, Copy, Debug, Default)]
+struct CacheAccumulator {
+    summary: CacheSummary,
+}
+
+impl CacheAccumulator {
+    fn add(&mut self, request: &Request) -> Result<(), QueryError> {
+        let Some(usage) = &request.usage else {
+            self.summary.requests_with_unknown_cache =
+                checked_count(self.summary.requests_with_unknown_cache, 1, "cache requests")?;
+            return Ok(());
         };
         let measures = TokenMeasures::from(usage.revision.usage);
         if measures.cache_write()?.is_some_and(|w| w > 0) {
-            summary.requests_with_cache_write =
-                checked_count(summary.requests_with_cache_write, 1, "cache requests")?;
+            self.summary.requests_with_cache_write =
+                checked_count(self.summary.requests_with_cache_write, 1, "cache requests")?;
         }
         let Some(read) = measures.cache_read else {
-            summary.requests_with_unknown_cache =
-                checked_count(summary.requests_with_unknown_cache, 1, "cache requests")?;
-            continue;
+            self.summary.requests_with_unknown_cache =
+                checked_count(self.summary.requests_with_unknown_cache, 1, "cache requests")?;
+            return Ok(());
         };
-        summary.requests_with_known_cache =
-            checked_count(summary.requests_with_known_cache, 1, "cache requests")?;
+        self.summary.requests_with_known_cache =
+            checked_count(self.summary.requests_with_known_cache, 1, "cache requests")?;
         if read > 0 {
-            summary.requests_with_cache_read =
-                checked_count(summary.requests_with_cache_read, 1, "cache requests")?;
+            self.summary.requests_with_cache_read =
+                checked_count(self.summary.requests_with_cache_read, 1, "cache requests")?;
         }
         let writes_complete = measures.cache_write_unspecified.is_some()
             || measures.cache_write_5m.is_some() == measures.cache_write_1h.is_some();
@@ -177,15 +179,69 @@ fn cache_summary(requests: &[SelectedRequest<'_>]) -> Result<CacheSummary, Query
             && writes_complete
             && let Some(input) = measures.inclusive_input()?
         {
-            cache_read_sum =
-                Some(checked_count(cache_read_sum.unwrap_or(0), read, "cache read tokens")?);
-            inclusive_input_sum =
-                Some(checked_count(inclusive_input_sum.unwrap_or(0), input, "inclusive input")?);
+            self.summary.cache_read_tokens = Some(checked_count(
+                self.summary.cache_read_tokens.unwrap_or(0),
+                read,
+                "cache read tokens",
+            )?);
+            self.summary.inclusive_input_tokens = Some(checked_count(
+                self.summary.inclusive_input_tokens.unwrap_or(0),
+                input,
+                "inclusive input",
+            )?);
+        }
+        Ok(())
+    }
+
+    const fn finish(self) -> CacheSummary {
+        self.summary
+    }
+}
+
+fn cache_summary(requests: &[SelectedRequest<'_>]) -> Result<CacheSummary, QueryError> {
+    let mut acc = CacheAccumulator::default();
+    for selected in requests {
+        acc.add(selected.0)?;
+    }
+    Ok(acc.finish())
+}
+
+#[derive(Clone, Debug, Default)]
+struct PeriodSummary {
+    first_date: Option<String>,
+    last_date: Option<String>,
+    active_days: u64,
+    session_count: u64,
+}
+
+fn period_summary(
+    requests: &[SelectedRequest<'_>],
+    timezone: Option<&ResolvedTimeZone>,
+) -> Result<PeriodSummary, QueryError> {
+    let mut dates: BTreeSet<Date> = BTreeSet::new();
+    let mut threads: BTreeSet<&AnalyticalId> = BTreeSet::new();
+    for selected in requests {
+        if let Ownership::Owned { thread } = &selected.0.ownership {
+            threads.insert(thread);
+        }
+        if let Some(tz) = timezone
+            && let Some(date) = request_date(selected.0, tz)
+        {
+            dates.insert(date);
         }
     }
-    summary.cache_read_tokens = cache_read_sum;
-    summary.inclusive_input_tokens = inclusive_input_sum;
-    Ok(summary)
+    Ok(PeriodSummary {
+        first_date: dates.first().map(ToString::to_string),
+        last_date: dates.last().map(ToString::to_string),
+        active_days: usize_count(dates.len(), "active days")?,
+        session_count: usize_count(threads.len(), "sessions")?,
+    })
+}
+
+fn resolve_metadata_timezone(name: &str) -> Option<ResolvedTimeZone> {
+    ResolvedTimeZone::resolve(Some(name)).ok().or_else(|| {
+        TimeZone::posix(name).ok().map(|zone| ResolvedTimeZone { zone, name: name.to_owned() })
+    })
 }
 
 /// Builds the default session report (`summary` + `breakdowns`) over selected threads.
@@ -198,7 +254,8 @@ pub fn report(
     groups: &BTreeSet<GroupBy>,
 ) -> Result<ReportDocument, QueryError> {
     let options = ReportOptions { groups: groups.clone(), ..ReportOptions::default() };
-    report_inner(sources, index, selected, all, metadata, None, &options)
+    let timezone = resolve_metadata_timezone(&metadata.timezone);
+    report_inner(sources, index, selected, all, metadata, timezone.as_ref(), &options)
 }
 
 /// Builds a single-ingest multi-view report (`--view` / `--full` / `--last`) over selected
@@ -256,6 +313,7 @@ fn report_inner(
         if include_daily { timezone } else { None },
     )?;
     let cache = cache_summary(&requests)?;
+    let period = period_summary(&requests, timezone)?;
     let daily = daily_map.map(|dated| build_daily_section(dated, daily_limit)).transpose()?;
     let agents = if include_agents {
         build_agent_sections(
@@ -302,6 +360,10 @@ fn report_inner(
     Ok(ReportDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
+        first_date: period.first_date,
+        last_date: period.last_date,
+        active_days: period.active_days,
+        session_count: period.session_count,
         coverage,
         pricing,
         cache,
@@ -391,12 +453,17 @@ fn build_agent_sections(
             ctx.timezone,
         )?;
         let cache = cache_summary(&requests)?;
+        let period = period_summary(&requests, ctx.timezone)?;
         let daily = daily_map
             .map(|dated| build_daily_section(dated, ctx.daily_limit))
             .transpose()?
             .unwrap_or_default();
         sections.push(AgentReportSection {
             agent: agent.token().to_owned(),
+            first_date: period.first_date,
+            last_date: period.last_date,
+            active_days: period.active_days,
+            session_count: period.session_count,
             coverage,
             pricing,
             cache,
@@ -565,12 +632,96 @@ enum SessionGroup {
     Thread(AnalyticalId),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ModelContribution {
+    tokens: u64,
+    requests: u64,
+}
+
+/// Per-session model breakdown, kept inline for the common 0- and 1-model cases so
+/// single-model sessions avoid allocating a `BTreeMap` node.
+#[derive(Clone, Debug, Default)]
+enum SessionModels {
+    #[default]
+    Empty,
+    One(Name, ModelContribution),
+    Many(BTreeMap<Name, ModelContribution>),
+}
+
+impl SessionModels {
+    fn add(&mut self, name: Name, tokens: u64) -> Result<(), QueryError> {
+        match self {
+            Self::Empty => {
+                *self = Self::One(name, ModelContribution { tokens, requests: 1 });
+            }
+            Self::One(existing_name, contribution) if *existing_name == name => {
+                contribution.tokens = checked_count(contribution.tokens, tokens, "model tokens")?;
+                contribution.requests = checked_count(contribution.requests, 1, "model requests")?;
+            }
+            Self::One(existing_name, existing_contribution) => {
+                let mut map = BTreeMap::new();
+                map.insert(*existing_name, *existing_contribution);
+                map.insert(name, ModelContribution { tokens, requests: 1 });
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => {
+                let entry = map.entry(name).or_default();
+                entry.tokens = checked_count(entry.tokens, tokens, "model tokens")?;
+                entry.requests = checked_count(entry.requests, 1, "model requests")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn primary_model(&self) -> Option<String> {
+        match self {
+            Self::Empty => None,
+            Self::One(name, _) => Some(name.as_str().to_owned()),
+            Self::Many(map) => map
+                .iter()
+                .min_by(|(left_name, left), (right_name, right)| {
+                    right
+                        .tokens
+                        .cmp(&left.tokens)
+                        .then_with(|| right.requests.cmp(&left.requests))
+                        .then_with(|| left_name.as_str().cmp(right_name.as_str()))
+                })
+                .map(|(name, _)| name.as_str().to_owned()),
+        }
+    }
+}
+
+fn record_session_models(
+    models: &mut SessionModels,
+    selected: &SelectedRequest<'_>,
+) -> Result<(), QueryError> {
+    if let Some(usage) = &selected.0.usage
+        && !usage.revision.model_usage.is_empty()
+    {
+        for component in &usage.revision.model_usage {
+            let Some(model) = &component.model else {
+                continue;
+            };
+            let tokens = TokenMeasures::from(component.usage).total()?.unwrap_or(0);
+            models.add(model.name, tokens)?;
+        }
+        return Ok(());
+    }
+    if let Some(model) = &selected.0.model {
+        let tokens = selected.measures().total()?.unwrap_or(0);
+        models.add(model.name, tokens)?;
+    }
+    Ok(())
+}
+
 /// One session row's totals, the calendar extent `daily` would show for them, and the
 /// agent whose source reported its requests.
 #[derive(Clone, Debug, Default)]
 struct SessionAccumulator {
     source: Option<Agent>,
     totals: Accumulator,
+    cache: CacheAccumulator,
+    models: SessionModels,
     first_date: Option<Date>,
     last_date: Option<Date>,
     last_seen: Option<Timestamp>,
@@ -691,6 +842,8 @@ fn build_session_rows(
                 row.partial = true;
             }
             row.totals.add(ownership_class(ownership), selected_request.measures(), &priced)?;
+            row.cache.add(selected_request.0)?;
+            record_session_models(&mut row.models, &selected_request)?;
             if let Some(ts) = req_ts {
                 row.last_seen = row.last_seen.max(Some(ts));
             }
@@ -707,48 +860,45 @@ fn build_session_rows(
             }
         }
     }
-    let mut rows: Vec<(Option<Timestamp>, SessionRow)> = groups
-        .into_iter()
-        .map(|(group, row)| {
-            let (thread, indexed, agent, partial) = match group {
-                SessionGroup::Unowned(agent) => {
-                    (None, None, Some(agent), row.partial || partial_unowned.contains(&agent))
-                }
-                SessionGroup::Thread(id) => {
-                    // The index names a thread's agent; a thread it lacks keeps the agent
-                    // of the source that reported its requests.
-                    let indexed = index.get(&id);
-                    let partial = row.partial || partial_threads.contains(&id);
-                    (
-                        Some(id),
-                        indexed,
-                        indexed.map(|session| session.agent).or(row.source),
-                        partial,
-                    )
-                }
-            };
-            Ok((
-                row.last_seen,
-                SessionRow {
-                    thread: thread.map(|id| id.to_string()),
-                    session: indexed.and_then(IndexedSession::native_id),
-                    agent: agent.map_or("unknown", Agent::token).to_owned(),
-                    project: indexed.and_then(|session| session.thread.project.value()).cloned(),
-                    requests: row.totals.requests,
-                    tokens: TokenCounts::from_measures(row.totals.tokens)?,
-                    cost: cost_summary(&row.totals.cost),
-                    first_date: row.first_date.map(|date| date.to_string()),
-                    last_date: row.last_date.map(|date| date.to_string()),
-                    undated_requests: row.undated_requests,
-                    partial,
-                },
-            ))
-        })
-        .collect::<Result<_, QueryError>>()?;
+    let mut rows: Vec<SessionRow> = Vec::with_capacity(groups.len());
+    let mut last_seen: Vec<Option<Timestamp>> = Vec::with_capacity(groups.len());
+    for (group, row) in groups {
+        let (thread, indexed, agent, partial) = match group {
+            SessionGroup::Unowned(agent) => {
+                (None, None, Some(agent), row.partial || partial_unowned.contains(&agent))
+            }
+            SessionGroup::Thread(id) => {
+                // The index names a thread's agent; a thread it lacks keeps the agent
+                // of the source that reported its requests.
+                let indexed = index.get(&id);
+                let partial = row.partial || partial_threads.contains(&id);
+                (Some(id), indexed, indexed.map(|session| session.agent).or(row.source), partial)
+            }
+        };
+        last_seen.push(row.last_seen);
+        rows.push(SessionRow {
+            thread: thread.map(|id| id.to_string()),
+            session: indexed.and_then(IndexedSession::native_id),
+            agent: agent.map_or("unknown", Agent::token).to_owned(),
+            project: indexed.and_then(|session| session.thread.project.value()).cloned(),
+            primary_model: row.models.primary_model(),
+            requests: row.totals.requests,
+            tokens: TokenCounts::from_measures(row.totals.tokens)?,
+            cost: cost_summary(&row.totals.cost),
+            cache: row.cache.finish(),
+            first_date: row.first_date.map(|date| date.to_string()),
+            last_date: row.last_date.map(|date| date.to_string()),
+            undated_requests: row.undated_requests,
+            partial,
+        });
+    }
     // Keep unowned rows first (by agent), then order thread rows by last activity ascending
     // (newest last, right above the terminal prompt), breaking same-day ties by exact
     // last-request timestamp and finally by analytical thread ID (`uro-eqia`).
-    rows.sort_by(|(left_ts, left), (right_ts, right)| {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&left_idx, &right_idx| {
+        let left = &rows[left_idx];
+        let right = &rows[right_idx];
         match (left.thread.is_some(), right.thread.is_some()) {
             (false, true) => std::cmp::Ordering::Less,
             (true, false) => std::cmp::Ordering::Greater,
@@ -757,11 +907,25 @@ fn build_session_rows(
                 .last_date
                 .as_deref()
                 .cmp(&right.last_date.as_deref())
-                .then_with(|| left_ts.cmp(right_ts))
+                .then_with(|| last_seen[left_idx].cmp(&last_seen[right_idx]))
                 .then_with(|| left.thread.as_deref().cmp(&right.thread.as_deref())),
         }
     });
-    let rows: Vec<SessionRow> = rows.into_iter().map(|(_, row)| row).collect();
+    drop(last_seen);
+    // Apply the permutation in place (`final[i] = original[order[i]]`) without
+    // allocating a second `Vec<SessionRow>`.
+    for i in 0..order.len() {
+        let mut current = i;
+        loop {
+            let target = order[current];
+            order[current] = current;
+            if target == i {
+                break;
+            }
+            rows.swap(current, target);
+            current = target;
+        }
+    }
     Ok((rows, pricing_acc.into_summary()))
 }
 
@@ -2508,5 +2672,474 @@ mod tests {
             "inactive agents must stay excluded when total source_count > 1"
         );
         assert!(scoped_doc.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn report_period_and_session_metadata_respects_timezone_undated_unowned_and_empty() {
+        use crate::ledger::reconcile::{OwnerEvidence, ReconcileInput};
+
+        let dated = |offset: u64, owner: &str, instant: &str| {
+            let mut obs = observation(offset, owner, true);
+            obs.timestamp = Some(instant.parse::<jiff::Timestamp>().unwrap().into());
+            obs
+        };
+
+        // Claude: two owned threads (s1 has two requests on day 15 and UTC day 16 / Pacific day 15;
+        // s2 is undated) plus one dated unowned request on day 14 (contributes to dates, not sessions).
+        let mut unowned_day14 = dated(3, "unused", "2026-09-14T12:00:00Z");
+        unowned_day14.owner = OwnerEvidence::None;
+        let claude = reconciled(ReconcileInput {
+            requests: vec![
+                dated(0, "claude-s1", "2026-09-15T18:00:00Z"),
+                // 05:00Z on Sep 16 is still Sep 15 in America/Los_Angeles (PDT, UTC-7).
+                dated(1, "claude-s1", "2026-09-16T05:00:00Z"),
+                observation(2, "claude-s2-undated", true),
+                unowned_day14,
+            ],
+            ..ReconcileInput::default()
+        });
+        // Codex: one owned thread with requests on Sep 15 and Sep 18.
+        let codex = reconciled(ReconcileInput {
+            requests: vec![
+                dated(10, "codex-s1", "2026-09-15T20:00:00Z"),
+                dated(11, "codex-s1", "2026-09-18T12:00:00Z"),
+            ],
+            ..ReconcileInput::default()
+        });
+        let sources = [
+            QuerySource { agent: Agent::Claude, ingested: &claude },
+            QuerySource { agent: Agent::Codex, ingested: &codex },
+        ];
+        let selected = BTreeSet::new();
+        let full_opts = ReportOptions {
+            groups: BTreeSet::new(),
+            views: BTreeSet::from([ReportView::Full]),
+            last_days: None,
+        };
+
+        // In UTC: Claude has dates {14, 15, 16} (3 active days, 2 owned sessions),
+        // Codex has dates {15, 18} (2 active days, 1 owned session),
+        // Combined has dates {14, 15, 16, 18} (4 active days, 3 owned sessions).
+        let utc = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let utc_full = report_with_options(
+            &sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &utc),
+            &utc,
+            &full_opts,
+        )
+        .expect("UTC full report");
+        assert_eq!(utc_full.first_date.as_deref(), Some("2026-09-14"));
+        assert_eq!(utc_full.last_date.as_deref(), Some("2026-09-18"));
+        assert_eq!(utc_full.active_days, 4);
+        assert_eq!(utc_full.session_count, 3);
+
+        let claude_utc = utc_full.agents.iter().find(|s| s.agent == "claude").unwrap();
+        assert_eq!(claude_utc.first_date.as_deref(), Some("2026-09-14"));
+        assert_eq!(claude_utc.last_date.as_deref(), Some("2026-09-16"));
+        assert_eq!(claude_utc.active_days, 3);
+        assert_eq!(claude_utc.session_count, 2);
+
+        let codex_utc = utc_full.agents.iter().find(|s| s.agent == "codex").unwrap();
+        assert_eq!(codex_utc.first_date.as_deref(), Some("2026-09-15"));
+        assert_eq!(codex_utc.last_date.as_deref(), Some("2026-09-18"));
+        assert_eq!(codex_utc.active_days, 2);
+        assert_eq!(codex_utc.session_count, 1);
+
+        // `query::report()` resolves `metadata.timezone` and produces identical summary metadata.
+        let utc_default = report(
+            &sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &utc),
+            &BTreeSet::new(),
+        )
+        .expect("UTC default report");
+        assert_eq!(utc_default.first_date, utc_full.first_date);
+        assert_eq!(utc_default.last_date, utc_full.last_date);
+        assert_eq!(utc_default.active_days, utc_full.active_days);
+        assert_eq!(utc_default.session_count, utc_full.session_count);
+
+        // In Pacific (PDT): 2026-09-16T05:00:00Z moves to 2026-09-15, so Claude drops from
+        // 3 active days to 2 ({14, 15}) and combined drops from 4 active days to 3 ({14, 15, 18}).
+        let pac = pacific();
+        let pac_full = report_with_options(
+            &sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &pac),
+            &pac,
+            &full_opts,
+        )
+        .expect("Pacific full report");
+        assert_eq!(pac_full.first_date.as_deref(), Some("2026-09-14"));
+        assert_eq!(pac_full.last_date.as_deref(), Some("2026-09-18"));
+        assert_eq!(pac_full.active_days, 3);
+        assert_eq!(pac_full.session_count, 3);
+        let claude_pac = pac_full.agents.iter().find(|s| s.agent == "claude").unwrap();
+        assert_eq!(claude_pac.first_date.as_deref(), Some("2026-09-14"));
+        assert_eq!(claude_pac.last_date.as_deref(), Some("2026-09-15"));
+        assert_eq!(claude_pac.active_days, 2);
+        assert_eq!(claude_pac.session_count, 2);
+
+        // Undated-only report omits `first_date`/`last_date`, has `active_days == 0`,
+        // and still counts its owned session.
+        let undated_only = reconciled(ReconcileInput {
+            requests: vec![observation(0, "undated-thread", true)],
+            ..ReconcileInput::default()
+        });
+        let undated_doc = report_with_options(
+            &[QuerySource { agent: Agent::Claude, ingested: &undated_only }],
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &utc),
+            &utc,
+            &ReportOptions::default(),
+        )
+        .expect("undated report");
+        assert_eq!(undated_doc.first_date, None);
+        assert_eq!(undated_doc.last_date, None);
+        assert_eq!(undated_doc.active_days, 0);
+        assert_eq!(undated_doc.session_count, 1);
+        let undated_json = serde_json::to_value(&undated_doc).unwrap();
+        assert!(undated_json.get("first_date").is_none());
+        assert!(undated_json.get("last_date").is_none());
+        assert_eq!(undated_json["active_days"], 0);
+        assert_eq!(undated_json["session_count"], 1);
+
+        // Empty report omits `first_date`/`last_date` and sets both counts to 0.
+        let empty = reconciled(ReconcileInput::default());
+        let empty_doc = report_with_options(
+            &[QuerySource { agent: Agent::Claude, ingested: &empty }],
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &utc),
+            &utc,
+            &ReportOptions::default(),
+        )
+        .expect("empty report");
+        assert_eq!(empty_doc.first_date, None);
+        assert_eq!(empty_doc.last_date, None);
+        assert_eq!(empty_doc.active_days, 0);
+        assert_eq!(empty_doc.session_count, 0);
+    }
+
+    #[test]
+    fn session_rows_compute_primary_model_and_per_session_cache_matching_top_level() {
+        use crate::ledger::entities::{ModelBasis, ModelName, ModelUsage};
+        use crate::ledger::identity::{IdPrefix, IdentityKey, KeyComponent};
+        use crate::ledger::names::Name;
+        use crate::ledger::reconcile::{OwnerEvidence, ReconcileInput};
+        use crate::ledger::tokens::TokenMeasures;
+
+        let thread_id = |name: &str| {
+            IdentityKey::new(IdPrefix::Thread, "coverage-test", vec![KeyComponent::text(name)])
+                .derive_id()
+                .unwrap()
+        };
+        let model = |name: &str| ModelName { name: Name::new(name), basis: ModelBasis::Served };
+        let make_req = |offset: u64,
+                        owner: Option<&str>,
+                        req_model: Option<&str>,
+                        measures: Option<TokenMeasures>| {
+            let mut obs = observation(offset, owner.unwrap_or("unused"), false);
+            if owner.is_none() {
+                obs.owner = OwnerEvidence::None;
+            }
+            obs.model = req_model.map(model);
+            obs.usage = measures.map(Into::into);
+            obs
+        };
+
+        // 1. Single model with known cache read + write.
+        let s_single = make_req(
+            0,
+            Some("s-single"),
+            Some("claude-sonnet-4-5"),
+            Some(TokenMeasures {
+                uncached_input: Some(100),
+                cache_read: Some(400),
+                cache_write_5m: Some(50),
+                cache_write_1h: Some(0),
+                output: Some(50),
+                ..TokenMeasures::default()
+            }),
+        );
+
+        // 2. Multi-model: fewer requests but more total tokens wins.
+        let s_tokens_a1 = make_req(
+            1,
+            Some("s-tokens"),
+            Some("small-model"),
+            Some(TokenMeasures {
+                uncached_input: Some(10),
+                output: Some(10),
+                ..Default::default()
+            }),
+        );
+        let s_tokens_a2 = make_req(
+            2,
+            Some("s-tokens"),
+            Some("small-model"),
+            Some(TokenMeasures {
+                uncached_input: Some(10),
+                output: Some(10),
+                ..Default::default()
+            }),
+        );
+        let s_tokens_b = make_req(
+            3,
+            Some("s-tokens"),
+            Some("big-model"),
+            Some(TokenMeasures {
+                uncached_input: Some(90),
+                output: Some(10),
+                ..Default::default()
+            }),
+        );
+
+        // 3. Tie on total tokens (100 each): higher request count (2 vs 1) wins.
+        let s_tie_reqs_1 = make_req(
+            4,
+            Some("s-tie-reqs"),
+            Some("z-more-reqs"),
+            Some(TokenMeasures {
+                uncached_input: Some(40),
+                output: Some(10),
+                ..Default::default()
+            }),
+        );
+        let s_tie_reqs_2 = make_req(
+            5,
+            Some("s-tie-reqs"),
+            Some("z-more-reqs"),
+            Some(TokenMeasures {
+                uncached_input: Some(40),
+                output: Some(10),
+                ..Default::default()
+            }),
+        );
+        let s_tie_reqs_other = make_req(
+            6,
+            Some("s-tie-reqs"),
+            Some("a-one-req"),
+            Some(TokenMeasures {
+                uncached_input: Some(90),
+                output: Some(10),
+                ..Default::default()
+            }),
+        );
+
+        // 4. Tie on total tokens (100) AND request count (1): lexicographically smallest wins.
+        let s_tie_name_z = make_req(
+            7,
+            Some("s-tie-name"),
+            Some("zeta-model"),
+            Some(TokenMeasures {
+                uncached_input: Some(80),
+                output: Some(20),
+                ..Default::default()
+            }),
+        );
+        let s_tie_name_a = make_req(
+            8,
+            Some("s-tie-name"),
+            Some("alpha-model"),
+            Some(TokenMeasures {
+                uncached_input: Some(80),
+                output: Some(20),
+                ..Default::default()
+            }),
+        );
+
+        // 5. Multi-component `model_usage` request (unnamed component ignored, advisor wins by tokens).
+        let mut s_multi_comp = make_req(
+            9,
+            Some("s-multi-comp"),
+            Some("main-model"),
+            Some(TokenMeasures {
+                uncached_input: Some(200),
+                cache_read: Some(0),
+                output: Some(800),
+                ..Default::default()
+            }),
+        );
+        s_multi_comp.model_usage = vec![
+            ModelUsage {
+                model: None,
+                usage: TokenMeasures { uncached_input: Some(9_999), ..TokenMeasures::default() }
+                    .into(),
+                source: "unnamed",
+            },
+            ModelUsage {
+                model: Some(model("main-model")),
+                usage: TokenMeasures {
+                    uncached_input: Some(100),
+                    output: Some(100),
+                    ..TokenMeasures::default()
+                }
+                .into(),
+                source: "main",
+            },
+            ModelUsage {
+                model: Some(model("advisor-model")),
+                usage: TokenMeasures {
+                    uncached_input: Some(100),
+                    output: Some(700),
+                    ..TokenMeasures::default()
+                }
+                .into(),
+                source: "advisor",
+            },
+        ]
+        .into();
+
+        // 6. Session with no recorded model and mixed cache invariants:
+        //    - missing usage (unknown cache)
+        //    - cache_read = Some(500) with uncached_input = None (known cache, excluded from token share)
+        //    - incomplete split cache write (known cache + cache_write, excluded from token share)
+        let s_nomodel_missing = make_req(10, Some("s-nomodel"), None, None);
+        let s_nomodel_no_uncached = make_req(
+            11,
+            Some("s-nomodel"),
+            None,
+            Some(TokenMeasures {
+                uncached_input: None,
+                cache_read: Some(500),
+                output: Some(20),
+                ..TokenMeasures::default()
+            }),
+        );
+        let s_nomodel_partial_write = make_req(
+            12,
+            Some("s-nomodel"),
+            None,
+            Some(TokenMeasures {
+                uncached_input: Some(100),
+                cache_read: Some(200),
+                cache_write_5m: Some(30),
+                cache_write_1h: None,
+                output: Some(10),
+                ..TokenMeasures::default()
+            }),
+        );
+
+        // 7. Unowned request with known cache.
+        let unowned_req = make_req(
+            13,
+            None,
+            Some("unowned-model"),
+            Some(TokenMeasures {
+                uncached_input: Some(50),
+                cache_read: Some(150),
+                output: Some(25),
+                ..TokenMeasures::default()
+            }),
+        );
+
+        let ingested = reconciled(ReconcileInput {
+            requests: vec![
+                s_single,
+                s_tokens_a1,
+                s_tokens_a2,
+                s_tokens_b,
+                s_tie_reqs_1,
+                s_tie_reqs_2,
+                s_tie_reqs_other,
+                s_tie_name_z,
+                s_tie_name_a,
+                s_multi_comp,
+                s_nomodel_missing,
+                s_nomodel_no_uncached,
+                s_nomodel_partial_write,
+                unowned_req,
+            ],
+            ..ReconcileInput::default()
+        });
+        let sources = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let zero_req_thread = thread_id("s-empty-selected");
+        let selected = BTreeSet::from([zero_req_thread.clone()]);
+
+        let sessions_doc = sessions(
+            &sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz),
+            &tz,
+        )
+        .expect("sessions build");
+        let report_doc = report_with_options(
+            &sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &tz),
+            &tz,
+            &ReportOptions::default(),
+        )
+        .expect("report builds");
+
+        let find_row = |name: Option<&str>| {
+            let expected = name.map(|n| thread_id(n).to_string());
+            sessions_doc.rows.iter().find(|row| row.thread == expected).expect("session row exists")
+        };
+
+        // Check primary_model outcomes.
+        assert_eq!(find_row(Some("s-single")).primary_model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(find_row(Some("s-tokens")).primary_model.as_deref(), Some("big-model"));
+        assert_eq!(find_row(Some("s-tie-reqs")).primary_model.as_deref(), Some("z-more-reqs"));
+        assert_eq!(find_row(Some("s-tie-name")).primary_model.as_deref(), Some("alpha-model"));
+        assert_eq!(find_row(Some("s-multi-comp")).primary_model.as_deref(), Some("advisor-model"));
+        assert_eq!(find_row(Some("s-nomodel")).primary_model, None);
+        assert_eq!(find_row(Some("s-empty-selected")).primary_model, None);
+        assert_eq!(find_row(None).primary_model.as_deref(), Some("unowned-model"));
+
+        // Absent `primary_model` is omitted in JSON.
+        let nomodel_json = serde_json::to_value(find_row(Some("s-nomodel"))).unwrap();
+        assert!(nomodel_json.get("primary_model").is_none());
+
+        // Check exact per-session CacheSummary invariants.
+        let single_cache = find_row(Some("s-single")).cache;
+        assert_eq!(single_cache.requests_with_cache_read, 1);
+        assert_eq!(single_cache.requests_with_cache_write, 1);
+        assert_eq!(single_cache.requests_with_known_cache, 1);
+        assert_eq!(single_cache.requests_with_unknown_cache, 0);
+        assert_eq!(single_cache.cache_read_tokens, Some(400));
+        assert_eq!(single_cache.inclusive_input_tokens, Some(550));
+
+        let nomodel_cache = find_row(Some("s-nomodel")).cache;
+        assert_eq!(nomodel_cache.requests_with_unknown_cache, 1);
+        assert_eq!(nomodel_cache.requests_with_known_cache, 2);
+        assert_eq!(nomodel_cache.requests_with_cache_read, 2);
+        assert_eq!(nomodel_cache.requests_with_cache_write, 1);
+        assert_eq!(nomodel_cache.cache_read_tokens, None);
+        assert_eq!(nomodel_cache.inclusive_input_tokens, None);
+
+        assert_eq!(find_row(Some("s-empty-selected")).cache, crate::query::CacheSummary::default());
+
+        // Summing per-session CacheSummary across all rows reconciles identically with `report.cache`.
+        let mut sum_cache = crate::query::CacheSummary::default();
+        for row in &sessions_doc.rows {
+            sum_cache.requests_with_cache_read += row.cache.requests_with_cache_read;
+            sum_cache.requests_with_cache_write += row.cache.requests_with_cache_write;
+            sum_cache.requests_with_known_cache += row.cache.requests_with_known_cache;
+            sum_cache.requests_with_unknown_cache += row.cache.requests_with_unknown_cache;
+            if let Some(v) = row.cache.cache_read_tokens {
+                sum_cache.cache_read_tokens = Some(sum_cache.cache_read_tokens.unwrap_or(0) + v);
+            }
+            if let Some(v) = row.cache.inclusive_input_tokens {
+                sum_cache.inclusive_input_tokens =
+                    Some(sum_cache.inclusive_input_tokens.unwrap_or(0) + v);
+            }
+        }
+        assert_eq!(sum_cache, report_doc.cache);
     }
 }

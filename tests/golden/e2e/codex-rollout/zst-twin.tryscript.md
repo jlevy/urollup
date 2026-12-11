@@ -99,6 +99,10 @@ $ urollup report --all --format json --timezone UTC
     "scope": "self",
     "timezone": "UTC"
   },
+  "first_date": "2026-09-08",
+  "last_date": "2026-09-15",
+  "active_days": 2,
+  "session_count": 1,
   "coverage": {
     "copies_excluded": 0,
     "limit_observations": 0,
@@ -508,6 +512,7 @@ $ urollup sessions --all --format json --timezone UTC
       "session": "019f0000-0000-7000-8000-001000000001",
       "agent": "codex",
       "project": "project",
+      "primary_model": "gpt-5.2-codex",
       "requests": {
         "owned": 3,
         "ambiguous": 0,
@@ -529,6 +534,14 @@ $ urollup sessions --all --format json --timezone UTC
         "priced_tokens": 25070,
         "unpriced_tokens": 0,
         "complete": true
+      },
+      "cache": {
+        "requests_with_cache_read": 3,
+        "requests_with_cache_write": 0,
+        "requests_with_known_cache": 3,
+        "requests_with_unknown_cache": 0,
+        "cache_read_tokens": 19500,
+        "inclusive_input_tokens": 24000
       },
       "first_date": "2026-09-08",
       "last_date": "2026-09-15",
@@ -612,6 +625,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "session": "019f0000-0000-7000-8000-001000000001",
       "agent": "codex",
       "project": "project",
+      "primary_model": "gpt-5.2-codex",
       "requests": {
         "owned": 3,
         "ambiguous": 0,
@@ -633,6 +647,14 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
         "priced_tokens": 25070,
         "unpriced_tokens": 0,
         "complete": true
+      },
+      "cache": {
+        "requests_with_cache_read": 3,
+        "requests_with_cache_write": 0,
+        "requests_with_known_cache": 3,
+        "requests_with_unknown_cache": 0,
+        "cache_read_tokens": 19500,
+        "inclusive_input_tokens": 24000
       },
       "first_date": "2026-09-08",
       "last_date": "2026-09-15",
