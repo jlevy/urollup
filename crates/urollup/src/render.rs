@@ -1743,6 +1743,8 @@ pub(crate) fn report_jsonl(
         "record": "summary",
         "schema_version": document.schema_version,
         "query": &document.query,
+        "active_days": document.active_days,
+        "session_count": document.session_count,
         "totals": &document.totals,
         "pricing": &document.pricing,
         "cache": &document.cache,
@@ -1750,6 +1752,12 @@ pub(crate) fn report_jsonl(
         "sizes": &document.sizes,
     });
     if let Some(map) = summary.as_object_mut() {
+        if let Some(first_date) = &document.first_date {
+            map.insert("first_date".to_owned(), serde_json::Value::String(first_date.clone()));
+        }
+        if let Some(last_date) = &document.last_date {
+            map.insert("last_date".to_owned(), serde_json::Value::String(last_date.clone()));
+        }
         if !document.views.is_empty() {
             map.insert("views".to_owned(), serde_json::json!(&document.views));
         }
@@ -1775,23 +1783,30 @@ pub(crate) fn report_jsonl(
         }
     }
     for agent in &document.agents {
-        push_jsonl_line(
-            &mut out,
-            serde_json::json!({
-                "record": "agent_summary",
-                "agent": &agent.agent,
-                "totals": &agent.totals,
-                "pricing": &agent.pricing,
-                "cache": &agent.cache,
-                "coverage": &agent.coverage,
-                "sizes": &agent.sizes,
-                "daily_section": {
-                    "shown_days": agent.daily.shown_days,
-                    "total_days": agent.daily.total_days,
-                },
-            }),
-            no_cost,
-        )?;
+        let mut agent_summary = serde_json::json!({
+            "record": "agent_summary",
+            "agent": &agent.agent,
+            "active_days": agent.active_days,
+            "session_count": agent.session_count,
+            "totals": &agent.totals,
+            "pricing": &agent.pricing,
+            "cache": &agent.cache,
+            "coverage": &agent.coverage,
+            "sizes": &agent.sizes,
+            "daily_section": {
+                "shown_days": agent.daily.shown_days,
+                "total_days": agent.daily.total_days,
+            },
+        });
+        if let Some(map) = agent_summary.as_object_mut() {
+            if let Some(first_date) = &agent.first_date {
+                map.insert("first_date".to_owned(), serde_json::Value::String(first_date.clone()));
+            }
+            if let Some(last_date) = &agent.last_date {
+                map.insert("last_date".to_owned(), serde_json::Value::String(last_date.clone()));
+            }
+        }
+        push_jsonl_line(&mut out, agent_summary, no_cost)?;
         for rows in agent.breakdowns.values() {
             for row in rows {
                 let mut val = serde_json::to_value(row)?;
@@ -2232,9 +2247,11 @@ mod tests {
             session: session.map(str::to_owned),
             agent: "claude".to_owned(),
             project: project.map(str::to_owned),
+            primary_model: None,
             requests: RequestCounts { owned: 1, ..RequestCounts::default() },
             tokens: TokenCounts { total: Some(5), ..TokenCounts::default() },
             cost: CostSummary::default(),
+            cache: urollup_core::query::CacheSummary::default(),
             first_date: Some("2026-09-04".to_owned()),
             last_date: Some("2026-09-05".to_owned()),
             undated_requests: 0,
@@ -2347,6 +2364,10 @@ mod tests {
         let doc = ReportDocument {
             schema_version: 2,
             query: QueryMetadata::new("report", "all", Scope::SelfOnly, &timezone),
+            first_date: Some("2026-05-01".to_owned()),
+            last_date: Some("2026-05-02".to_owned()),
+            active_days: 2,
+            session_count: 4,
             coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
             pricing: PricingSummary::default(),
             cache: CacheSummary::default(),
@@ -2541,9 +2562,11 @@ mod tests {
                 session: Some("sess-1".to_owned()),
                 agent: "codex".to_owned(),
                 project: Some("demo".to_owned()),
+                primary_model: Some("gpt-5".to_owned()),
                 requests: RequestCounts { owned: 1, ..RequestCounts::default() },
                 tokens: TokenCounts { total: Some(100), ..TokenCounts::default() },
                 cost: CostSummary::default(),
+                cache: urollup_core::query::CacheSummary::default(),
                 first_date: Some("2026-05-01".to_owned()),
                 last_date: Some("2026-05-01".to_owned()),
                 undated_requests: 0,
@@ -2608,6 +2631,10 @@ mod tests {
         let doc = ReportDocument {
             schema_version: 2,
             query: QueryMetadata::new("report", "all", Scope::SelfOnly, &timezone),
+            first_date: Some("2026-05-01".to_owned()),
+            last_date: Some("2026-05-01".to_owned()),
+            active_days: 1,
+            session_count: 1,
             coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
             pricing: PricingSummary::default(),
             cache: CacheSummary::default(),
@@ -2625,6 +2652,10 @@ mod tests {
             daily: Some(daily_section.clone()),
             agents: vec![AgentReportSection {
                 agent: "codex".to_owned(),
+                first_date: Some("2026-05-01".to_owned()),
+                last_date: Some("2026-05-01".to_owned()),
+                active_days: 1,
+                session_count: 1,
                 coverage: CoverageSummary { complete: true, ..CoverageSummary::default() },
                 pricing: PricingSummary::default(),
                 cache: CacheSummary::default(),
@@ -2640,9 +2671,11 @@ mod tests {
                     session: Some("sess-1".to_owned()),
                     agent: "codex".to_owned(),
                     project: Some("demo".to_owned()),
+                    primary_model: Some("gpt-5".to_owned()),
                     requests: RequestCounts { owned: 2, ..RequestCounts::default() },
                     tokens: TokenCounts { total: Some(200), ..TokenCounts::default() },
                     cost: CostSummary::default(),
+                    cache: CacheSummary::default(),
                     first_date: Some("2026-05-01".to_owned()),
                     last_date: Some("2026-05-01".to_owned()),
                     undated_requests: 0,
@@ -2670,9 +2703,23 @@ mod tests {
         assert!(md.find("## Diagnostics").unwrap() < md.find("## Agent: Codex").unwrap());
 
         let jsonl = super::report_jsonl(&doc, false).expect("multi-view jsonl");
-        let first: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+        let lines: Vec<serde_json::Value> =
+            jsonl.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let first = &lines[0];
+        assert_eq!(first["first_date"], "2026-05-01");
+        assert_eq!(first["last_date"], "2026-05-01");
+        assert_eq!(first["active_days"], 1);
+        assert_eq!(first["session_count"], 1);
         assert_eq!(first["daily_section"]["shown_days"], 1);
         assert_eq!(first["daily_section"]["total_days"], 20);
+        let agent_line = lines.iter().find(|line| line["record"] == "agent_summary").unwrap();
+        assert_eq!(agent_line["first_date"], "2026-05-01");
+        assert_eq!(agent_line["last_date"], "2026-05-01");
+        assert_eq!(agent_line["active_days"], 1);
+        assert_eq!(agent_line["session_count"], 1);
+        let session_line = lines.iter().find(|line| line["record"] == "session").unwrap();
+        assert_eq!(session_line["primary_model"], "gpt-5");
+        assert_eq!(session_line["cache"]["requests_with_known_cache"], 0);
     }
 
     fn strip_ansi(input: &str) -> String {
