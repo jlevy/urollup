@@ -93,8 +93,10 @@ Whole-history reports have no input-size limit.
 `UROLLUP_JOBS` sets how many threads decode logs, and `UROLLUP_STATS=1` prints phase
 timings, the worker count and row counts to stderr.
 Run `urollup <command> --help` for exact-session selection, descendant scope, timezone,
-agent and date filters, multi-view sections (`--full` / `--view`), grouping, compact
-tables (`--compact`), proportional share bars (`--bar-size`) and output options.
+agent and date filters, multi-view sections (`--full` / `--view`), analytical breakdowns
+(`agent`, `model`, `project`, `effort`, `account`), exact vs scaled human token counts
+(`--exact`), compact tables (`--compact`), 8-step fractional share bars (peak-scaled on
+`daily`, `--bar-size`), `MODEL` and `CACHE` columns on `sessions`, and output options.
 
 Version 0.1 includes offline API list-price estimates (`urollup-2026.12`, with
 `--require-priced` and `--no-cost`), cache-read and cache-write metrics (splitting

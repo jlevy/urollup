@@ -25,21 +25,20 @@ urollup report
 Selection all  Scope self  Timezone UTC
 
 TOTALS
-Requests  3
-Owned     3
-Ambiguous 0
-Unknown   0
+Period         2026-09-01  (1 active day, 2 sessions)
+Requests       3
 Uncached input 10
-Cache read     37,100
+Cache read     37.1K
 Cache write    550
 Output         62
 Reasoning      -
-Total tokens   37,722
+Total tokens   37.7K
+Averages       12.6K tok/req  $0.01/day  $0.38/M tok
 
 COST (list-price estimate)
-Estimate  $0.0142
+Estimate  $0.01
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (37,722 priced / 0 unpriced tokens)
+Coverage  3 priced (3 default-assumed)  0 partial  0 unpriced  (37.7K / 37.7K tokens, 100.0%)
 
 CACHE
 Requests  3 cache-read  2 cache-write  (3 known / 0 unknown cache)  Read share 98.5%
@@ -49,42 +48,35 @@ Status complete  Copies excluded 1  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
 
 REQUEST SIZES (inclusive input tokens)
-Count 3  p50 18,403  p90 18,552  p99 18,552  max 18,552
-
-ACCOUNT BREAKDOWN
-VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
--------  --------  ------  ------  ------  -------
-unknown         3  37,660      62  37,722  $0.0142
--------  --------  ------  ------  ------  -------
-TOTAL           3  37,660      62  37,722  $0.0142
+Count 3  p50 18.4K  p90 18.6K  p99 18.6K  max 18.6K
 
 AGENT BREAKDOWN
-VALUE   REQUESTS   INPUT  OUTPUT   TOTAL     COST
-------  --------  ------  ------  ------  -------
-claude         3  37,660      62  37,722  $0.0142
-------  --------  ------  ------  ------  -------
-TOTAL          3  37,660      62  37,722  $0.0142
-
-EFFORT BREAKDOWN
-VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
--------  --------  ------  ------  ------  -------
-unknown         3  37,660      62  37,722  $0.0142
--------  --------  ------  ------  ------  -------
-TOTAL           3  37,660      62  37,722  $0.0142
+VALUE   REQUESTS  INPUT  OUTPUT  TOTAL   COST
+------  --------  -----  ------  -----  -----
+claude         3  37.7K      62  37.7K  $0.01
+------  --------  -----  ------  -----  -----
+TOTAL          3  37.7K      62  37.7K  $0.01
 
 MODEL BREAKDOWN
-VALUE              REQUESTS   INPUT  OUTPUT   TOTAL     COST
------------------  --------  ------  ------  ------  -------
-claude-sonnet-4-5         3  37,660      62  37,722  $0.0142
------------------  --------  ------  ------  ------  -------
-TOTAL                     3  37,660      62  37,722  $0.0142
+VALUE              REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-----------------  --------  -----  ------  -----  -----
+claude-sonnet-4-5         3  37.7K      62  37.7K  $0.01
+-----------------  --------  -----  ------  -----  -----
+TOTAL                     3  37.7K      62  37.7K  $0.01
 
 PROJECT BREAKDOWN
-VALUE    REQUESTS   INPUT  OUTPUT   TOTAL     COST
--------  --------  ------  ------  ------  -------
-project         3  37,660      62  37,722  $0.0142
--------  --------  ------  ------  ------  -------
-TOTAL           3  37,660      62  37,722  $0.0142
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-------  --------  -----  ------  -----  -----
+project         3  37.7K      62  37.7K  $0.01
+-------  --------  -----  ------  -----  -----
+TOTAL           3  37.7K      62  37.7K  $0.01
+
+EFFORT BREAKDOWN
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-------  --------  -----  ------  -----  -----
+unknown         3  37.7K      62  37.7K  $0.01
+-------  --------  -----  ------  -----  -----
+TOTAL           3  37.7K      62  37.7K  $0.01
 ? 0
 ```
 
@@ -326,16 +318,16 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL     COST
-----------  --------  --------  ----------  -----------  ------  ------  -------
-2026-09-01         3        10      37,100          550      62  37,722  $0.0142
-----------  --------  --------  ----------  -----------  ------  ------  -------
-TOTAL              3        10      37,100          550      62  37,722  $0.0142
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL   COST
+----------  --------  --------  ----------  -----------  ------  -----  -----
+2026-09-01         3        10       37.1K          550      62  37.7K  $0.01
+----------  --------  --------  ----------  -----------  ------  -----  -----
+TOTAL              3        10       37.1K          550      62  37.7K  $0.01
 
 COST (list-price estimate)
-Estimate  $0.0142
+Estimate  $0.01
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (37,722 priced / 0 unpriced tokens)
+Coverage  3 priced (3 default-assumed)  0 partial  0 unpriced  (37.7K / 37.7K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 1  Limit observations 0
@@ -423,17 +415,17 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0001                claude  project  2026-09-01  2026-09-01         2  36,987  $0.0135
-00000000…0001/aaside_q…0001  claude  project  2026-09-01  2026-09-01         1     735  $0.0007
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (2)                                                                    3  37,722  $0.0142
+SESSION                      AGENT   PROJECT  MODEL              FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+00000000…0001                claude  project  claude-sonnet-4-5  2026-09-01  2026-09-01         2   37.0K  98.5%    $0.01
+00000000…0001/aaside_q…0001  claude  project  claude-sonnet-4-5  2026-09-01  2026-09-01         1     735  99.3%  $0.0007
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+TOTAL (2)                                                                                       3   37.7K  98.5%    $0.01
 
 COST (list-price estimate)
-Estimate  $0.0142
+Estimate  $0.01
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (37,722 priced / 0 unpriced tokens)
+Coverage  3 priced (3 default-assumed)  0 partial  0 unpriced  (37.7K / 37.7K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 1  Limit observations 0
@@ -578,17 +570,17 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0001                claude  project  2026-09-01  2026-09-01         2  36,987  $0.0135
-00000000…0001/aaside_q…0001  claude  project  2026-09-01  2026-09-01         1     735  $0.0007
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (2)                                                                    3  37,722  $0.0142
+SESSION                      AGENT   PROJECT  MODEL              FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+00000000…0001                claude  project  claude-sonnet-4-5  2026-09-01  2026-09-01         2   37.0K  98.5%    $0.01
+00000000…0001/aaside_q…0001  claude  project  claude-sonnet-4-5  2026-09-01  2026-09-01         1     735  99.3%  $0.0007
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+TOTAL (2)                                                                                       3   37.7K  98.5%    $0.01
 
 COST (list-price estimate)
-Estimate  $0.0142
+Estimate  $0.01
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  3 default-assumed  0 partial  0 unpriced  (37,722 priced / 0 unpriced tokens)
+Coverage  3 priced (3 default-assumed)  0 partial  0 unpriced  (37.7K / 37.7K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 1  Limit observations 0

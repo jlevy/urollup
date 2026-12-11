@@ -24,21 +24,20 @@ urollup report
 Selection all  Scope self  Timezone UTC
 
 TOTALS
-Requests  2
-Owned     2
-Ambiguous 0
-Unknown   0
+Period         2026-09-18  (1 active day, 2 sessions)
+Requests       2
 Uncached input 5,000
 Cache read     2,500
 Cache write    0
 Output         500
 Reasoning      120
 Total tokens   8,000
+Averages       4,000 tok/req  $0.02/day  $2.02/M tok
 
 COST (list-price estimate)
-Estimate  $0.0162
+Estimate  $0.02
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (8,000 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (8,000 / 8,000 tokens, 100.0%)
 
 CACHE
 Requests  2 cache-read  0 cache-write  (2 known / 0 unknown cache)  Read share 33.3%
@@ -46,45 +45,38 @@ Requests  2 cache-read  0 cache-write  (2 known / 0 unknown cache)  Read share 3
 COVERAGE
 Status partial (unobserved-gap)  Copies excluded 4  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
-Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10,150 excluded tokens
+Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10.2K excluded tokens
 
 REQUEST SIZES (inclusive input tokens)
 Count 2  p50 1,500  p90 6,000  p99 6,000  max 6,000
 
-ACCOUNT BREAKDOWN
-VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
--------  --------  -----  ------  -----  -------
-unknown         2  7,500     500  8,000  $0.0162
--------  --------  -----  ------  -----  -------
-TOTAL           2  7,500     500  8,000  $0.0162
-
 AGENT BREAKDOWN
-VALUE  REQUESTS  INPUT  OUTPUT  TOTAL     COST
------  --------  -----  ------  -----  -------
-codex         2  7,500     500  8,000  $0.0162
------  --------  -----  ------  -----  -------
-TOTAL         2  7,500     500  8,000  $0.0162
-
-EFFORT BREAKDOWN
-VALUE   REQUESTS  INPUT  OUTPUT  TOTAL     COST
-------  --------  -----  ------  -----  -------
-medium         2  7,500     500  8,000  $0.0162
-------  --------  -----  ------  -----  -------
-TOTAL          2  7,500     500  8,000  $0.0162
+VALUE  REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-----  --------  -----  ------  -----  -----
+codex         2  7,500     500  8,000  $0.02
+-----  --------  -----  ------  -----  -----
+TOTAL         2  7,500     500  8,000  $0.02
 
 MODEL BREAKDOWN
-VALUE          REQUESTS  INPUT  OUTPUT  TOTAL     COST
--------------  --------  -----  ------  -----  -------
-gpt-5.2-codex         2  7,500     500  8,000  $0.0162
--------------  --------  -----  ------  -----  -------
-TOTAL                 2  7,500     500  8,000  $0.0162
+VALUE          REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-------------  --------  -----  ------  -----  -----
+gpt-5.2-codex         2  7,500     500  8,000  $0.02
+-------------  --------  -----  ------  -----  -----
+TOTAL                 2  7,500     500  8,000  $0.02
 
 PROJECT BREAKDOWN
-VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
--------  --------  -----  ------  -----  -------
-project         2  7,500     500  8,000  $0.0162
--------  --------  -----  ------  -----  -------
-TOTAL           2  7,500     500  8,000  $0.0162
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-------  --------  -----  ------  -----  -----
+project         2  7,500     500  8,000  $0.02
+-------  --------  -----  ------  -----  -----
+TOTAL           2  7,500     500  8,000  $0.02
+
+EFFORT BREAKDOWN
+VALUE   REQUESTS  INPUT  OUTPUT  TOTAL   COST
+------  --------  -----  ------  -----  -----
+medium         2  7,500     500  8,000  $0.02
+------  --------  -----  ------  -----  -----
+TOTAL          2  7,500     500  8,000  $0.02
 
 DIAGNOSTICS
 codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
@@ -355,21 +347,21 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL     COST
-----------  --------  --------  ----------  -----------  ------  -----  -------
-2026-09-18         2     5,000       2,500            0     500  8,000  $0.0162
-----------  --------  --------  ----------  -----------  ------  -----  -------
-TOTAL              2     5,000       2,500            0     500  8,000  $0.0162
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL   COST
+----------  --------  --------  ----------  -----------  ------  -----  -----
+2026-09-18         2     5,000       2,500            0     500  8,000  $0.02
+----------  --------  --------  ----------  -----------  ------  -----  -----
+TOTAL              2     5,000       2,500            0     500  8,000  $0.02
 
 COST (list-price estimate)
-Estimate  $0.0162
+Estimate  $0.02
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (8,000 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (8,000 / 8,000 tokens, 100.0%)
 
 COVERAGE
 Status partial (unobserved-gap)  Copies excluded 4  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
-Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10,150 excluded tokens
+Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10.2K excluded tokens
 
 DIAGNOSTICS
 codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
@@ -482,23 +474,23 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
--------------  -----  -------  ----------  ----------  --------  ------  -------  -------
-019f0000…0003  codex  project  -           -                  0       -        -  partial
-019f0000…0001  codex  project  2026-09-18  2026-09-18         1   6,400  $0.0130
-019f0000…0002  codex  project  2026-09-18  2026-09-18         1   1,600  $0.0032  partial
--------------  -----  -------  ----------  ----------  --------  ------  -------  -------
-TOTAL (3)                                                     2   8,000  $0.0162  partial
+SESSION        AGENT  PROJECT  MODEL          FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+-------------  -----  -------  -------------  ----------  ----------  --------  ------  -----  -------  -------
+019f0000…0003  codex  project  -              -           -                  0       -      -        -  partial
+019f0000…0001  codex  project  gpt-5.2-codex  2026-09-18  2026-09-18         1   6,400  33.3%    $0.01
+019f0000…0002  codex  project  gpt-5.2-codex  2026-09-18  2026-09-18         1   1,600  33.3%  $0.0032  partial
+-------------  -----  -------  -------------  ----------  ----------  --------  ------  -----  -------  -------
+TOTAL (3)                                                                    2   8,000  33.3%    $0.02  partial
 
 COST (list-price estimate)
-Estimate  $0.0162
+Estimate  $0.02
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (8,000 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (8,000 / 8,000 tokens, 100.0%)
 
 COVERAGE
 Status partial (unobserved-gap)  Copies excluded 4  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
-Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10,150 excluded tokens
+Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10.2K excluded tokens
 
 DIAGNOSTICS
 codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals
@@ -694,23 +686,23 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT  PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
--------------  -----  -------  ----------  ----------  --------  ------  -------  -------
-019f0000…0003  codex  project  -           -                  0       -        -  partial
-019f0000…0001  codex  project  2026-09-18  2026-09-18         1   6,400  $0.0130
-019f0000…0002  codex  project  2026-09-18  2026-09-18         1   1,600  $0.0032  partial
--------------  -----  -------  ----------  ----------  --------  ------  -------  -------
-TOTAL (3)                                                     2   8,000  $0.0162  partial
+SESSION        AGENT  PROJECT  MODEL          FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+-------------  -----  -------  -------------  ----------  ----------  --------  ------  -----  -------  -------
+019f0000…0003  codex  project  -              -           -                  0       -      -        -  partial
+019f0000…0001  codex  project  gpt-5.2-codex  2026-09-18  2026-09-18         1   6,400  33.3%    $0.01
+019f0000…0002  codex  project  gpt-5.2-codex  2026-09-18  2026-09-18         1   1,600  33.3%  $0.0032  partial
+-------------  -----  -------  -------------  ----------  ----------  --------  ------  -----  -------  -------
+TOTAL (3)                                                                    2   8,000  33.3%    $0.02  partial
 
 COST (list-price estimate)
-Estimate  $0.0162
+Estimate  $0.02
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (8,000 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (8,000 / 8,000 tokens, 100.0%)
 
 COVERAGE
 Status partial (unobserved-gap)  Copies excluded 4  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
-Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10,150 excluded tokens
+Gap unverified-history-boundary: 2 gap(s), 2 thread(s), 3 excluded request(s), 10.2K excluded tokens
 
 DIAGNOSTICS
 codex-history-boundary-unverified x3: Codex fork-boundary evidence could not prove which usage is this thread's own, so that usage is excluded as a coverage gap; check partial rows in `urollup sessions` and inspect the rollout's fork boundary metadata (when present), turn IDs against its parent's, and token_count totals

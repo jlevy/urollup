@@ -89,7 +89,7 @@ No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check 
 COST (list-price estimate)
 Estimate  -
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  0 default-assumed  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
+Coverage  0 priced  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -102,15 +102,15 @@ $ urollup sessions --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION  AGENT  PROJECT  FIRST  LAST  REQUESTS  TOKENS  COST  STATUS
--------  -----  -------  -----  ----  --------  ------  ----  ------
+SESSION  AGENT  PROJECT  MODEL  FIRST  LAST  REQUESTS  TOKENS  CACHE  COST  STATUS
+-------  -----  -------  -----  -----  ----  --------  ------  -----  ----  ------
 
 No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check default log directories).
 
 COST (list-price estimate)
 Estimate  -
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  0 default-assumed  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
+Coverage  0 priced  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -140,6 +140,7 @@ Options:
       --bar-size <N>             Width of proportional share bars in human output (default: 10 for text, 0 for table; 0 hides bars)
       --compact                  Use narrow compact columns for small terminals (human formats only)
       --no-cost                  Omit monetary cost amounts while keeping pricing coverage counts
+      --exact                    Show exact comma-separated token integers instead of scaled K/M/B/T units in human output
       --timezone <ZONE>          IANA timezone for calendar grouping; defaults to the system timezone
       --agent <AGENT>            Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
       --since <DATE_OR_INSTANT>  Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp

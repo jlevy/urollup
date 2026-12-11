@@ -25,21 +25,20 @@ urollup report
 Selection all  Scope self  Timezone UTC
 
 TOTALS
-Requests  2
-Owned     2
-Ambiguous 0
-Unknown   0
-Uncached input 150,005
-Cache read     248,100
+Period         2026-09-01  (1 active day, 1 session)
+Requests       2
+Uncached input 150.0K
+Cache read     248.1K
 Cache write    8,100
 Output         7,770
 Reasoning      -
-Total tokens   413,975
+Total tokens   414.0K
+Averages       207.0K tok/req  $1.15/day  $2.78/M tok
 
 COST (list-price estimate)
-Estimate  $1.1497
+Estimate  $1.15
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (413,975 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (414.0K / 414.0K tokens, 100.0%)
 
 CACHE
 Requests  2 cache-read  1 cache-write  (2 known / 0 unknown cache)  Read share 61.1%
@@ -49,43 +48,36 @@ Status complete  Copies excluded 0  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
 
 REQUEST SIZES (inclusive input tokens)
-Count 2  p50 8,103  p90 398,102  p99 398,102  max 398,102
-
-ACCOUNT BREAKDOWN
-VALUE    REQUESTS    INPUT  OUTPUT    TOTAL     COST
--------  --------  -------  ------  -------  -------
-unknown         2  406,205   7,770  413,975  $1.1497
--------  --------  -------  ------  -------  -------
-TOTAL           2  406,205   7,770  413,975  $1.1497
+Count 2  p50 8,103  p90 398.1K  p99 398.1K  max 398.1K
 
 AGENT BREAKDOWN
-VALUE   REQUESTS    INPUT  OUTPUT    TOTAL     COST
-------  --------  -------  ------  -------  -------
-claude         2  406,205   7,770  413,975  $1.1497
-------  --------  -------  ------  -------  -------
-TOTAL          2  406,205   7,770  413,975  $1.1497
-
-EFFORT BREAKDOWN
-VALUE    REQUESTS    INPUT  OUTPUT    TOTAL     COST
--------  --------  -------  ------  -------  -------
-unknown         2  406,205   7,770  413,975  $1.1497
--------  --------  -------  ------  -------  -------
-TOTAL           2  406,205   7,770  413,975  $1.1497
+VALUE   REQUESTS   INPUT  OUTPUT   TOTAL   COST
+------  --------  ------  ------  ------  -----
+claude         2  406.2K   7,770  414.0K  $1.15
+------  --------  ------  ------  ------  -----
+TOTAL          2  406.2K   7,770  414.0K  $1.15
 
 MODEL BREAKDOWN
-VALUE              REQUESTS    INPUT  OUTPUT    TOTAL     COST
------------------  --------  -------  ------  -------  -------
-claude-sonnet-4-5         2  256,205     570  256,775  $0.2197
-claude-opus-4-5           1  150,000   7,200  157,200    $0.93
------------------  --------  -------  ------  -------  -------
-TOTAL                     -  406,205   7,770  413,975  $1.1497
+VALUE              REQUESTS   INPUT  OUTPUT   TOTAL   COST
+-----------------  --------  ------  ------  ------  -----
+claude-sonnet-4-5         2  256.2K     570  256.8K  $0.22
+claude-opus-4-5           1  150.0K   7,200  157.2K  $0.93
+-----------------  --------  ------  ------  ------  -----
+TOTAL                     -  406.2K   7,770  414.0K  $1.15
 
 PROJECT BREAKDOWN
-VALUE    REQUESTS    INPUT  OUTPUT    TOTAL     COST
--------  --------  -------  ------  -------  -------
-project         2  406,205   7,770  413,975  $1.1497
--------  --------  -------  ------  -------  -------
-TOTAL           2  406,205   7,770  413,975  $1.1497
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL   COST
+-------  --------  ------  ------  ------  -----
+project         2  406.2K   7,770  414.0K  $1.15
+-------  --------  ------  ------  ------  -----
+TOTAL           2  406.2K   7,770  414.0K  $1.15
+
+EFFORT BREAKDOWN
+VALUE    REQUESTS   INPUT  OUTPUT   TOTAL   COST
+-------  --------  ------  ------  ------  -----
+unknown         2  406.2K   7,770  414.0K  $1.15
+-------  --------  ------  ------  ------  -----
+TOTAL           2  406.2K   7,770  414.0K  $1.15
 ? 0
 ```
 
@@ -357,16 +349,16 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT    TOTAL     COST
-----------  --------  --------  ----------  -----------  ------  -------  -------
-2026-09-01         2   150,005     248,100        8,100   7,770  413,975  $1.1497
-----------  --------  --------  ----------  -----------  ------  -------  -------
-TOTAL              2   150,005     248,100        8,100   7,770  413,975  $1.1497
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT   TOTAL   COST
+----------  --------  --------  ----------  -----------  ------  ------  -----
+2026-09-01         2    150.0K      248.1K        8,100   7,770  414.0K  $1.15
+----------  --------  --------  ----------  -----------  ------  ------  -----
+TOTAL              2    150.0K      248.1K        8,100   7,770  414.0K  $1.15
 
 COST (list-price estimate)
-Estimate  $1.1497
+Estimate  $1.15
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (413,975 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (414.0K / 414.0K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -455,16 +447,16 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS   TOKENS     COST  STATUS
--------------  ------  -------  ----------  ----------  --------  -------  -------  ------
-00000000…0001  claude  project  2026-09-01  2026-09-01         2  413,975  $1.1497
--------------  ------  -------  ----------  ----------  --------  -------  -------  ------
-TOTAL (1)                                                      2  413,975  $1.1497
+SESSION        AGENT   PROJECT  MODEL              FIRST       LAST        REQUESTS  TOKENS  CACHE   COST  STATUS
+-------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -----  ------
+00000000…0001  claude  project  claude-sonnet-4-5  2026-09-01  2026-09-01         2  414.0K  61.1%  $1.15
+-------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -----  ------
+TOTAL (1)                                                                         2  414.0K  61.1%  $1.15
 
 COST (list-price estimate)
-Estimate  $1.1497
+Estimate  $1.15
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (413,975 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (414.0K / 414.0K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0
@@ -569,16 +561,16 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT   PROJECT  FIRST       LAST        REQUESTS   TOKENS     COST  STATUS
--------------  ------  -------  ----------  ----------  --------  -------  -------  ------
-00000000…0001  claude  project  2026-09-01  2026-09-01         2  413,975  $1.1497
--------------  ------  -------  ----------  ----------  --------  -------  -------  ------
-TOTAL (1)                                                      2  413,975  $1.1497
+SESSION        AGENT   PROJECT  MODEL              FIRST       LAST        REQUESTS  TOKENS  CACHE   COST  STATUS
+-------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -----  ------
+00000000…0001  claude  project  claude-sonnet-4-5  2026-09-01  2026-09-01         2  414.0K  61.1%  $1.15
+-------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -----  ------
+TOTAL (1)                                                                         2  414.0K  61.1%  $1.15
 
 COST (list-price estimate)
-Estimate  $1.1497
+Estimate  $1.15
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  2 default-assumed  0 partial  0 unpriced  (413,975 priced / 0 unpriced tokens)
+Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (414.0K / 414.0K tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 0  Limit observations 0

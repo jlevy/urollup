@@ -25,21 +25,20 @@ urollup report
 Selection all  Scope self  Timezone UTC
 
 TOTALS
-Requests  7
-Owned     7
-Ambiguous 0
-Unknown   0
+Period         2026-09-06  (1 active day, 4 sessions)
+Requests       7
 Uncached input 46
 Cache read     7,100
 Cache write    2,550
 Output         298
 Reasoning      -
 Total tokens   9,994
+Averages       1,428 tok/req  $0.01/day  $1.11/M tok
 
 COST (list-price estimate)
-Estimate  $0.0111
+Estimate  $0.01
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  7 default-assumed  0 partial  0 unpriced  (9,994 priced / 0 unpriced tokens)
+Coverage  7 priced (7 default-assumed)  0 partial  0 unpriced  (9,994 / 9,994 tokens, 100.0%)
 
 CACHE
 Requests  5 cache-read  7 cache-write  (7 known / 0 unknown cache)  Read share 73.2%
@@ -51,26 +50,12 @@ Unresolved 0  Possible 0  Requests without usage 0
 REQUEST SIZES (inclusive input tokens)
 Count 7  p50 1,510  p90 2,064  p99 2,064  max 2,064
 
-ACCOUNT BREAKDOWN
-VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
--------  --------  -----  ------  -----  -------
-unknown         7  9,696     298  9,994  $0.0111
--------  --------  -----  ------  -----  -------
-TOTAL           7  9,696     298  9,994  $0.0111
-
 AGENT BREAKDOWN
-VALUE   REQUESTS  INPUT  OUTPUT  TOTAL     COST
-------  --------  -----  ------  -----  -------
-claude         7  9,696     298  9,994  $0.0111
-------  --------  -----  ------  -----  -------
-TOTAL          7  9,696     298  9,994  $0.0111
-
-EFFORT BREAKDOWN
-VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
--------  --------  -----  ------  -----  -------
-unknown         7  9,696     298  9,994  $0.0111
--------  --------  -----  ------  -----  -------
-TOTAL           7  9,696     298  9,994  $0.0111
+VALUE   REQUESTS  INPUT  OUTPUT  TOTAL   COST
+------  --------  -----  ------  -----  -----
+claude         7  9,696     298  9,994  $0.01
+------  --------  -----  ------  -----  -----
+TOTAL          7  9,696     298  9,994  $0.01
 
 MODEL BREAKDOWN
 VALUE              REQUESTS  INPUT  OUTPUT  TOTAL     COST
@@ -78,14 +63,21 @@ VALUE              REQUESTS  INPUT  OUTPUT  TOTAL     COST
 claude-sonnet-4-5         4  7,272     200  7,472  $0.0085
 claude-haiku-4-5          3  2,424      98  2,522  $0.0026
 -----------------  --------  -----  ------  -----  -------
-TOTAL                     7  9,696     298  9,994  $0.0111
+TOTAL                     7  9,696     298  9,994    $0.01
 
 PROJECT BREAKDOWN
-VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
--------  --------  -----  ------  -----  -------
-project         7  9,696     298  9,994  $0.0111
--------  --------  -----  ------  -----  -------
-TOTAL           7  9,696     298  9,994  $0.0111
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-------  --------  -----  ------  -----  -----
+project         7  9,696     298  9,994  $0.01
+-------  --------  -----  ------  -----  -----
+TOTAL           7  9,696     298  9,994  $0.01
+
+EFFORT BREAKDOWN
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL   COST
+-------  --------  -----  ------  -----  -----
+unknown         7  9,696     298  9,994  $0.01
+-------  --------  -----  ------  -----  -----
+TOTAL           7  9,696     298  9,994  $0.01
 ? 0
 ```
 
@@ -353,16 +345,16 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL     COST
-----------  --------  --------  ----------  -----------  ------  -----  -------
-2026-09-06         7        46       7,100        2,550     298  9,994  $0.0111
-----------  --------  --------  ----------  -----------  ------  -----  -------
-TOTAL              7        46       7,100        2,550     298  9,994  $0.0111
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL   COST
+----------  --------  --------  ----------  -----------  ------  -----  -----
+2026-09-06         7        46       7,100        2,550     298  9,994  $0.01
+----------  --------  --------  ----------  -----------  ------  -----  -----
+TOTAL              7        46       7,100        2,550     298  9,994  $0.01
 
 COST (list-price estimate)
-Estimate  $0.0111
+Estimate  $0.01
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  7 default-assumed  0 partial  0 unpriced  (9,994 priced / 0 unpriced tokens)
+Coverage  7 priced (7 default-assumed)  0 partial  0 unpriced  (9,994 / 9,994 tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 2  Limit observations 0
@@ -450,19 +442,19 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
-00000000…0001                claude  project  2026-09-06  2026-09-06         2   3,312  $0.0047
-00000000…0002/a0000000…0002  claude  project  2026-09-06  2026-09-06         1     642  $0.0009
-00000000…0002                claude  project  2026-09-06  2026-09-06         2   4,160  $0.0038
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (4)                                                                    7   9,994  $0.0111
+SESSION                      AGENT   PROJECT  MODEL              FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+00000000…0001/a0000000…0001  claude  project  claude-haiku-4-5   2026-09-06  2026-09-06         2   1,880  44.1%  $0.0017
+00000000…0001                claude  project  claude-sonnet-4-5  2026-09-06  2026-09-06         2   3,312  81.2%  $0.0047
+00000000…0002/a0000000…0002  claude  project  claude-haiku-4-5   2026-09-06  2026-09-06         1     642   0.0%  $0.0009
+00000000…0002                claude  project  claude-sonnet-4-5  2026-09-06  2026-09-06         2   4,160  90.9%  $0.0038
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+TOTAL (4)                                                                                       7   9,994  73.2%    $0.01
 
 COST (list-price estimate)
-Estimate  $0.0111
+Estimate  $0.01
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  7 default-assumed  0 partial  0 unpriced  (9,994 priced / 0 unpriced tokens)
+Coverage  7 priced (7 default-assumed)  0 partial  0 unpriced  (9,994 / 9,994 tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 2  Limit observations 0
@@ -689,19 +681,19 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION                      AGENT   PROJECT  FIRST       LAST        REQUESTS  TOKENS     COST  STATUS
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-00000000…0001/a0000000…0001  claude  project  2026-09-06  2026-09-06         2   1,880  $0.0017
-00000000…0001                claude  project  2026-09-06  2026-09-06         2   3,312  $0.0047
-00000000…0002/a0000000…0002  claude  project  2026-09-06  2026-09-06         1     642  $0.0009
-00000000…0002                claude  project  2026-09-06  2026-09-06         2   4,160  $0.0038
----------------------------  ------  -------  ----------  ----------  --------  ------  -------  ------
-TOTAL (4)                                                                    7   9,994  $0.0111
+SESSION                      AGENT   PROJECT  MODEL              FIRST       LAST        REQUESTS  TOKENS  CACHE     COST  STATUS
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+00000000…0001/a0000000…0001  claude  project  claude-haiku-4-5   2026-09-06  2026-09-06         2   1,880  44.1%  $0.0017
+00000000…0001                claude  project  claude-sonnet-4-5  2026-09-06  2026-09-06         2   3,312  81.2%  $0.0047
+00000000…0002/a0000000…0002  claude  project  claude-haiku-4-5   2026-09-06  2026-09-06         1     642   0.0%  $0.0009
+00000000…0002                claude  project  claude-sonnet-4-5  2026-09-06  2026-09-06         2   4,160  90.9%  $0.0038
+---------------------------  ------  -------  -----------------  ----------  ----------  --------  ------  -----  -------  ------
+TOTAL (4)                                                                                       7   9,994  73.2%    $0.01
 
 COST (list-price estimate)
-Estimate  $0.0111
+Estimate  $0.01
 Table     urollup-2026.12 (reviewed 2026-12-07)
-Coverage  0 priced  7 default-assumed  0 partial  0 unpriced  (9,994 priced / 0 unpriced tokens)
+Coverage  7 priced (7 default-assumed)  0 partial  0 unpriced  (9,994 / 9,994 tokens, 100.0%)
 
 COVERAGE
 Status complete  Copies excluded 2  Limit observations 0
