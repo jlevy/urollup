@@ -41,11 +41,12 @@ It checks against the authoritative services:
 - **Workflow trust:** every workflow grants only `contents: read` at the top level;
   pull-request jobs grant no write permission, set `persist-credentials: false`, write
   no reusable cache, and run `npm ci --ignore-scripts`.
-- **Scripts:** any shell script under `.claude`, `.codex` or `scripts` that downloads or
-  executes packages is inventoried in the policy; shared tbd hook copies stay identical
-  (except `.claude/scripts/ensure-gh-cli.sh` and `.codex/ensure-gh-cli.sh`, which
-  `tbd 0.13.0` generates with agent-specific `GH_SKILL_AGENT` defaults while keeping
-  both files inventoried with asset SHA-256 digests under `bootstrap.githubReleases`).
+- **Scripts:** any shell script under `.agents`, `.claude`, `.codex` or `scripts` that
+  downloads or executes packages is inventoried in the policy; shared tbd hook copies
+  stay identical (except `.claude/scripts/ensure-gh-cli.sh` and
+  `.codex/ensure-gh-cli.sh`, which `tbd 0.13.0` generates with agent-specific
+  `GH_SKILL_AGENT` defaults while keeping both files inventoried with asset SHA-256
+  digests under `bootstrap.githubReleases`).
 
 GitHub API checks use `GITHUB_TOKEN` or `GH_TOKEN` when provided and otherwise reuse the
 local GitHub CLI credential without invoking a shell or printing it.
@@ -342,6 +343,26 @@ raises the workspace MSRV to Rust 1.89.0 (published 2025-08-07).
 | fallible-streaming-iterator (transitive) | 0.1.9 | 2018-05-02 | Required by `rusqlite` |
 | smallvec (transitive) | 1.16.6 | 2026-11-18 | Required by `rusqlite` |
 | vcpkg (build transitive) | 0.2.15 | 2021-06-19 | Build helper of `libsqlite3-sys` |
+
+## Reviewed Versions (2026-12-12 tbd 0.14.0 Upgrade)
+
+Checked on 2026-12-12 against the npm registry for bead `uro-sm75`. First-party
+(`jlevy`) `get-tbd` is upgraded under `firstParty`, and `scripts/check-supply-chain.mjs`
+now scans `.agents/` alongside `.claude/`, `.codex/` and `scripts/` so the new
+Antigravity hook launchers (`.agents/scripts/tbd-session.sh`,
+`.agents/scripts/tbd-post-tool.sh`, `.agents/scripts/tbd-stop.sh`) are covered by the
+bootstrap inventory.
+
+| Item | Version | Published | Note |
+| --- | --- | --- | --- |
+| get-tbd (repo setup and fallback) | 0.14.0 | 2026-12-09 | First-party; `tbd setup --auto` upgraded repo surfaces to 0.14.0 and raised `tbd_fallback_version` to 0.14.0 (required by `tbd hook` fallback launchers) |
+
+Because `get-tbd` `0.14.0` was published on `2026-12-09`, machines without a local
+`tbd 0.14.0` binary will see the hook launchers’ `npx --before=<14d>` cool-off reject
+the fallback until `2026-12-23` (Antigravity hooks emit a safe `{}` no-op and
+Claude/Codex hooks report the cool-off message).
+Machines with `tbd 0.14.0` installed locally use the local-first path and do not invoke
+`npx`.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

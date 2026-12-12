@@ -33,10 +33,13 @@
     "npm": [
       {
         "name": "get-tbd",
-        "version": "0.11.0",
-        "integrity": "sha512-NMWUqe0EYL+a+EXvDwOHBoaiPmJIHQ3fHoyI7YX1ZItNNEJbnr8MVSyCPJx/3LlZky8QMTc5tjWLYcuicGFrVQ==",
-        "tarball": "https://registry.npmjs.org/get-tbd/-/get-tbd-0.11.0.tgz",
+        "version": "0.14.0",
+        "integrity": "sha512-Yrtw0TkhC5xRrHi2pNyz6kU7EjmLg3l+k5cA3+Jo56mph26nfGfewZpoFm3uJAVUI5GKIO5V9swGsdaYeLAaEg==",
+        "tarball": "https://registry.npmjs.org/get-tbd/-/get-tbd-0.14.0.tgz",
         "files": [
+          ".agents/scripts/tbd-post-tool.sh",
+          ".agents/scripts/tbd-session.sh",
+          ".agents/scripts/tbd-stop.sh",
           ".claude/hooks/tbd-closing-reminder.sh",
           ".claude/scripts/tbd-session.sh",
           ".codex/tbd-closing-reminder.sh",
