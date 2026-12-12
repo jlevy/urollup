@@ -1,6 +1,6 @@
 tbd_format: f08
-tbd_version: 0.13.0
-tbd_fallback_version: 0.11.0
+tbd_version: 0.14.0
+tbd_fallback_version: 0.14.0
 # tbd_upgrades: tbd versions that have run `tbd setup` in this repo (oldest first);
 # tbd_version above is the most recent. Informational; updated automatically by setup.
 # tbd_fallback_version is the one exact registry fallback for format-incompatible launchers.
@@ -9,6 +9,8 @@ tbd_upgrades:
     at: 2026-09-14T02:25:07.676Z
   - version: 0.13.0
     at: 2026-12-07T03:21:29.706Z
+  - version: 0.14.0
+    at: 2026-12-12T11:51:19.729Z
 display:
   id_prefix: uro
 sync:

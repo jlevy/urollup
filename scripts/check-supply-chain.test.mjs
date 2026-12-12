@@ -311,6 +311,13 @@ test("a second npx line escaping the pin is caught", () => {
     () => validateBootstrapPin("hook.sh", hook, PIN, CONFIG),
     /unreviewed npx execution/,
   );
+  const subshellHook = 'if output=$(npx --yes "get-tbd@$configured_fallback_version" hook); then :; fi\n';
+  assert.doesNotThrow(() => validateBootstrapPin("hook.sh", subshellHook, PIN, CONFIG));
+  const badSubshellHook = 'if output=$(npx --yes "get-tbd@$configured_fallback_version" hook); then :; fi\nif bad=$(npx --yes some-other-tool run); then :; fi\n';
+  assert.throws(
+    () => validateBootstrapPin("hook.sh", badSubshellHook, PIN, CONFIG),
+    /unreviewed npx execution/,
+  );
 });
 
 const FIRST_PARTY = [
