@@ -36,7 +36,7 @@ Averages       20.0K tok/req  $0.19/day  $1.33/M tok
 
 COST (list-price estimate)
 Estimate  $0.19
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  7 priced (7 default-assumed)  0 partial  0 unpriced  (139.7K / 139.7K tokens, 100.0%)
 
 CACHE
@@ -113,7 +113,7 @@ $ urollup report --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-07",
+    "reviewed": "2026-12-12",
     "stale": false,
     "known_amounts": {
       "USD": "0.1863"
@@ -379,7 +379,7 @@ TOTAL              7     36.0K       98.0K            0   5,700  139.7K  $0.19
 
 COST (list-price estimate)
 Estimate  $0.19
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  7 priced (7 default-assumed)  0 partial  0 unpriced  (139.7K / 139.7K tokens, 100.0%)
 
 COVERAGE
@@ -416,7 +416,7 @@ $ urollup daily --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-07",
+    "reviewed": "2026-12-12",
     "stale": false,
     "known_amounts": {
       "USD": "0.1863"
@@ -477,7 +477,7 @@ TOTAL (2)                                                                    7  
 
 COST (list-price estimate)
 Estimate  $0.19
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  7 priced (7 default-assumed)  0 partial  0 unpriced  (139.7K / 139.7K tokens, 100.0%)
 
 COVERAGE
@@ -514,7 +514,7 @@ $ urollup sessions --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-07",
+    "reviewed": "2026-12-12",
     "stale": false,
     "known_amounts": {
       "USD": "0.1863"
@@ -632,7 +632,7 @@ TOTAL (2)                                                                    7  
 
 COST (list-price estimate)
 Estimate  $0.19
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  7 priced (7 default-assumed)  0 partial  0 unpriced  (139.7K / 139.7K tokens, 100.0%)
 
 COVERAGE
@@ -669,7 +669,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-07",
+    "reviewed": "2026-12-12",
     "stale": false,
     "known_amounts": {
       "USD": "0.1863"

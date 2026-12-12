@@ -36,7 +36,7 @@ TOTAL (2)                                                                       
 
 COST (list-price estimate)
 Estimate  $0.0063
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  4 priced (4 default-assumed)  0 partial  0 unpriced  (5,192 / 5,192 tokens, 100.0%)
 
 COVERAGE
@@ -64,7 +64,7 @@ TOTAL (2)                                                                       
 
 COST (list-price estimate)
 Estimate  $0.0048
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  3 priced (3 default-assumed)  0 partial  0 unpriced  (4,802 / 4,802 tokens, 100.0%)
 
 COVERAGE
@@ -91,7 +91,7 @@ TOTAL (1)                                                                       
 
 COST (list-price estimate)
 Estimate  $0.0017
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  2 priced (2 default-assumed)  0 partial  0 unpriced  (1,880 / 1,880 tokens, 100.0%)
 
 COVERAGE
