@@ -776,7 +776,7 @@ pub const QUERY_FIXED: u64 = 64 << 10;
 
 /// One-time process-static built-in list-price table initialized on the first priced query
 /// (including the interned built-in model/provider names).
-pub const BUILTIN_PRICE_TABLE: u64 = 1024 << 10;
+pub const BUILTIN_PRICE_TABLE: u64 = 2048 << 10;
 
 /// A phase's modeled heap, broken down by the ledger's charge components, as slice 7's
 /// statistics line prints it. [`PhaseEstimate::total`] is what a checkpoint compares.

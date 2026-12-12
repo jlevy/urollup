@@ -4,11 +4,12 @@
 //! decimal USD per million tokens. No network requests are made at runtime, and no model
 //! names are matched by fuzzy prefixes: every supported alias is listed explicitly.
 //!
-//! Provenance (reviewed 2026-12-07):
-//! - Anthropic API pricing: <https://docs.anthropic.com/en/docs/about-claude/pricing>
-//! - `OpenAI` API pricing: <https://openai.com/api/pricing/> and
-//!   <https://platform.openai.com/docs/pricing>
-//! - Google Gemini API pricing: <https://ai.google.dev/gemini-api/docs/pricing>
+//! Provenance (reviewed 2026-12-12):
+//! - Anthropic API pricing: <https://platform.claude.com/docs/en/about-claude/pricing>
+//! - `OpenAI` API pricing: <https://developers.openai.com/api/docs/pricing> and
+//!   <https://openai.com/api/pricing/>
+//! - Google Gemini API pricing: <https://ai.google.dev/gemini-api/docs/pricing> and
+//!   <https://cloud.google.com/vertex-ai/generative-ai/pricing>
 
 use std::sync::OnceLock;
 
@@ -26,7 +27,7 @@ use crate::selection::Agent;
 pub const BUILTIN_TABLE_VERSION: &str = "urollup-2026.12";
 
 /// ISO calendar date when the built-in table rates were last reviewed against provider docs.
-pub const BUILTIN_REVIEWED_DATE: &str = "2026-12-07";
+pub const BUILTIN_REVIEWED_DATE: &str = "2026-12-12";
 
 /// Days past [`BUILTIN_REVIEWED_DATE`] after which a newer request marks the table stale.
 ///
@@ -87,6 +88,7 @@ fn ts(text: &str) -> Timestamp {
 struct AnthropicSpec {
     models: &'static [&'static str],
     effective_from: &'static str,
+    effective_until: Option<&'static str>,
     input: &'static str,
     cache_read: &'static str,
     cache_write_5m: &'static str,
@@ -95,27 +97,53 @@ struct AnthropicSpec {
     long_context:
         Option<(u64, &'static str, &'static str, &'static str, &'static str, &'static str)>,
     fast_multiplier: Option<&'static str>,
+    supports_us_residency: bool,
+}
+
+#[derive(Clone, Copy)]
+enum OpenAiPriority {
+    None,
+    Multiplier(&'static str),
+    Exact(&'static str, Option<&'static str>, &'static str),
+}
+
+#[derive(Clone, Copy)]
+enum OpenAiDiscountTiers {
+    None,
+    BatchOnly,
+    FlexAndBatch,
 }
 
 #[derive(Clone, Copy)]
 struct OpenAiSpec {
     models: &'static [&'static str],
     effective_from: &'static str,
+    effective_until: Option<&'static str>,
     input: &'static str,
-    cache_read: &'static str,
+    cache_read: Option<&'static str>,
     output: &'static str,
-    long_context: Option<(u64, &'static str, &'static str, &'static str)>,
-    supports_tiers: bool,
+    long_context: Option<(u64, &'static str, Option<&'static str>, &'static str)>,
+    priority: OpenAiPriority,
+    discounts: OpenAiDiscountTiers,
+}
+
+#[derive(Clone, Copy)]
+enum GeminiTiers {
+    StandardOnly,
+    StandardAndPriority,
+    All,
 }
 
 #[derive(Clone, Copy)]
 struct GeminiSpec {
     models: &'static [&'static str],
     effective_from: &'static str,
+    effective_until: Option<&'static str>,
     input: &'static str,
-    cache_read: &'static str,
+    cache_read: Option<&'static str>,
     output: &'static str,
-    long_context: Option<(&'static str, &'static str, &'static str)>,
+    long_context: Option<(&'static str, Option<&'static str>, &'static str)>,
+    tiers: GeminiTiers,
 }
 
 fn scale_rates(rates: &TokenRates, factor: Decimal) -> TokenRates {
@@ -135,6 +163,7 @@ fn scale_rates(rates: &TokenRates, factor: Decimal) -> TokenRates {
 
 fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
     let from = ts(spec.effective_from);
+    let until = spec.effective_until.map(ts);
     // Anthropic's default ephemeral cache TTL is 5 minutes; unspecified flat cache writes
     // in older logs map to the documented 5m write rate under Anthropic's published policy.
     let base_rates = TokenRates {
@@ -161,9 +190,14 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
         )
     });
     let us_factor = dec("1.1");
+    let geos: &[(&str, Option<Decimal>)] = if spec.supports_us_residency {
+        &[("global", None), ("not_available", None), ("us", Some(us_factor))]
+    } else {
+        &[("global", None), ("not_available", None)]
+    };
 
     for &model in spec.models {
-        for (geo, factor) in [("global", None), ("not_available", None), ("us", Some(us_factor))] {
+        for &(geo, factor) in geos {
             let scaled_base = factor.map_or(base_rates, |f| scale_rates(&base_rates, f));
             let key = PriceKey {
                 provider: Name::new("anthropic"),
@@ -176,7 +210,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
             rows.push(PriceRow {
                 key,
                 effective_from: from,
-                effective_until: None,
+                effective_until: until,
                 input_over: None,
                 currency: "USD".to_owned(),
                 rates: scaled_base,
@@ -186,7 +220,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
                 rows.push(PriceRow {
                     key,
                     effective_from: from,
-                    effective_until: None,
+                    effective_until: until,
                     input_over: Some(threshold),
                     currency: "USD".to_owned(),
                     rates: scaled_long,
@@ -198,7 +232,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
                 rows.push(PriceRow {
                     key: fast_key,
                     effective_from: from,
-                    effective_until: None,
+                    effective_until: until,
                     input_over: None,
                     currency: "USD".to_owned(),
                     rates: scale_rates(&scaled_base, fast_factor),
@@ -208,7 +242,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
                     rows.push(PriceRow {
                         key: fast_key,
                         effective_from: from,
-                        effective_until: None,
+                        effective_until: until,
                         input_over: Some(threshold),
                         currency: "USD".to_owned(),
                         rates: scale_rates(&scaled_long, fast_factor),
@@ -219,11 +253,49 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
     }
 }
 
+fn push_openai_tier(
+    rows: &mut Vec<PriceRow>,
+    model: &str,
+    tier: &str,
+    from: Timestamp,
+    until: Option<Timestamp>,
+    rates: &TokenRates,
+    long_rates: Option<&(u64, TokenRates)>,
+) {
+    let key = PriceKey {
+        provider: Name::new("openai"),
+        channel: Name::new("api"),
+        model: Name::new(model),
+        tier: Name::new(tier),
+        speed: Name::new("standard"),
+        geography: Name::new("global"),
+    };
+    rows.push(PriceRow {
+        key,
+        effective_from: from,
+        effective_until: until,
+        input_over: None,
+        currency: "USD".to_owned(),
+        rates: *rates,
+    });
+    if let Some(&(threshold, long)) = long_rates {
+        rows.push(PriceRow {
+            key,
+            effective_from: from,
+            effective_until: until,
+            input_over: Some(threshold),
+            currency: "USD".to_owned(),
+            rates: long,
+        });
+    }
+}
+
 fn push_openai(rows: &mut Vec<PriceRow>, spec: OpenAiSpec) {
     let from = ts(spec.effective_from);
+    let until = spec.effective_until.map(ts);
     let base_rates = TokenRates {
         uncached_input: Some(dec(spec.input)),
-        cache_read: Some(dec(spec.cache_read)),
+        cache_read: spec.cache_read.map(dec),
         cache_write_5m: None,
         cache_write_1h: None,
         cache_write_unspecified: None,
@@ -235,7 +307,7 @@ fn push_openai(rows: &mut Vec<PriceRow>, spec: OpenAiSpec) {
             threshold,
             TokenRates {
                 uncached_input: Some(dec(input)),
-                cache_read: Some(dec(read)),
+                cache_read: read.map(dec),
                 cache_write_5m: None,
                 cache_write_1h: None,
                 cache_write_unspecified: None,
@@ -244,22 +316,108 @@ fn push_openai(rows: &mut Vec<PriceRow>, spec: OpenAiSpec) {
             },
         )
     });
-    let tiers: &[(&str, Option<&str>)] = if spec.supports_tiers {
-        &[
+    let priority_rates = match spec.priority {
+        OpenAiPriority::None => None,
+        OpenAiPriority::Multiplier(mult) => {
+            let factor = dec(mult);
+            Some((
+                scale_rates(&base_rates, factor),
+                long_rates.map(|(threshold, long)| (threshold, scale_rates(&long, factor))),
+            ))
+        }
+        OpenAiPriority::Exact(input, read, out) => Some((
+            TokenRates {
+                uncached_input: Some(dec(input)),
+                cache_read: read.map(dec),
+                cache_write_5m: None,
+                cache_write_1h: None,
+                cache_write_unspecified: None,
+                output: Some(dec(out)),
+                provider_only: None,
+            },
+            None,
+        )),
+    };
+    let discount_factor = dec("0.5");
+    let discount_base = scale_rates(&base_rates, discount_factor);
+    let discount_long =
+        long_rates.map(|(threshold, long)| (threshold, scale_rates(&long, discount_factor)));
+
+    for &model in spec.models {
+        for tier in ["standard", "default"] {
+            push_openai_tier(rows, model, tier, from, until, &base_rates, long_rates.as_ref());
+        }
+        if let Some((ref p_base, ref p_long)) = priority_rates {
+            for tier in ["priority", "fast"] {
+                push_openai_tier(rows, model, tier, from, until, p_base, p_long.as_ref());
+            }
+        }
+        match spec.discounts {
+            OpenAiDiscountTiers::None => {}
+            OpenAiDiscountTiers::BatchOnly => {
+                push_openai_tier(
+                    rows,
+                    model,
+                    "batch",
+                    from,
+                    until,
+                    &discount_base,
+                    discount_long.as_ref(),
+                );
+            }
+            OpenAiDiscountTiers::FlexAndBatch => {
+                for tier in ["flex", "batch"] {
+                    push_openai_tier(
+                        rows,
+                        model,
+                        tier,
+                        from,
+                        until,
+                        &discount_base,
+                        discount_long.as_ref(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn push_gemini(rows: &mut Vec<PriceRow>, spec: GeminiSpec) {
+    let from = ts(spec.effective_from);
+    let until = spec.effective_until.map(ts);
+    let base_rates = TokenRates {
+        uncached_input: Some(dec(spec.input)),
+        cache_read: spec.cache_read.map(dec),
+        cache_write_5m: None,
+        cache_write_1h: None,
+        cache_write_unspecified: None,
+        output: Some(dec(spec.output)),
+        provider_only: None,
+    };
+    let long_rates = spec.long_context.map(|(input, read, out)| TokenRates {
+        uncached_input: Some(dec(input)),
+        cache_read: read.map(dec),
+        cache_write_5m: None,
+        cache_write_1h: None,
+        cache_write_unspecified: None,
+        output: Some(dec(out)),
+        provider_only: None,
+    });
+    let tiers: &[(&str, Option<&str>)] = match spec.tiers {
+        GeminiTiers::StandardOnly => &[("standard", None)],
+        GeminiTiers::StandardAndPriority => &[("standard", None), ("priority", Some("1.8"))],
+        GeminiTiers::All => &[
             ("standard", None),
-            ("default", None),
-            ("priority", Some("2")),
-            ("fast", Some("2")),
+            ("priority", Some("1.8")),
             ("flex", Some("0.5")),
-        ]
-    } else {
-        &[("standard", None), ("default", None)]
+            ("batch", Some("0.5")),
+        ],
     };
     for &model in spec.models {
         for &(tier, mult) in tiers {
             let rates = mult.map_or(base_rates, |m| scale_rates(&base_rates, dec(m)));
             let key = PriceKey {
-                provider: Name::new("openai"),
+                provider: Name::new("google"),
                 channel: Name::new("api"),
                 model: Name::new(model),
                 tier: Name::new(tier),
@@ -269,71 +427,22 @@ fn push_openai(rows: &mut Vec<PriceRow>, spec: OpenAiSpec) {
             rows.push(PriceRow {
                 key,
                 effective_from: from,
-                effective_until: None,
+                effective_until: until,
                 input_over: None,
                 currency: "USD".to_owned(),
                 rates,
             });
-            if let Some((threshold, long)) = long_rates {
+            if let Some(long) = long_rates {
                 let scaled_long = mult.map_or(long, |m| scale_rates(&long, dec(m)));
                 rows.push(PriceRow {
                     key,
                     effective_from: from,
-                    effective_until: None,
-                    input_over: Some(threshold),
+                    effective_until: until,
+                    input_over: Some(200_000),
                     currency: "USD".to_owned(),
                     rates: scaled_long,
                 });
             }
-        }
-    }
-}
-
-fn push_gemini(rows: &mut Vec<PriceRow>, spec: GeminiSpec) {
-    let from = ts(spec.effective_from);
-    let base_rates = TokenRates {
-        uncached_input: Some(dec(spec.input)),
-        cache_read: Some(dec(spec.cache_read)),
-        cache_write_5m: None,
-        cache_write_1h: None,
-        cache_write_unspecified: None,
-        output: Some(dec(spec.output)),
-        provider_only: None,
-    };
-    for &model in spec.models {
-        let key = PriceKey {
-            provider: Name::new("google"),
-            channel: Name::new("api"),
-            model: Name::new(model),
-            tier: Name::new("standard"),
-            speed: Name::new("standard"),
-            geography: Name::new("global"),
-        };
-        rows.push(PriceRow {
-            key,
-            effective_from: from,
-            effective_until: None,
-            input_over: None,
-            currency: "USD".to_owned(),
-            rates: base_rates,
-        });
-        if let Some((input, read, out)) = spec.long_context {
-            rows.push(PriceRow {
-                key,
-                effective_from: from,
-                effective_until: None,
-                input_over: Some(200_000),
-                currency: "USD".to_owned(),
-                rates: TokenRates {
-                    uncached_input: Some(dec(input)),
-                    cache_read: Some(dec(read)),
-                    cache_write_5m: None,
-                    cache_write_1h: None,
-                    cache_write_unspecified: None,
-                    output: Some(dec(out)),
-                    provider_only: None,
-                },
-            });
         }
     }
 }
@@ -343,22 +452,39 @@ fn builtin_rows() -> Vec<PriceRow> {
 
     // --- Anthropic Claude (USD per 1M tokens) ---
     let anthropic_specs = [
-        // Claude Opus 5.5 ($4 in / $0.20 cache read / $20 out)
+        // Claude Opus 5.5 ($4 in / $0.20 cache read / $20 out; 2x fast mode)
         AnthropicSpec {
             models: &["claude-opus-5-5"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "4",
             cache_read: "0.2",
             cache_write_5m: "5",
             cache_write_1h: "8",
             output: "20",
             long_context: None,
-            fast_multiplier: Some("6"),
+            fast_multiplier: Some("2"),
+            supports_us_residency: true,
         },
-        // Claude Opus 5 & 4.8 ($5 in / $0.50 cache read / $25 out)
+        // Claude Opus 5 & 4.8 ($5 in / $0.50 cache read / $25 out; 2x fast mode)
         AnthropicSpec {
             models: &["claude-opus-5", "claude-opus-4-8"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "5",
+            cache_read: "0.5",
+            cache_write_5m: "6.25",
+            cache_write_1h: "10",
+            output: "25",
+            long_context: None,
+            fast_multiplier: Some("2"),
+            supports_us_residency: true,
+        },
+        // Claude Opus 4.7 ($5 in / $0.50 cache read / $25 out; flat 1M, 6x fast mode)
+        AnthropicSpec {
+            models: &["claude-opus-4-7"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "5",
             cache_read: "0.5",
             cache_write_5m: "6.25",
@@ -366,11 +492,13 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "25",
             long_context: None,
             fast_multiplier: Some("6"),
+            supports_us_residency: true,
         },
-        // Claude Sonnet 5.5 & 5 ($2 in / $0.20 cache read / $10 out)
+        // Claude Sonnet 5 ($2 in / $0.20 cache read / $10 out)
         AnthropicSpec {
-            models: &["claude-sonnet-5-5", "claude-sonnet-5"],
+            models: &["claude-sonnet-5"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "2",
             cache_read: "0.2",
             cache_write_5m: "2.5",
@@ -378,11 +506,41 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "10",
             long_context: None,
             fast_multiplier: None,
+            supports_us_residency: true,
+        },
+        // Claude Sonnet 5.5 prior to 2026-10-07 ($2 in / $0.20 cache read / $10 out)
+        AnthropicSpec {
+            models: &["claude-sonnet-5-5"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: Some("2026-10-07T00:00:00Z"),
+            input: "2",
+            cache_read: "0.2",
+            cache_write_5m: "2.5",
+            cache_write_1h: "4",
+            output: "10",
+            long_context: None,
+            fast_multiplier: None,
+            supports_us_residency: true,
+        },
+        // Claude Sonnet 5.5 from 2026-10-07 ($2 in / $0.10 cache read [0.05x] / $10 out)
+        AnthropicSpec {
+            models: &["claude-sonnet-5-5"],
+            effective_from: "2026-10-07T00:00:00Z",
+            effective_until: None,
+            input: "2",
+            cache_read: "0.1",
+            cache_write_5m: "2.5",
+            cache_write_1h: "4",
+            output: "10",
+            long_context: None,
+            fast_multiplier: None,
+            supports_us_residency: true,
         },
         // Claude Haiku 5.5 ($0.10 in / $0.50 out <=100K; $0.50 in / $2.50 out >100K)
         AnthropicSpec {
             models: &["claude-haiku-5-5"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "0.1",
             cache_read: "0.01",
             cache_write_5m: "0.125",
@@ -390,11 +548,13 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "0.5",
             long_context: Some((100_000, "0.5", "0.05", "0.625", "1", "2.5")),
             fast_multiplier: None,
+            supports_us_residency: true,
         },
         // Claude Fable 5 ($10 in / $1 cache read / $50 out)
         AnthropicSpec {
             models: &["claude-fable-5"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "10",
             cache_read: "1",
             cache_write_5m: "12.5",
@@ -402,11 +562,13 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "50",
             long_context: None,
             fast_multiplier: None,
+            supports_us_residency: true,
         },
         // Claude Fable 5.1 ($10 in / $0.25 cache read / $50 out)
         AnthropicSpec {
             models: &["claude-fable-5-1"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "10",
             cache_read: "0.25",
             cache_write_5m: "12.5",
@@ -414,23 +576,83 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "50",
             long_context: None,
             fast_multiplier: None,
+            supports_us_residency: true,
         },
-        // Claude Fable 5.2 ($8 in / $0.20 cache read / $40 out)
+        // Claude Fable 5.2 ($8 in / $0.20 cache read / $40 out; 2x fast mode)
         AnthropicSpec {
             models: &["claude-fable-5-2"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "8",
             cache_read: "0.2",
             cache_write_5m: "10",
             cache_write_1h: "16",
             output: "40",
             long_context: None,
-            fast_multiplier: None,
+            fast_multiplier: Some("2"),
+            supports_us_residency: true,
         },
-        // Claude Opus 4.6 & 4.5 ($5 in / $25 out; 0.1x cache read, 1.25x 5m write, 2x 1h write)
+        // Claude Mythos 5 ($10 in / $1 cache read / $50 out)
         AnthropicSpec {
-            models: &["claude-opus-4-6", "claude-opus-4-5", "claude-opus-4-5-20251101"],
-            effective_from: "2025-11-01T00:00:00Z",
+            models: &["claude-mythos-5"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "10",
+            cache_read: "1",
+            cache_write_5m: "12.5",
+            cache_write_1h: "20",
+            output: "50",
+            long_context: None,
+            fast_multiplier: None,
+            supports_us_residency: true,
+        },
+        // Claude Mythos 5.1 ($10 in / $0.25 cache read / $50 out)
+        AnthropicSpec {
+            models: &["claude-mythos-5-1"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "10",
+            cache_read: "0.25",
+            cache_write_5m: "12.5",
+            cache_write_1h: "20",
+            output: "50",
+            long_context: None,
+            fast_multiplier: None,
+            supports_us_residency: true,
+        },
+        // Claude Mythos 5.2 ($8 in / $0.20 cache read / $40 out; 2x fast mode)
+        AnthropicSpec {
+            models: &["claude-mythos-5-2"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "8",
+            cache_read: "0.2",
+            cache_write_5m: "10",
+            cache_write_1h: "16",
+            output: "40",
+            long_context: None,
+            fast_multiplier: Some("2"),
+            supports_us_residency: true,
+        },
+        // Claude Opus 4.6 beta >200K tier (2026-02-01..2026-03-13; $5/$25 <=200K, $10/$37.50 >200K)
+        AnthropicSpec {
+            models: &["claude-opus-4-6"],
+            effective_from: "2026-02-01T00:00:00Z",
+            effective_until: Some("2026-03-13T00:00:00Z"),
+            input: "5",
+            cache_read: "0.5",
+            cache_write_5m: "6.25",
+            cache_write_1h: "10",
+            output: "25",
+            long_context: Some((200_000, "10", "1", "12.5", "20", "37.5")),
+            fast_multiplier: Some("6"),
+            supports_us_residency: true,
+        },
+        // Claude Opus 4.6 flat 1M from 2026-03-13 ($5 in / $25 out; 6x fast mode)
+        AnthropicSpec {
+            models: &["claude-opus-4-6"],
+            effective_from: "2026-03-13T00:00:00Z",
+            effective_until: None,
             input: "5",
             cache_read: "0.5",
             cache_write_5m: "6.25",
@@ -438,6 +660,21 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "25",
             long_context: None,
             fast_multiplier: Some("6"),
+            supports_us_residency: true,
+        },
+        // Claude Opus 4.5 ($5 in / $25 out; no fast mode, no US data-residency surcharge)
+        AnthropicSpec {
+            models: &["claude-opus-4-5", "claude-opus-4-5-20251101"],
+            effective_from: "2025-11-01T00:00:00Z",
+            effective_until: None,
+            input: "5",
+            cache_read: "0.5",
+            cache_write_5m: "6.25",
+            cache_write_1h: "10",
+            output: "25",
+            long_context: None,
+            fast_multiplier: None,
+            supports_us_residency: false,
         },
         // Claude Opus 4.1 & 4 ($15 in / $75 out)
         AnthropicSpec {
@@ -449,6 +686,7 @@ fn builtin_rows() -> Vec<PriceRow> {
                 "claude-opus-4-0",
             ],
             effective_from: "2025-05-01T00:00:00Z",
+            effective_until: None,
             input: "15",
             cache_read: "1.5",
             cache_write_5m: "18.75",
@@ -456,11 +694,27 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "75",
             long_context: None,
             fast_multiplier: None,
+            supports_us_residency: false,
         },
-        // Claude Sonnet 4.6 ($3 in / $15 out flat across 1M context)
+        // Claude Sonnet 4.6 beta >200K tier (2026-02-01..2026-03-13; $3/$15 <=200K, $6/$22.50 >200K)
         AnthropicSpec {
             models: &["claude-sonnet-4-6"],
             effective_from: "2026-02-01T00:00:00Z",
+            effective_until: Some("2026-03-13T00:00:00Z"),
+            input: "3",
+            cache_read: "0.3",
+            cache_write_5m: "3.75",
+            cache_write_1h: "6",
+            output: "15",
+            long_context: Some((200_000, "6", "0.6", "7.5", "12", "22.5")),
+            fast_multiplier: None,
+            supports_us_residency: true,
+        },
+        // Claude Sonnet 4.6 flat 1M from 2026-03-13 ($3 in / $15 out flat across 1M context)
+        AnthropicSpec {
+            models: &["claude-sonnet-4-6"],
+            effective_from: "2026-03-13T00:00:00Z",
+            effective_until: None,
             input: "3",
             cache_read: "0.3",
             cache_write_5m: "3.75",
@@ -468,6 +722,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "15",
             long_context: None,
             fast_multiplier: None,
+            supports_us_residency: true,
         },
         // Claude Sonnet 4.5, 4 ($3 in / $15 out <=200K; $6 in / $22.50 out >200K)
         AnthropicSpec {
@@ -479,6 +734,7 @@ fn builtin_rows() -> Vec<PriceRow> {
                 "claude-sonnet-4-0",
             ],
             effective_from: "2025-05-01T00:00:00Z",
+            effective_until: None,
             input: "3",
             cache_read: "0.3",
             cache_write_5m: "3.75",
@@ -486,6 +742,7 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "15",
             long_context: Some((200_000, "6", "0.6", "7.5", "12", "22.5")),
             fast_multiplier: None,
+            supports_us_residency: false,
         },
         // Claude Sonnet 3.7 & 3.5 ($3 in / $15 out)
         AnthropicSpec {
@@ -497,6 +754,7 @@ fn builtin_rows() -> Vec<PriceRow> {
                 "claude-3-5-sonnet-latest",
             ],
             effective_from: "2024-06-01T00:00:00Z",
+            effective_until: None,
             input: "3",
             cache_read: "0.3",
             cache_write_5m: "3.75",
@@ -504,11 +762,13 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "15",
             long_context: None,
             fast_multiplier: None,
+            supports_us_residency: false,
         },
         // Claude Haiku 4.5 ($1 in / $5 out)
         AnthropicSpec {
             models: &["claude-haiku-4-5", "claude-haiku-4-5-20251001"],
             effective_from: "2025-10-01T00:00:00Z",
+            effective_until: None,
             input: "1",
             cache_read: "0.1",
             cache_write_5m: "1.25",
@@ -516,11 +776,13 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "5",
             long_context: None,
             fast_multiplier: None,
+            supports_us_residency: false,
         },
         // Claude Haiku 3.5 ($0.80 in / $4 out)
         AnthropicSpec {
             models: &["claude-3-5-haiku-20241022", "claude-3-5-haiku-latest"],
             effective_from: "2024-10-01T00:00:00Z",
+            effective_until: None,
             input: "0.8",
             cache_read: "0.08",
             cache_write_5m: "1",
@@ -528,6 +790,35 @@ fn builtin_rows() -> Vec<PriceRow> {
             output: "4",
             long_context: None,
             fast_multiplier: None,
+            supports_us_residency: false,
+        },
+        // Claude 3 Haiku ($0.25 in / $0.03 cache read / $0.30 5m write / $0.50 1h write / $1.25 out)
+        AnthropicSpec {
+            models: &["claude-3-haiku-20240307"],
+            effective_from: "2024-03-01T00:00:00Z",
+            effective_until: None,
+            input: "0.25",
+            cache_read: "0.03",
+            cache_write_5m: "0.3",
+            cache_write_1h: "0.5",
+            output: "1.25",
+            long_context: None,
+            fast_multiplier: None,
+            supports_us_residency: false,
+        },
+        // Claude 3 Opus ($15 in / $75 out)
+        AnthropicSpec {
+            models: &["claude-3-opus-20240229", "claude-3-opus-latest"],
+            effective_from: "2024-03-01T00:00:00Z",
+            effective_until: None,
+            input: "15",
+            cache_read: "1.5",
+            cache_write_5m: "18.75",
+            cache_write_1h: "30",
+            output: "75",
+            long_context: None,
+            fast_multiplier: None,
+            supports_us_residency: false,
         },
     ];
     for spec in anthropic_specs {
@@ -543,205 +834,453 @@ fn builtin_rows() -> Vec<PriceRow> {
                 "gpt-5-2025-08-07",
                 "gpt-5-codex",
                 "gpt-5.1",
+                "gpt-5.1-2025-11-13",
                 "gpt-5.1-codex",
                 "gpt-5.1-codex-max",
             ],
             effective_from: "2025-08-01T00:00:00Z",
+            effective_until: None,
             input: "1.25",
-            cache_read: "0.125",
+            cache_read: Some("0.125"),
             output: "10",
             long_context: None,
-            supports_tiers: true,
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
         // GPT-5.2 / 5.3 Codex ($1.75 in / $0.175 cached / $14 out)
         OpenAiSpec {
-            models: &["gpt-5.2", "gpt-5.2-codex", "gpt-5.3-codex"],
+            models: &[
+                "gpt-5.2",
+                "gpt-5.2-2025-12-11",
+                "gpt-5.2-chat-latest",
+                "gpt-5.2-codex",
+                "gpt-5.3-chat-latest",
+                "gpt-5.3-codex",
+            ],
             effective_from: "2025-12-01T00:00:00Z",
+            effective_until: None,
             input: "1.75",
-            cache_read: "0.175",
+            cache_read: Some("0.175"),
             output: "14",
             long_context: None,
-            supports_tiers: true,
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // GPT-5.4 / Codex ($2.50 in / $0.25 cached / $15 out <=272K; 2x in/cached, 1.5x out >272K)
+        // GPT-5.4 ($2.50 in / $0.25 cached / $15 out <=272K; 2x in/cached, 1.5x out >272K).
+        // `gpt-5.4-codex` is retained as a defensive alias for `gpt-5.4`.
         OpenAiSpec {
-            models: &["gpt-5.4", "gpt-5.4-codex"],
+            models: &["gpt-5.4", "gpt-5.4-2026-03-05", "gpt-5.4-codex"],
             effective_from: "2026-03-01T00:00:00Z",
+            effective_until: None,
             input: "2.5",
-            cache_read: "0.25",
+            cache_read: Some("0.25"),
             output: "15",
-            long_context: Some((272_000, "5", "0.5", "22.5")),
-            supports_tiers: true,
+            long_context: Some((272_000, "5", Some("0.5"), "22.5")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
+        },
+        // GPT-5.4 mini ($0.75 in / $0.075 cached / $4.50 out)
+        OpenAiSpec {
+            models: &["gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "0.75",
+            cache_read: Some("0.075"),
+            output: "4.5",
+            long_context: None,
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
+        },
+        // GPT-5.4 nano ($0.20 in / $0.02 cached / $1.25 out; no Priority/Fast tier)
+        OpenAiSpec {
+            models: &["gpt-5.4-nano", "gpt-5.4-nano-2026-03-17"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "0.2",
+            cache_read: Some("0.02"),
+            output: "1.25",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
+        },
+        // GPT-5.4 pro ($30 in / no cache discount / $180 out <=272K; $60 / $270 >272K)
+        OpenAiSpec {
+            models: &["gpt-5.4-pro", "gpt-5.4-pro-2026-03-05"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "30",
+            cache_read: None,
+            output: "180",
+            long_context: Some((272_000, "60", None, "270")),
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // GPT-5 pro ($15 in / no cache discount / $120 out)
+        OpenAiSpec {
+            models: &["gpt-5-pro", "gpt-5-pro-2025-10-06"],
+            effective_from: "2025-10-01T00:00:00Z",
+            effective_until: None,
+            input: "15",
+            cache_read: None,
+            output: "120",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // GPT-5.2 pro ($21 in / no cache discount / $168 out)
+        OpenAiSpec {
+            models: &["gpt-5.2-pro", "gpt-5.2-pro-2025-12-11"],
+            effective_from: "2025-12-01T00:00:00Z",
+            effective_until: None,
+            input: "21",
+            cache_read: None,
+            output: "168",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
         },
         // GPT-5.5 & GPT-5.6 Sol ($5 in / $0.50 cached / $30 out <=272K; 2x in/cached, 1.5x out >272K)
         OpenAiSpec {
-            models: &["gpt-5.5", "gpt-5.6-sol"],
+            models: &[
+                "gpt-5.5",
+                "gpt-5.5-2026-04-23",
+                "gpt-5.5-instant",
+                "gpt-5.5-chat-latest",
+                "gpt-5.6",
+                "gpt-5.6-sol",
+                "gpt-5.6-sol-2026-07-09",
+            ],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "5",
-            cache_read: "0.5",
+            cache_read: Some("0.5"),
             output: "30",
-            long_context: Some((272_000, "10", "1", "45")),
-            supports_tiers: true,
+            long_context: Some((272_000, "10", Some("1"), "45")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
         // GPT-5.6 Terra ($2 in / $0.20 cached / $12 out <=272K; 2x in/cached, 1.5x out >272K)
         OpenAiSpec {
-            models: &["gpt-5.6-terra"],
+            models: &["gpt-5.6-terra", "gpt-5.6-terra-2026-07-09"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "2",
-            cache_read: "0.2",
+            cache_read: Some("0.2"),
             output: "12",
-            long_context: Some((272_000, "4", "0.4", "18")),
-            supports_tiers: true,
+            long_context: Some((272_000, "4", Some("0.4"), "18")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // GPT-5.6 Luna ($0.20 in / $0.02 cached / $1.20 out)
+        // GPT-5.6 Luna ($0.20 in / $0.02 cached / $1.20 out <=272K; $0.40/$0.04/$1.80 >272K)
         OpenAiSpec {
-            models: &["gpt-5.6-luna"],
+            models: &["gpt-5.6-luna", "gpt-5.6-luna-2026-07-09"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "0.2",
-            cache_read: "0.02",
+            cache_read: Some("0.02"),
             output: "1.2",
-            long_context: None,
-            supports_tiers: true,
+            long_context: Some((272_000, "0.4", Some("0.04"), "1.8")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
         // GPT-6 Astra ($10 in / $1 cached / $50 out <=272K; 2x in/cached, 1.5x out >272K)
         OpenAiSpec {
-            models: &["gpt-6-astra"],
+            models: &["gpt-6-astra", "gpt-6-astra-2026-09-03"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "10",
-            cache_read: "1",
+            cache_read: Some("1"),
             output: "50",
-            long_context: Some((272_000, "20", "2", "75")),
-            supports_tiers: true,
+            long_context: Some((272_000, "20", Some("2"), "75")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
         // GPT-6.2 Astra ($8 in / $0.40 cached / $40 out <=272K; 2x in/cached, 1.5x out >272K)
         OpenAiSpec {
-            models: &["gpt-6.2-astra"],
+            models: &[
+                "gpt-6.2-astra",
+                "gpt-6.2-astra-2026-11-17",
+                "gpt-6.2-astra-healthcare",
+                "gpt-6.2-astra-law",
+            ],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "8",
-            cache_read: "0.4",
+            cache_read: Some("0.4"),
             output: "40",
-            long_context: Some((272_000, "16", "0.8", "60")),
-            supports_tiers: true,
+            long_context: Some((272_000, "16", Some("0.8"), "60")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
         // GPT-6 Sol ($2 in / $0.20 cached / $10 out <=272K; 2x in/cached, 1.5x out >272K)
         OpenAiSpec {
-            models: &["gpt-6-sol"],
+            models: &["gpt-6-sol", "gpt-6-sol-2026-09-22"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "2",
-            cache_read: "0.2",
+            cache_read: Some("0.2"),
             output: "10",
-            long_context: Some((272_000, "4", "0.4", "15")),
-            supports_tiers: true,
+            long_context: Some((272_000, "4", Some("0.4"), "15")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
         // GPT-6.1 & 6.2 Sol ($2 in / $0.10 cached / $10 out <=272K; 2x in/cached, 1.5x out >272K)
         OpenAiSpec {
-            models: &["gpt-6.1-sol", "gpt-6.2-sol"],
+            models: &[
+                "gpt-6.1-sol",
+                "gpt-6.1-sol-2026-09-29",
+                "gpt-6.2-sol",
+                "gpt-6.2-sol-2026-11-17",
+                "gpt-6.2-sol-healthcare",
+            ],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "2",
-            cache_read: "0.1",
+            cache_read: Some("0.1"),
             output: "10",
-            long_context: Some((272_000, "4", "0.2", "15")),
-            supports_tiers: true,
+            long_context: Some((272_000, "4", Some("0.2"), "15")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // GPT-6.1 Terra ($1 in / $0.05 cached / $5 out)
+        // GPT-6.1 Terra ($1 in / $0.05 cached / $5 out <=272K; $2/$0.10/$7.50 >272K)
         OpenAiSpec {
-            models: &["gpt-6.1-terra"],
+            models: &["gpt-6.1-terra", "gpt-6.1-terra-2026-10-26"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "1",
-            cache_read: "0.05",
+            cache_read: Some("0.05"),
             output: "5",
-            long_context: None,
-            supports_tiers: true,
+            long_context: Some((272_000, "2", Some("0.1"), "7.5")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // GPT-6 Luna ($0.10 in / $0.01 cached / $0.50 out)
+        // GPT-6 Luna ($0.10 in / $0.01 cached / $0.50 out <=272K; $0.20/$0.02/$0.75 >272K)
         OpenAiSpec {
-            models: &["gpt-6-luna"],
+            models: &["gpt-6-luna", "gpt-6-luna-2026-09-22"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "0.1",
-            cache_read: "0.01",
+            cache_read: Some("0.01"),
             output: "0.5",
-            long_context: None,
-            supports_tiers: true,
+            long_context: Some((272_000, "0.2", Some("0.02"), "0.75")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // Codex auto-review ($0.20 in / $0.02 cached / $1.20 out)
+        // Codex auto-review: proxy estimate matching `gpt-5.6-luna` ($0.20 / $0.02 / $1.20)
         OpenAiSpec {
             models: &["codex-auto-review"],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "0.2",
-            cache_read: "0.02",
+            cache_read: Some("0.02"),
             output: "1.2",
             long_context: None,
-            supports_tiers: false,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::None,
         },
-        // GPT-5 mini & Codex mini ($0.25 in / $0.025 cached / $2 out)
+        // Codex mini latest ($1.50 in / $0.375 cached / $6 out)
+        OpenAiSpec {
+            models: &["codex-mini-latest"],
+            effective_from: "2025-05-01T00:00:00Z",
+            effective_until: None,
+            input: "1.5",
+            cache_read: Some("0.375"),
+            output: "6",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::None,
+        },
+        // GPT-5 mini & Codex mini ($0.25 in / $0.025 cached / $2 out; 1.8x priority)
         OpenAiSpec {
             models: &["gpt-5-mini", "gpt-5-mini-2025-08-07", "gpt-5.1-codex-mini"],
             effective_from: "2025-08-01T00:00:00Z",
+            effective_until: None,
             input: "0.25",
-            cache_read: "0.025",
+            cache_read: Some("0.025"),
             output: "2",
             long_context: None,
-            supports_tiers: true,
+            priority: OpenAiPriority::Multiplier("1.8"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // GPT-5 nano ($0.05 in / $0.005 cached / $0.40 out)
+        // GPT-5 nano ($0.05 in / $0.005 cached / $0.40 out; no Priority/Fast tier)
         OpenAiSpec {
             models: &["gpt-5-nano", "gpt-5-nano-2025-08-07"],
             effective_from: "2025-08-01T00:00:00Z",
+            effective_until: None,
             input: "0.05",
-            cache_read: "0.005",
+            cache_read: Some("0.005"),
             output: "0.4",
             long_context: None,
-            supports_tiers: true,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // o3 ($2 in / $0.50 cached / $8 out)
+        // o1 ($15 in / $7.50 cached / $60 out)
+        OpenAiSpec {
+            models: &["o1", "o1-2024-12-17"],
+            effective_from: "2024-12-01T00:00:00Z",
+            effective_until: None,
+            input: "15",
+            cache_read: Some("7.5"),
+            output: "60",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // o3 launch pricing before 2025-06-10 cut ($10 in / $2.50 cached / $40 out)
         OpenAiSpec {
             models: &["o3", "o3-2025-04-16"],
             effective_from: "2025-04-01T00:00:00Z",
+            effective_until: Some("2025-06-10T00:00:00Z"),
+            input: "10",
+            cache_read: Some("2.5"),
+            output: "40",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
+        },
+        // o3 from 2025-06-10 ($2 in / $0.50 cached / $8 out; 1.75x priority)
+        OpenAiSpec {
+            models: &["o3", "o3-2025-04-16"],
+            effective_from: "2025-06-10T00:00:00Z",
+            effective_until: None,
             input: "2",
-            cache_read: "0.5",
+            cache_read: Some("0.5"),
             output: "8",
             long_context: None,
-            supports_tiers: true,
+            priority: OpenAiPriority::Multiplier("1.75"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // o4-mini ($1.10 in / $0.275 cached / $4.40 out)
+        // o3-pro ($20 in / no cache discount / $80 out)
+        OpenAiSpec {
+            models: &["o3-pro", "o3-pro-2025-06-10"],
+            effective_from: "2025-06-01T00:00:00Z",
+            effective_until: None,
+            input: "20",
+            cache_read: None,
+            output: "80",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // o3-mini ($1.10 in / $0.55 cached / $4.40 out)
+        OpenAiSpec {
+            models: &["o3-mini", "o3-mini-2025-01-31"],
+            effective_from: "2025-01-01T00:00:00Z",
+            effective_until: None,
+            input: "1.1",
+            cache_read: Some("0.55"),
+            output: "4.4",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // o3-deep-research ($10 in / $2.50 cached / $40 out)
+        OpenAiSpec {
+            models: &["o3-deep-research"],
+            effective_from: "2025-06-01T00:00:00Z",
+            effective_until: None,
+            input: "10",
+            cache_read: Some("2.5"),
+            output: "40",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // o4-mini ($1.10 in / $0.275 cached / $4.40 out; exact priority $2 / $0.50 / $8)
         OpenAiSpec {
             models: &["o4-mini", "o4-mini-2025-04-16"],
             effective_from: "2025-04-01T00:00:00Z",
+            effective_until: None,
             input: "1.1",
-            cache_read: "0.275",
+            cache_read: Some("0.275"),
             output: "4.4",
             long_context: None,
-            supports_tiers: true,
+            priority: OpenAiPriority::Exact("2", Some("0.5"), "8"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
         },
-        // GPT-4.1 ($2 in / $0.50 cached / $8 out)
+        // o4-mini-deep-research ($2 in / $0.50 cached / $8 out)
+        OpenAiSpec {
+            models: &["o4-mini-deep-research"],
+            effective_from: "2025-06-01T00:00:00Z",
+            effective_until: None,
+            input: "2",
+            cache_read: Some("0.5"),
+            output: "8",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // GPT-4.1 ($2 in / $0.50 cached / $8 out; 1.75x priority)
         OpenAiSpec {
             models: &["gpt-4.1", "gpt-4.1-2025-04-14"],
             effective_from: "2025-04-01T00:00:00Z",
+            effective_until: None,
             input: "2",
-            cache_read: "0.5",
+            cache_read: Some("0.5"),
             output: "8",
             long_context: None,
-            supports_tiers: false,
+            priority: OpenAiPriority::Multiplier("1.75"),
+            discounts: OpenAiDiscountTiers::BatchOnly,
         },
-        // GPT-4.1 mini ($0.40 in / $0.10 cached / $1.60 out)
+        // GPT-4.1 mini ($0.40 in / $0.10 cached / $1.60 out; 1.75x priority)
         OpenAiSpec {
             models: &["gpt-4.1-mini", "gpt-4.1-mini-2025-04-14"],
             effective_from: "2025-04-01T00:00:00Z",
+            effective_until: None,
             input: "0.4",
-            cache_read: "0.1",
+            cache_read: Some("0.1"),
             output: "1.6",
             long_context: None,
-            supports_tiers: false,
+            priority: OpenAiPriority::Multiplier("1.75"),
+            discounts: OpenAiDiscountTiers::BatchOnly,
         },
-        // GPT-4o ($2.50 in / $1.25 cached / $10 out)
+        // GPT-4.1 nano ($0.10 in / $0.025 cached / $0.40 out; 2x priority)
+        OpenAiSpec {
+            models: &["gpt-4.1-nano", "gpt-4.1-nano-2025-04-14"],
+            effective_from: "2025-04-01T00:00:00Z",
+            effective_until: None,
+            input: "0.1",
+            cache_read: Some("0.025"),
+            output: "0.4",
+            long_context: None,
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // GPT-4o ($2.50 in / $1.25 cached / $10 out; 1.7x priority)
         OpenAiSpec {
             models: &["gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"],
             effective_from: "2024-08-01T00:00:00Z",
+            effective_until: None,
             input: "2.5",
-            cache_read: "1.25",
+            cache_read: Some("1.25"),
             output: "10",
             long_context: None,
-            supports_tiers: false,
+            priority: OpenAiPriority::Multiplier("1.7"),
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // GPT-4o mini ($0.15 in / $0.075 cached / $0.60 out; exact priority $0.25 / $0.125 / $1)
+        OpenAiSpec {
+            models: &["gpt-4o-mini", "gpt-4o-mini-2024-07-18"],
+            effective_from: "2024-07-01T00:00:00Z",
+            effective_until: None,
+            input: "0.15",
+            cache_read: Some("0.075"),
+            output: "0.6",
+            long_context: None,
+            priority: OpenAiPriority::Exact("0.25", Some("0.125"), "1"),
+            discounts: OpenAiDiscountTiers::BatchOnly,
+        },
+        // GPT-4o 2024-05-13 ($5 in / no cache discount / $15 out)
+        OpenAiSpec {
+            models: &["gpt-4o-2024-05-13"],
+            effective_from: "2024-05-01T00:00:00Z",
+            effective_until: None,
+            input: "5",
+            cache_read: None,
+            output: "15",
+            long_context: None,
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::BatchOnly,
         },
     ];
     for spec in openai_specs {
@@ -750,36 +1289,75 @@ fn builtin_rows() -> Vec<PriceRow> {
 
     // --- Google Gemini / Antigravity (USD per 1M tokens) ---
     let gemini_specs = [
+        // Gemini 2.0 Flash ($0.10 in / $0.025 cached [75% discount] / $0.40 out)
+        GeminiSpec {
+            models: &["gemini-2.0-flash", "gemini-2.0-flash-001"],
+            effective_from: "2025-02-01T00:00:00Z",
+            effective_until: None,
+            input: "0.1",
+            cache_read: Some("0.025"),
+            output: "0.4",
+            long_context: None,
+            tiers: GeminiTiers::StandardOnly,
+        },
+        // Gemini 2.0 Flash Lite ($0.075 in / no cache discount / $0.30 out)
+        GeminiSpec {
+            models: &["gemini-2.0-flash-lite", "gemini-2.0-flash-lite-001"],
+            effective_from: "2025-02-01T00:00:00Z",
+            effective_until: None,
+            input: "0.075",
+            cache_read: None,
+            output: "0.3",
+            long_context: None,
+            tiers: GeminiTiers::StandardOnly,
+        },
         // Gemini 2.5 Pro ($1.25 in / $0.125 cached / $10 out <=200K; $2.50 / $0.25 / $15 >200K)
         GeminiSpec {
             models: &[
                 "gemini-2.5-pro",
                 "gemini-2.5-pro-preview-06-05",
                 "gemini-2.5-pro-preview-05-06",
+                "gemini-2.5-pro-preview-03-25",
+                "gemini-2.5-pro-exp-03-25",
             ],
-            effective_from: "2025-05-01T00:00:00Z",
+            effective_from: "2025-03-25T00:00:00Z",
+            effective_until: None,
             input: "1.25",
-            cache_read: "0.125",
+            cache_read: Some("0.125"),
             output: "10",
-            long_context: Some(("2.5", "0.25", "15")),
+            long_context: Some(("2.5", Some("0.25"), "15")),
+            tiers: GeminiTiers::All,
         },
         // Gemini 2.5 Flash ($0.30 in / $0.03 cached / $2.50 out)
         GeminiSpec {
-            models: &["gemini-2.5-flash", "gemini-2.5-flash-preview-05-20"],
-            effective_from: "2025-05-01T00:00:00Z",
+            models: &[
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-preview-09-2025",
+                "gemini-2.5-flash-preview-05-20",
+                "gemini-2.5-flash-preview-04-17",
+            ],
+            effective_from: "2025-04-17T00:00:00Z",
+            effective_until: None,
             input: "0.3",
-            cache_read: "0.03",
+            cache_read: Some("0.03"),
             output: "2.5",
             long_context: None,
+            tiers: GeminiTiers::All,
         },
         // Gemini 2.5 Flash Lite ($0.10 in / $0.01 cached / $0.40 out)
         GeminiSpec {
-            models: &["gemini-2.5-flash-lite"],
+            models: &[
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash-lite-preview-06-17",
+                "gemini-2.5-flash-lite-preview-09-2025",
+            ],
             effective_from: "2025-06-01T00:00:00Z",
+            effective_until: None,
             input: "0.1",
-            cache_read: "0.01",
+            cache_read: Some("0.01"),
             output: "0.4",
             long_context: None,
+            tiers: GeminiTiers::All,
         },
         // Gemini 3 / 3.1 Pro ($2 in / $0.20 cached / $12 out <=200K; $4 / $0.40 / $18 >200K)
         GeminiSpec {
@@ -788,21 +1366,125 @@ fn builtin_rows() -> Vec<PriceRow> {
                 "gemini-3-pro-preview",
                 "gemini-3.1-pro",
                 "gemini-3.1-pro-preview",
+                "gemini-3.1-pro-preview-customtools",
             ],
             effective_from: "2025-11-01T00:00:00Z",
+            effective_until: None,
             input: "2",
-            cache_read: "0.2",
+            cache_read: Some("0.2"),
             output: "12",
-            long_context: Some(("4", "0.4", "18")),
+            long_context: Some(("4", Some("0.4"), "18")),
+            tiers: GeminiTiers::All,
         },
         // Gemini 3 Flash ($0.50 in / $0.05 cached / $3 out)
         GeminiSpec {
             models: &["gemini-3-flash", "gemini-3-flash-preview"],
             effective_from: "2025-11-01T00:00:00Z",
+            effective_until: None,
             input: "0.5",
-            cache_read: "0.05",
+            cache_read: Some("0.05"),
             output: "3",
             long_context: None,
+            tiers: GeminiTiers::All,
+        },
+        // Gemini 3.1 Flash Lite ($0.25 in / $0.025 cached / $1.50 out)
+        GeminiSpec {
+            models: &["gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview"],
+            effective_from: "2026-03-01T00:00:00Z",
+            effective_until: None,
+            input: "0.25",
+            cache_read: Some("0.025"),
+            output: "1.5",
+            long_context: None,
+            tiers: GeminiTiers::All,
+        },
+        // Gemini 3.5 Flash ($1.50 in / $0.15 cached / $9 out)
+        GeminiSpec {
+            models: &["gemini-3.5-flash"],
+            effective_from: "2026-05-01T00:00:00Z",
+            effective_until: None,
+            input: "1.5",
+            cache_read: Some("0.15"),
+            output: "9",
+            long_context: None,
+            tiers: GeminiTiers::All,
+        },
+        // Gemini 3.5 Flash Lite ($0.30 in / $0.03 cached / $2.50 out)
+        GeminiSpec {
+            models: &["gemini-3.5-flash-lite"],
+            effective_from: "2026-07-01T00:00:00Z",
+            effective_until: None,
+            input: "0.3",
+            cache_read: Some("0.03"),
+            output: "2.5",
+            long_context: None,
+            tiers: GeminiTiers::All,
+        },
+        // Gemini 3.6 / 3.7 / 3.8 Flash intro (2026-01-01..2027-01-01; $0.75 / $0.075 / $3.75)
+        GeminiSpec {
+            models: &["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: Some("2027-01-01T00:00:00Z"),
+            input: "0.75",
+            cache_read: Some("0.075"),
+            output: "3.75",
+            long_context: None,
+            tiers: GeminiTiers::All,
+        },
+        // Gemini 3.6 / 3.7 / 3.8 Flash standard (2027-01-01+; $1.50 / $0.15 / $7.50)
+        GeminiSpec {
+            models: &["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"],
+            effective_from: "2027-01-01T00:00:00Z",
+            effective_until: None,
+            input: "1.5",
+            cache_read: Some("0.15"),
+            output: "7.5",
+            long_context: None,
+            tiers: GeminiTiers::All,
+        },
+        // Gemini 4 Carbon & Argon intro (2026-01-01..2026-12-01; $2 / $0.10 / $10)
+        GeminiSpec {
+            models: &[
+                "gemini-4-carbon",
+                "gemini-4-carbon-low",
+                "gemini-4-carbon-medium",
+                "gemini-4-carbon-high",
+                "gemini-4-carbon-xhigh",
+                "gemini-4-argon",
+                "gemini-4-argon-low",
+                "gemini-4-argon-medium",
+                "gemini-4-argon-high",
+                "gemini-4-argon-xhigh",
+            ],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: Some("2026-12-01T00:00:00Z"),
+            input: "2",
+            cache_read: Some("0.1"),
+            output: "10",
+            long_context: None,
+            tiers: GeminiTiers::StandardAndPriority,
+        },
+        // Gemini 4 Carbon & Argon standard (2026-12-01+; $4 / $0.20 / $20)
+        GeminiSpec {
+            models: &[
+                "gemini-4-carbon",
+                "gemini-4-carbon-low",
+                "gemini-4-carbon-medium",
+                "gemini-4-carbon-high",
+                "gemini-4-carbon-xhigh",
+                "gemini-4-argon",
+                "gemini-4-argon-low",
+                "gemini-4-argon-medium",
+                "gemini-4-argon-high",
+                "gemini-4-argon-xhigh",
+            ],
+            effective_from: "2026-12-01T00:00:00Z",
+            effective_until: None,
+            input: "4",
+            cache_read: Some("0.2"),
+            output: "20",
+            long_context: None,
+            tiers: GeminiTiers::StandardAndPriority,
         },
         // Gemini 4 Neon ($3 in / $0.15 cached / $15 out)
         GeminiSpec {
@@ -814,10 +1496,12 @@ fn builtin_rows() -> Vec<PriceRow> {
                 "gemini-4-neon-xhigh",
             ],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "3",
-            cache_read: "0.15",
+            cache_read: Some("0.15"),
             output: "15",
             long_context: None,
+            tiers: GeminiTiers::StandardAndPriority,
         },
         // Gemini 4 Hydrogen ($1.50 in / $0.075 cached / $7.50 out)
         GeminiSpec {
@@ -829,10 +1513,12 @@ fn builtin_rows() -> Vec<PriceRow> {
                 "gemini-4-hydrogen-xhigh",
             ],
             effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
             input: "1.5",
-            cache_read: "0.075",
+            cache_read: Some("0.075"),
             output: "7.5",
             long_context: None,
+            tiers: GeminiTiers::StandardAndPriority,
         },
     ];
     for spec in gemini_specs {
@@ -933,9 +1619,9 @@ mod tests {
     #[test]
     fn staleness_is_deterministic_from_latest_request_date() {
         assert!(!is_table_stale(None));
-        assert!(!is_table_stale(Some("2026-12-07".parse().unwrap())));
-        assert!(!is_table_stale(Some("2027-03-07".parse().unwrap())));
-        assert!(is_table_stale(Some("2027-03-08".parse().unwrap())));
+        assert!(!is_table_stale(Some("2026-12-12".parse().unwrap())));
+        assert!(!is_table_stale(Some("2027-03-12".parse().unwrap())));
+        assert!(is_table_stale(Some("2027-03-13".parse().unwrap())));
     }
 
     #[test]
@@ -1180,5 +1866,408 @@ mod tests {
         totals.add(&priced).unwrap();
         assert_eq!(totals.priced_requests, 0);
         assert_eq!(totals.default_assumed_requests, 1);
+    }
+
+    #[test]
+    fn anthropic_2026_12_refresh_transitions_fast_residency_and_legacy_models() {
+        use crate::accounting::pricing::table::UnpricedReason;
+
+        let table = builtin_price_table();
+        let key = |model: &str, speed: &str, geo: &str| PriceKey {
+            provider: Name::new("anthropic"),
+            channel: Name::new("api"),
+            model: Name::new(model),
+            tier: Name::new("standard"),
+            speed: Name::new(speed),
+            geography: Name::new(geo),
+        };
+        let std_usage = TokenMeasures {
+            uncached_input: Some(1_000_000),
+            cache_read: Some(1_000_000),
+            cache_write_5m: Some(0),
+            cache_write_1h: Some(0),
+            output: Some(1_000_000),
+            ..TokenMeasures::default()
+        };
+
+        // Sonnet 5.5 cache read transition: $0.20 on 2026-10-06 -> $0.10 on 2026-10-07.
+        let before_cut: Timestamp = "2026-10-06T23:59:59Z".parse().unwrap();
+        let on_cut: Timestamp = "2026-10-07T00:00:00Z".parse().unwrap();
+        let s55_before = price_component(
+            table,
+            key("claude-sonnet-5-5", "standard", "global"),
+            Some(before_cut),
+            &std_usage,
+        )
+        .unwrap();
+        let s55_after = price_component(
+            table,
+            key("claude-sonnet-5-5", "standard", "global"),
+            Some(on_cut),
+            &std_usage,
+        )
+        .unwrap();
+        assert_eq!(s55_before.tokens.known_amount.to_string(), "12.2"); // $2 + $0.20 + $10
+        assert_eq!(s55_after.tokens.known_amount.to_string(), "12.1"); // $2 + $0.10 + $10
+        // Sonnet 5 stays at $0.20 cache read on 2026-10-07.
+        let s5 = price_component(
+            table,
+            key("claude-sonnet-5", "standard", "global"),
+            Some(on_cut),
+            &std_usage,
+        )
+        .unwrap();
+        assert_eq!(s5.tokens.known_amount.to_string(), "12.2");
+
+        // 2x fast mode on Opus 5.5, Opus 5, Opus 4.8, Fable 5.2, Mythos 5.2.
+        let nov: Timestamp = "2026-11-01T00:00:00Z".parse().unwrap();
+        for (model, expected) in [
+            ("claude-opus-5-5", "48.4"),   // 2x ($4 + $0.2 + $20)
+            ("claude-opus-5", "61"),       // 2x ($5 + $0.5 + $25)
+            ("claude-opus-4-8", "61"),     // 2x ($5 + $0.5 + $25)
+            ("claude-fable-5-2", "96.4"),  // 2x ($8 + $0.2 + $40)
+            ("claude-mythos-5-2", "96.4"), // 2x ($8 + $0.2 + $40)
+        ] {
+            let p = price_component(table, key(model, "fast", "global"), Some(nov), &std_usage)
+                .unwrap();
+            assert_eq!(p.unmatched, None, "model {model} fast");
+            assert_eq!(p.tokens.known_amount.to_string(), expected, "model {model} fast");
+        }
+
+        // Opus 4.7: flat 1M, 6x fast mode, US residency 1.1x.
+        let opus47_fast =
+            price_component(table, key("claude-opus-4-7", "fast", "global"), Some(nov), &std_usage)
+                .unwrap();
+        assert_eq!(opus47_fast.tokens.known_amount.to_string(), "183"); // 6x ($5 + $0.5 + $25)
+        let opus47_us =
+            price_component(table, key("claude-opus-4-7", "standard", "us"), Some(nov), &std_usage)
+                .unwrap();
+        assert_eq!(opus47_us.tokens.known_amount.to_string(), "33.55"); // 1.1x $30.50
+
+        // Mythos 5 & 5.1 standard rates and no fast mode.
+        let mythos5 = price_component(
+            table,
+            key("claude-mythos-5", "standard", "global"),
+            Some(nov),
+            &std_usage,
+        )
+        .unwrap();
+        assert_eq!(mythos5.tokens.known_amount.to_string(), "61"); // $10 + $1 + $50
+        let mythos51 = price_component(
+            table,
+            key("claude-mythos-5-1", "standard", "global"),
+            Some(nov),
+            &std_usage,
+        )
+        .unwrap();
+        assert_eq!(mythos51.tokens.known_amount.to_string(), "60.25"); // $10 + $0.25 + $50
+        let mythos5_fast =
+            price_component(table, key("claude-mythos-5", "fast", "global"), Some(nov), &std_usage)
+                .unwrap();
+        assert_eq!(mythos5_fast.unmatched, Some(UnpricedReason::NoMatchingRate));
+
+        // Opus 4.5 has NO fast mode and NO US residency surcharge.
+        let opus45_fast =
+            price_component(table, key("claude-opus-4-5", "fast", "global"), Some(nov), &std_usage)
+                .unwrap();
+        assert_eq!(opus45_fast.unmatched, Some(UnpricedReason::NoMatchingRate));
+        let opus45_us =
+            price_component(table, key("claude-opus-4-5", "standard", "us"), Some(nov), &std_usage)
+                .unwrap();
+        assert_eq!(opus45_us.unmatched, Some(UnpricedReason::NoMatchingRate));
+
+        // Opus 4.6 & Sonnet 4.6 historical >200K beta tier (2026-03-01) vs flat (2026-03-13).
+        let beta_date: Timestamp = "2026-03-01T00:00:00Z".parse().unwrap();
+        let flat_date: Timestamp = "2026-03-13T00:00:00Z".parse().unwrap();
+        let over_200k = TokenMeasures {
+            uncached_input: Some(250_000),
+            cache_read: Some(0),
+            cache_write_5m: Some(0),
+            cache_write_1h: Some(0),
+            output: Some(10_000),
+            ..TokenMeasures::default()
+        };
+        let o46_beta = price_component(
+            table,
+            key("claude-opus-4-6", "standard", "global"),
+            Some(beta_date),
+            &over_200k,
+        )
+        .unwrap();
+        assert_eq!(o46_beta.tokens.known_amount.to_string(), "2.875"); // 0.25*$10 + 0.01*$37.5
+        let o46_flat = price_component(
+            table,
+            key("claude-opus-4-6", "standard", "global"),
+            Some(flat_date),
+            &over_200k,
+        )
+        .unwrap();
+        assert_eq!(o46_flat.tokens.known_amount.to_string(), "1.5"); // 0.25*$5 + 0.01*$25
+        let s46_beta = price_component(
+            table,
+            key("claude-sonnet-4-6", "standard", "global"),
+            Some(beta_date),
+            &over_200k,
+        )
+        .unwrap();
+        assert_eq!(s46_beta.tokens.known_amount.to_string(), "1.725"); // 0.25*$6 + 0.01*$22.5
+        let s46_flat = price_component(
+            table,
+            key("claude-sonnet-4-6", "standard", "global"),
+            Some(flat_date),
+            &over_200k,
+        )
+        .unwrap();
+        assert_eq!(s46_flat.tokens.known_amount.to_string(), "0.9"); // 0.25*$3 + 0.01*$15
+
+        // Claude 3 Haiku ($0.25 in / $0.03 read / $0.30 5m write / $0.50 1h write / $1.25 out).
+        let haiku3_usage = TokenMeasures {
+            uncached_input: Some(1_000_000),
+            cache_read: Some(1_000_000),
+            cache_write_5m: Some(1_000_000),
+            cache_write_1h: Some(1_000_000),
+            output: Some(1_000_000),
+            ..TokenMeasures::default()
+        };
+        let haiku3 = price_component(
+            table,
+            key("claude-3-haiku-20240307", "standard", "global"),
+            Some(nov),
+            &haiku3_usage,
+        )
+        .unwrap();
+        assert_eq!(haiku3.tokens.known_amount.to_string(), "2.33"); // $0.25+$0.03+$0.30+$0.50+$1.25
+        let opus3 = price_component(
+            table,
+            key("claude-3-opus-20240229", "standard", "global"),
+            Some(nov),
+            &std_usage,
+        )
+        .unwrap();
+        assert_eq!(opus3.tokens.known_amount.to_string(), "91.5"); // $15 + $1.5 + $75
+    }
+
+    #[test]
+    fn openai_2026_12_refresh_tiers_cuts_long_context_pro_and_snapshots() {
+        use crate::accounting::pricing::table::UnpricedReason;
+
+        let table = builtin_price_table();
+        let key = |model: &str, tier: &str| PriceKey {
+            provider: Name::new("openai"),
+            channel: Name::new("api"),
+            model: Name::new(model),
+            tier: Name::new(tier),
+            speed: Name::new("standard"),
+            geography: Name::new("global"),
+        };
+        let unit = TokenMeasures {
+            uncached_input: Some(1_000_000),
+            cache_read: Some(1_000_000),
+            output: Some(1_000_000),
+            ..TokenMeasures::default()
+        };
+        let nov: Timestamp = "2026-11-01T00:00:00Z".parse().unwrap();
+
+        // Non-2x priority rates (and matching `fast` alias).
+        for (model, expected) in [
+            ("gpt-5-mini", "4.095"), // 1.8x ($0.25 + $0.025 + $2) = $0.45 + $0.045 + $3.60
+            ("o3", "18.375"),        // 1.75x ($2 + $0.5 + $8) = $3.50 + $0.875 + $14.00
+            ("o4-mini", "10.5"),     // exact $2 + $0.50 + $8
+            ("gpt-4.1", "18.375"),   // 1.75x ($2 + $0.5 + $8)
+            ("gpt-4.1-mini", "3.675"), // 1.75x ($0.4 + $0.1 + $1.6) = $0.70 + $0.175 + $2.80
+            ("gpt-4o", "23.375"),    // 1.7x ($2.5 + $1.25 + $10) = $4.25 + $2.125 + $17.00
+            ("gpt-4o-mini", "1.375"), // exact $0.25 + $0.125 + $1.00
+        ] {
+            for tier in ["priority", "fast"] {
+                let p = price_component(table, key(model, tier), Some(nov), &unit).unwrap();
+                assert_eq!(p.unmatched, None, "{model} {tier}");
+                assert_eq!(p.tokens.known_amount.to_string(), expected, "{model} {tier}");
+            }
+        }
+
+        // gpt-5-nano and gpt-5.4-nano reject priority.
+        for model in ["gpt-5-nano", "gpt-5.4-nano"] {
+            let p = price_component(table, key(model, "priority"), Some(nov), &unit).unwrap();
+            assert_eq!(p.unmatched, Some(UnpricedReason::NoMatchingRate), "{model}");
+        }
+
+        // o3 historical price cut: $10/$2.50/$40 on 2025-05-01 -> $2/$0.50/$8 on 2025-06-10.
+        let may_2025: Timestamp = "2025-05-01T00:00:00Z".parse().unwrap();
+        let jun_2025: Timestamp = "2025-06-10T00:00:00Z".parse().unwrap();
+        let o3_old = price_component(table, key("o3", "standard"), Some(may_2025), &unit).unwrap();
+        assert_eq!(o3_old.tokens.known_amount.to_string(), "52.5"); // $10 + $2.5 + $40
+        let o3_old_prio =
+            price_component(table, key("o3", "priority"), Some(may_2025), &unit).unwrap();
+        assert_eq!(o3_old_prio.unmatched, Some(UnpricedReason::NoMatchingRate));
+        let o3_new = price_component(table, key("o3", "standard"), Some(jun_2025), &unit).unwrap();
+        assert_eq!(o3_new.tokens.known_amount.to_string(), "10.5"); // $2 + $0.5 + $8
+
+        // >272K long-context bands on gpt-5.6-luna, gpt-6.1-terra, gpt-6-luna.
+        let long_usage = TokenMeasures {
+            uncached_input: Some(300_000),
+            cache_read: Some(100_000),
+            output: Some(100_000),
+            ..TokenMeasures::default()
+        };
+        for (model, expected) in [
+            ("gpt-5.6-luna", "0.304"), // 0.3*$0.4 + 0.1*$0.04 + 0.1*$1.8
+            ("gpt-6.1-terra", "1.36"), // 0.3*$2 + 0.1*$0.1 + 0.1*$7.5
+            ("gpt-6-luna", "0.137"),   // 0.3*$0.2 + 0.1*$0.02 + 0.1*$0.75
+        ] {
+            let p = price_component(table, key(model, "standard"), Some(nov), &long_usage).unwrap();
+            assert_eq!(p.tokens.known_amount.to_string(), expected, "{model}");
+        }
+
+        // Batch tier (0.5x) and BatchOnly rejecting flex.
+        let batch_41 = price_component(table, key("gpt-4.1", "batch"), Some(nov), &unit).unwrap();
+        assert_eq!(batch_41.tokens.known_amount.to_string(), "5.25"); // 0.5x ($2 + $0.5 + $8)
+        let flex_41 = price_component(table, key("gpt-4.1", "flex"), Some(nov), &unit).unwrap();
+        assert_eq!(flex_41.unmatched, Some(UnpricedReason::NoMatchingRate));
+
+        // gpt-5.4-mini and gpt-5.4-pro (no cache_read rate: Some(0) prices cleanly, >0 is unpriced).
+        let mini54 =
+            price_component(table, key("gpt-5.4-mini", "standard"), Some(nov), &unit).unwrap();
+        assert_eq!(mini54.tokens.known_amount.to_string(), "5.325"); // $0.75 + $0.075 + $4.50
+        let pro_zero_cache = TokenMeasures {
+            uncached_input: Some(100_000),
+            cache_read: Some(0),
+            output: Some(10_000),
+            ..TokenMeasures::default()
+        };
+        let pro54 =
+            price_component(table, key("gpt-5.4-pro", "standard"), Some(nov), &pro_zero_cache)
+                .unwrap();
+        assert_eq!(pro54.unmatched, None);
+        assert_eq!(pro54.tokens.known_amount.to_string(), "4.8"); // $3 + $1.8
+        assert_eq!(pro54.tokens.unpriced_tokens, 0);
+        assert!(pro54.tokens.unknown_usage.is_empty());
+        let pro_nonzero_cache = TokenMeasures {
+            uncached_input: Some(100_000),
+            cache_read: Some(500),
+            output: Some(10_000),
+            ..TokenMeasures::default()
+        };
+        let pro54_cached =
+            price_component(table, key("gpt-5.4-pro", "standard"), Some(nov), &pro_nonzero_cache)
+                .unwrap();
+        assert_eq!(pro54_cached.tokens.unpriced_tokens, 500);
+
+        // Dated snapshot alias.
+        let sol62 = price_component(
+            table,
+            key("gpt-6.2-sol-2026-11-17", "standard"),
+            Some(nov),
+            &TokenMeasures {
+                uncached_input: Some(100_000),
+                cache_read: Some(100_000),
+                output: Some(10_000),
+                ..TokenMeasures::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sol62.tokens.known_amount.to_string(), "0.31"); // $0.2 + $0.01 + $0.1
+    }
+
+    #[test]
+    fn gemini_2026_12_refresh_transitions_tiers_and_2_0_models() {
+        use crate::accounting::pricing::table::UnpricedReason;
+
+        let table = builtin_price_table();
+        let key = |model: &str, tier: &str| PriceKey {
+            provider: Name::new("google"),
+            channel: Name::new("api"),
+            model: Name::new(model),
+            tier: Name::new(tier),
+            speed: Name::new("standard"),
+            geography: Name::new("global"),
+        };
+        let unit = TokenMeasures {
+            uncached_input: Some(1_000_000),
+            cache_read: Some(1_000_000),
+            output: Some(1_000_000),
+            ..TokenMeasures::default()
+        };
+
+        // Gemini 4 Carbon & Argon intro-to-std transition on 2026-12-01.
+        let nov30: Timestamp = "2026-11-30T23:59:59Z".parse().unwrap();
+        let dec01: Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+        for model in ["gemini-4-carbon", "gemini-4-argon-high"] {
+            let intro = price_component(table, key(model, "standard"), Some(nov30), &unit).unwrap();
+            assert_eq!(intro.tokens.known_amount.to_string(), "12.1", "{model} intro");
+            let std = price_component(table, key(model, "standard"), Some(dec01), &unit).unwrap();
+            assert_eq!(std.tokens.known_amount.to_string(), "24.2", "{model} std");
+            // StandardAndPriority supports priority (1.8x) but not flex/batch.
+            let prio = price_component(table, key(model, "priority"), Some(dec01), &unit).unwrap();
+            assert_eq!(prio.tokens.known_amount.to_string(), "43.56", "{model} prio");
+            let flex = price_component(table, key(model, "flex"), Some(dec01), &unit).unwrap();
+            assert_eq!(flex.unmatched, Some(UnpricedReason::NoMatchingRate), "{model} flex");
+        }
+
+        // Gemini 3.8 Flash intro-to-std transition on 2027-01-01 + priority/flex/batch tiers.
+        let dec31: Timestamp = "2026-12-31T23:59:59Z".parse().unwrap();
+        let jan01: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
+        let f38_intro =
+            price_component(table, key("gemini-3.8-flash", "standard"), Some(dec31), &unit)
+                .unwrap();
+        assert_eq!(f38_intro.tokens.known_amount.to_string(), "4.575"); // $0.75 + $0.075 + $3.75
+        let f38_std =
+            price_component(table, key("gemini-3.8-flash", "standard"), Some(jan01), &unit)
+                .unwrap();
+        assert_eq!(f38_std.tokens.known_amount.to_string(), "9.15"); // $1.50 + $0.15 + $7.50
+        let f38_prio =
+            price_component(table, key("gemini-3.8-flash", "priority"), Some(jan01), &unit)
+                .unwrap();
+        assert_eq!(f38_prio.tokens.known_amount.to_string(), "16.47"); // 1.8x $9.15
+        for tier in ["flex", "batch"] {
+            let p =
+                price_component(table, key("gemini-3.8-flash", tier), Some(jan01), &unit).unwrap();
+            assert_eq!(p.tokens.known_amount.to_string(), "4.575", "3.8-flash {tier}");
+        }
+
+        // Gemini 3.5 Flash Lite, 3.1 Flash Lite, 3.1 Pro customtools.
+        let f35_lite =
+            price_component(table, key("gemini-3.5-flash-lite", "standard"), Some(dec01), &unit)
+                .unwrap();
+        assert_eq!(f35_lite.tokens.known_amount.to_string(), "2.83"); // $0.30 + $0.03 + $2.50
+        let f31_lite =
+            price_component(table, key("gemini-3.1-flash-lite", "standard"), Some(dec01), &unit)
+                .unwrap();
+        assert_eq!(f31_lite.tokens.known_amount.to_string(), "1.775"); // $0.25 + $0.025 + $1.50
+        let p31_ct = price_component(
+            table,
+            key("gemini-3.1-pro-preview-customtools", "standard"),
+            Some(dec01),
+            &TokenMeasures {
+                uncached_input: Some(100_000),
+                cache_read: Some(0),
+                output: Some(10_000),
+                ..TokenMeasures::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p31_ct.tokens.known_amount.to_string(), "0.32"); // $0.20 + $0.12
+
+        // Gemini 2.0 Flash 75% cache discount ($0.025) & Gemini 2.0 Flash Lite (no caching).
+        let f20 = price_component(table, key("gemini-2.0-flash", "standard"), Some(dec01), &unit)
+            .unwrap();
+        assert_eq!(f20.tokens.known_amount.to_string(), "0.525"); // $0.10 + $0.025 + $0.40
+        let f20_lite_zero = price_component(
+            table,
+            key("gemini-2.0-flash-lite", "standard"),
+            Some(dec01),
+            &TokenMeasures {
+                uncached_input: Some(1_000_000),
+                cache_read: Some(0),
+                output: Some(1_000_000),
+                ..TokenMeasures::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(f20_lite_zero.tokens.known_amount.to_string(), "0.375"); // $0.075 + $0.30
+        assert_eq!(f20_lite_zero.tokens.unpriced_tokens, 0);
+        let f20_lite_cached =
+            price_component(table, key("gemini-2.0-flash-lite", "standard"), Some(dec01), &unit)
+                .unwrap();
+        assert_eq!(f20_lite_cached.tokens.unpriced_tokens, 1_000_000);
     }
 }

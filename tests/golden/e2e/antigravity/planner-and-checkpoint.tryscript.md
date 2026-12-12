@@ -37,7 +37,7 @@ Averages       9,825 tok/req  $0.0093+/day  $0.98/M tok
 
 COST (list-price estimate)
 Estimate  $0.0093+
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  1 priced (1 default-assumed)  0 partial  1 unpriced  (9,500 / 19.7K tokens, 48.3%)
 Unpriced  missing-model x1
 
@@ -115,7 +115,7 @@ $ urollup report --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-07",
+    "reviewed": "2026-12-12",
     "stale": false,
     "known_amounts": {
       "USD": "0.0093"
@@ -356,7 +356,7 @@ TOTAL              2     1,700       17.2K            -     750  19.7K  $0.0093+
 
 COST (list-price estimate)
 Estimate  $0.0093+
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  1 priced (1 default-assumed)  0 partial  1 unpriced  (9,500 / 19.7K tokens, 48.3%)
 Unpriced  missing-model x1
 
@@ -394,7 +394,7 @@ $ urollup daily --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-07",
+    "reviewed": "2026-12-12",
     "stale": false,
     "known_amounts": {
       "USD": "0.0093"
@@ -454,7 +454,7 @@ TOTAL (1)                                                                       
 
 COST (list-price estimate)
 Estimate  $0.0093+
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  1 priced (1 default-assumed)  0 partial  1 unpriced  (9,500 / 19.7K tokens, 48.3%)
 Unpriced  missing-model x1
 
@@ -492,7 +492,7 @@ $ urollup sessions --all --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-07",
+    "reviewed": "2026-12-12",
     "stale": false,
     "known_amounts": {
       "USD": "0.0093"
@@ -567,7 +567,7 @@ TOTAL (1)                                                                       
 
 COST (list-price estimate)
 Estimate  $0.0093+
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  1 priced (1 default-assumed)  0 partial  1 unpriced  (9,500 / 19.7K tokens, 48.3%)
 Unpriced  missing-model x1
 
@@ -605,7 +605,7 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
   },
   "pricing": {
     "table": "urollup-2026.12",
-    "reviewed": "2026-12-07",
+    "reviewed": "2026-12-12",
     "stale": false,
     "known_amounts": {
       "USD": "0.0093"

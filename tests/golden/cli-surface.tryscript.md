@@ -88,7 +88,7 @@ No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check 
 
 COST (list-price estimate)
 Estimate  -
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  0 priced  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
 
 COVERAGE
@@ -109,7 +109,7 @@ No Claude Code, Codex, or Antigravity logs found (pass --source <PATH> or check 
 
 COST (list-price estimate)
 Estimate  -
-Table     urollup-2026.12 (reviewed 2026-12-07)
+Table     urollup-2026.12 (reviewed 2026-12-12)
 Coverage  0 priced  0 partial  0 unpriced  (0 priced / 0 unpriced tokens)
 
 COVERAGE
