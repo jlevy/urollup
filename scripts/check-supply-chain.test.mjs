@@ -328,6 +328,20 @@ test("a second npx line escaping the pin is caught", () => {
     `npx --yes "get-tbd@$configured_fallback_version" && npx --yes some-other-tool\n`,
     `npx --yes some-other-tool "get-tbd@$configured_fallback_version"\n`,
     `npx --yes -p some-other-tool "get-tbd@$configured_fallback_version"\n`,
+    `npx --yes -p=some-other-tool "get-tbd@$configured_fallback_version"\n`,
+    `npx --yes "get-tbd@$configured_fallback_version" --package=some-other-tool\n`,
+    `npx --yes "get-tbd@$configured_fallback_version" -p some-other-tool\n`,
+    `npx --yes --registry=https://evil.invalid "get-tbd@$configured_fallback_version" hook\n`,
+    `npx --yes --userconfig=/tmp/evil.npmrc "get-tbd@$configured_fallback_version" hook\n`,
+    `npx --yes --ignore-scripts=false "get-tbd@$configured_fallback_version" hook\n`,
+    `npx --yes -c "some-other-tool" "get-tbd@$configured_fallback_version"\n`,
+    `${validBase}echo "\n"; npx --yes some-other-tool\n`,
+    `${validBase}x="$( (true); npx --yes some-other-tool )"\n`,
+    `${validBase}FOO="bar" "npx" --yes some-other-tool\n`,
+    `${validBase}env -u FOO "npx" --yes some-other-tool\n`,
+    `${validBase}"exec" "npx" --yes some-other-tool\n`,
+    `${validBase}{ "npx" --yes some-other-tool; }\n`,
+    `${validBase}xargs "npx" --yes some-other-tool\n`,
     `${validBase}xargs npx --yes some-other-tool\n`,
   ];
   for (const script of bypasses) {
@@ -339,6 +353,7 @@ test("a second npx line escaping the pin is caught", () => {
   }
   const allowed = [
     'if output=$(npx --yes --before="$cutoff" --ignore-scripts "get-tbd@$configured_fallback_version" hook); then :; fi\n',
+    'FOO="1" npx --yes "get-tbd@$configured_fallback_version" hook --format=antigravity\n',
     'if ! command -v npx &> /dev/null; then echo "npx is unavailable"; fi\nnpx --yes "get-tbd@$configured_fallback_version" closing\n',
     '# Fallback requires npx.\ntbd_json_noop "Local tbd lacks hook and npx is unavailable; install get-tbd@$configured_fallback_version"\nif output=$(npx --yes "get-tbd@$configured_fallback_version" hook); then :; fi\n',
   ];

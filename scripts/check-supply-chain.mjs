@@ -635,21 +635,35 @@ const SHELL_COMMAND_PREFIXES = new Set([
   "command",
 ]);
 
-/** npx flags that consume the following word when written without `=`. */
-const NPX_OPTIONS_WITH_ARGUMENT = new Set([
+/** Safe boolean npx flags permitted before the pinned package. */
+const NPX_SAFE_BOOLEAN_FLAGS = new Set([
+  "--yes",
+  "-y",
+  "--ignore-scripts",
+  "--no-install",
+  "--prefer-offline",
+  "--offline",
+]);
+
+/** Safe value-taking npx flags permitted before the pinned package. */
+const NPX_SAFE_VALUE_FLAGS = new Set(["--before", "--cache", "--prefix"]);
+
+/** Dangerous npx flags forbidden anywhere before `--`, even after the package name. */
+const NPX_FORBIDDEN_POST_POSITIONAL_FLAGS = new Set([
+  "-p",
+  "--package",
+  "--registry",
+  "--userconfig",
+  "--ignore-scripts=false",
   "-c",
   "--call",
-  "--cache",
-  "--prefix",
-  "--before",
-  "--userconfig",
 ]);
 
 /**
- * Split a shell script into command token lists while respecting single/double quotes,
- * backslash escapes, unquoted `#` comments, shell separators (`&&`, `||`, `;`, `|`, `&`,
- * `(`, `)`), and command substitutions (`$(` and backticks, including inside double
- * quotes where bash expands them).
+ * Split a shell script into command token lists while respecting single/double quotes
+ * (including across newlines), backslash escapes, unquoted `#` comments, shell
+ * separators (`&&`, `||`, `;`, `|`, `&`, `(`, `)`, `{`, `}`), and command substitutions
+ * (`$(` and backticks, including inside double quotes where bash expands them).
  */
 function shellScriptCommands(text) {
   const commands = [];
@@ -674,12 +688,13 @@ function shellScriptCommands(text) {
     }
   };
 
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let backtickInDouble = false;
+  const parenStack = [];
+
   for (const line of logicalLines(text)) {
-    let inSingle = false;
-    let inDouble = false;
-    let escaped = false;
-    let backtickInDouble = false;
-    const parenStack = [];
     for (let index = 0; index < line.length; index += 1) {
       const ch = line[index];
       if (escaped) {
@@ -753,6 +768,11 @@ function shellScriptCommands(text) {
         index += 1;
         continue;
       }
+      if (ch === "(") {
+        flushCommand();
+        parenStack.push(false);
+        continue;
+      }
       if (ch === ")") {
         flushCommand();
         if (parenStack.length > 0) {
@@ -768,7 +788,11 @@ function shellScriptCommands(text) {
         }
         continue;
       }
-      if (ch === ";" || ch === "|" || ch === "&" || ch === "(") {
+      if (ch === ";" || ch === "|" || ch === "&") {
+        flushCommand();
+        continue;
+      }
+      if ((ch === "{" || ch === "}") && !tokenStarted) {
         flushCommand();
         continue;
       }
@@ -779,8 +803,14 @@ function shellScriptCommands(text) {
       currentToken += ch;
       tokenStarted = true;
     }
-    flushCommand();
+    if (inSingle || inDouble) {
+      currentToken += "\n";
+      tokenStarted = true;
+    } else {
+      flushCommand();
+    }
   }
+  flushCommand();
   return commands;
 }
 
@@ -813,13 +843,24 @@ function isReviewedNpxInvocation(args, pinned, indirectExact) {
   const matchesPin = (value) => value === pinned || (indirectExact !== null && indirectExact.test(value));
   const packages = [];
   let firstPositional = null;
+  let pastPositional = false;
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index].text;
     if (word === "--") {
-      if (index + 1 < args.length) {
+      if (!pastPositional && index + 1 < args.length) {
         firstPositional = args[index + 1].text;
       }
       break;
+    }
+    if (pastPositional) {
+      const flagName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
+      if (
+        NPX_FORBIDDEN_POST_POSITIONAL_FLAGS.has(word) ||
+        NPX_FORBIDDEN_POST_POSITIONAL_FLAGS.has(flagName)
+      ) {
+        return false;
+      }
+      continue;
     }
     if (word === "-p" || word === "--package") {
       const value = args[index + 1]?.text ?? "";
@@ -827,19 +868,33 @@ function isReviewedNpxInvocation(args, pinned, indirectExact) {
       index += 1;
       continue;
     }
+    if (word.startsWith("-p=")) {
+      packages.push(word.slice("-p=".length));
+      continue;
+    }
     if (word.startsWith("--package=")) {
       packages.push(word.slice("--package=".length));
       continue;
     }
-    if (NPX_OPTIONS_WITH_ARGUMENT.has(word)) {
+    if (NPX_SAFE_BOOLEAN_FLAGS.has(word)) {
+      continue;
+    }
+    if (NPX_SAFE_VALUE_FLAGS.has(word)) {
+      if (index + 1 >= args.length) {
+        return false;
+      }
       index += 1;
       continue;
     }
-    if (word.startsWith("-")) {
+    const equalsAt = word.indexOf("=");
+    if (equalsAt > 0 && NPX_SAFE_VALUE_FLAGS.has(word.slice(0, equalsAt))) {
       continue;
     }
+    if (word.startsWith("-")) {
+      return false;
+    }
     firstPositional = word;
-    break;
+    pastPositional = true;
   }
   if (packages.length > 0) {
     return packages.every(matchesPin);
@@ -907,10 +962,9 @@ export function validateBootstrapPin(filePath, text, item, versionSourceText = n
     while (execIndex < command.length) {
       const token = command[execIndex];
       if (
-        !token.quoted &&
-        (SHELL_COMMAND_PREFIXES.has(token.text) ||
-          /^[A-Za-z_][A-Za-z0-9_]*=/.test(token.text) ||
-          (execIndex > 0 && token.text.startsWith("-")))
+        SHELL_COMMAND_PREFIXES.has(token.text) ||
+        /^[A-Za-z_][A-Za-z0-9_]*=/.test(token.text) ||
+        (execIndex > 0 && token.text.startsWith("-"))
       ) {
         execIndex += 1;
         continue;
@@ -924,7 +978,7 @@ export function validateBootstrapPin(filePath, text, item, versionSourceText = n
       }
       continue;
     }
-    const strayNpx = command.find((token) => !token.quoted && token.text.split("/").pop() === "npx");
+    const strayNpx = command.find((token) => token.text.split("/").pop() === "npx");
     if (strayNpx) {
       fail(`${filePath} contains an unreviewed npx execution: ${command.map((token) => token.text).join(" ")}`);
     }
