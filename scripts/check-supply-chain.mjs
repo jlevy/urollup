@@ -616,6 +616,237 @@ export function validateDownloadScripts(files, inventoriedFiles) {
   }
 }
 
+/** Directories scanned for shell scripts that download or execute external packages. */
+export const BOOTSTRAP_SCRIPT_DIRS = [".agents", ".claude", ".codex", "scripts"];
+
+/** Shell control keywords and command wrappers that may precede an executable name. */
+const SHELL_COMMAND_PREFIXES = new Set([
+  "if",
+  "then",
+  "elif",
+  "else",
+  "do",
+  "!",
+  "time",
+  "exec",
+  "env",
+  "sudo",
+  "nohup",
+  "command",
+]);
+
+/** npx flags that consume the following word when written without `=`. */
+const NPX_OPTIONS_WITH_ARGUMENT = new Set([
+  "-c",
+  "--call",
+  "--cache",
+  "--prefix",
+  "--before",
+  "--userconfig",
+]);
+
+/**
+ * Split a shell script into command token lists while respecting single/double quotes,
+ * backslash escapes, unquoted `#` comments, shell separators (`&&`, `||`, `;`, `|`, `&`,
+ * `(`, `)`), and command substitutions (`$(` and backticks, including inside double
+ * quotes where bash expands them).
+ */
+function shellScriptCommands(text) {
+  const commands = [];
+  let currentCommand = [];
+  let currentToken = "";
+  let tokenStarted = false;
+  let tokenQuoted = false;
+
+  const flushToken = () => {
+    if (tokenStarted) {
+      currentCommand.push({ text: currentToken, quoted: tokenQuoted });
+      currentToken = "";
+      tokenStarted = false;
+      tokenQuoted = false;
+    }
+  };
+  const flushCommand = () => {
+    flushToken();
+    if (currentCommand.length > 0) {
+      commands.push(currentCommand);
+      currentCommand = [];
+    }
+  };
+
+  for (const line of logicalLines(text)) {
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    let backtickInDouble = false;
+    const parenStack = [];
+    for (let index = 0; index < line.length; index += 1) {
+      const ch = line[index];
+      if (escaped) {
+        currentToken += ch;
+        tokenStarted = true;
+        escaped = false;
+        continue;
+      }
+      if (inSingle) {
+        if (ch === "'") {
+          inSingle = false;
+        } else {
+          currentToken += ch;
+          tokenStarted = true;
+        }
+        continue;
+      }
+      if (inDouble) {
+        if (ch === "\\") {
+          escaped = true;
+          continue;
+        }
+        if (ch === '"') {
+          inDouble = false;
+          continue;
+        }
+        if (ch === "$" && line[index + 1] === "(") {
+          flushCommand();
+          parenStack.push(true);
+          inDouble = false;
+          index += 1;
+          continue;
+        }
+        if (ch === "`") {
+          flushCommand();
+          backtickInDouble = true;
+          inDouble = false;
+          continue;
+        }
+        currentToken += ch;
+        tokenStarted = true;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        tokenStarted = true;
+        tokenQuoted = true;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        tokenStarted = true;
+        tokenQuoted = true;
+        continue;
+      }
+      if (ch === "#" && !tokenStarted) {
+        break;
+      }
+      if (ch === "$" && line[index + 1] === "(") {
+        flushCommand();
+        parenStack.push(false);
+        index += 1;
+        continue;
+      }
+      if ((ch === "&" && line[index + 1] === "&") || (ch === "|" && line[index + 1] === "|")) {
+        flushCommand();
+        index += 1;
+        continue;
+      }
+      if (ch === ")") {
+        flushCommand();
+        if (parenStack.length > 0) {
+          inDouble = parenStack.pop();
+        }
+        continue;
+      }
+      if (ch === "`") {
+        flushCommand();
+        if (backtickInDouble) {
+          inDouble = true;
+          backtickInDouble = false;
+        }
+        continue;
+      }
+      if (ch === ";" || ch === "|" || ch === "&" || ch === "(") {
+        flushCommand();
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        flushToken();
+        continue;
+      }
+      currentToken += ch;
+      tokenStarted = true;
+    }
+    flushCommand();
+  }
+  return commands;
+}
+
+/** True when `command` is a `command -v`/`-V` existence probe rather than an execution. */
+function isCommandLookup(command) {
+  let index = 0;
+  while (index < command.length && ["if", "then", "elif", "else", "do", "!"].includes(command[index].text)) {
+    index += 1;
+  }
+  if (index >= command.length || command[index].quoted || command[index].text !== "command") {
+    return false;
+  }
+  for (let flag = index + 1; flag < command.length; flag += 1) {
+    const word = command[flag].text;
+    if (word === "--") {
+      return false;
+    }
+    if (!word.startsWith("-")) {
+      return false;
+    }
+    if (/^-[A-Za-z]*[vV][A-Za-z]*$/.test(word)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Validate one parsed `npx` argument list against the reviewed bootstrap pin. */
+function isReviewedNpxInvocation(args, pinned, indirectExact) {
+  const matchesPin = (value) => value === pinned || (indirectExact !== null && indirectExact.test(value));
+  const packages = [];
+  let firstPositional = null;
+  for (let index = 0; index < args.length; index += 1) {
+    const word = args[index].text;
+    if (word === "--") {
+      if (index + 1 < args.length) {
+        firstPositional = args[index + 1].text;
+      }
+      break;
+    }
+    if (word === "-p" || word === "--package") {
+      const value = args[index + 1]?.text ?? "";
+      packages.push(value);
+      index += 1;
+      continue;
+    }
+    if (word.startsWith("--package=")) {
+      packages.push(word.slice("--package=".length));
+      continue;
+    }
+    if (NPX_OPTIONS_WITH_ARGUMENT.has(word)) {
+      index += 1;
+      continue;
+    }
+    if (word.startsWith("-")) {
+      continue;
+    }
+    firstPositional = word;
+    break;
+  }
+  if (packages.length > 0) {
+    return packages.every(matchesPin);
+  }
+  return firstPositional !== null && matchesPin(firstPositional);
+}
+
 /**
  * Verify one file pins `item` to its reviewed bootstrap version.
  *
@@ -626,9 +857,10 @@ export function validateDownloadScripts(files, inventoriedFiles) {
  * instead of being copied into four shell scripts that could drift apart.
  *
  * Indirection is therefore allowed only in the single shape the policy names, and only
- * after this function has confirmed the named source declares the pinned version. An
- * `npx` line that resolves through anything else, and `@latest` anywhere in the file,
- * still fail closed.
+ * after this function has confirmed the named source declares the pinned version. Every
+ * `npx` command segment (including command substitutions, subshells, pipelines, env
+ * prefixes, and wrappers) must resolve through that reviewed pin, and `@latest` anywhere
+ * in the file still fails closed.
  */
 export function validateBootstrapPin(filePath, text, item, versionSourceText = null) {
   const pinned = `${item.name}@${item.version}`;
@@ -642,6 +874,7 @@ export function validateBootstrapPin(filePath, text, item, versionSourceText = n
   // repository and matches the policy, not that it appears in this particular file.
   const source = item.versionSource;
   let indirect = null;
+  let indirectExact = null;
   if (source) {
     if (versionSourceText === null) {
       fail(`${filePath} declares a version source ${source.file} that could not be read`);
@@ -655,7 +888,9 @@ export function validateBootstrapPin(filePath, text, item, versionSourceText = n
         `${source.file} declares ${source.key} ${declared[1]}, but the bootstrap pin is ${pinned}`,
       );
     }
-    indirect = new RegExp(`${escapeRegExp(item.name)}@\\$\\{?${escapeRegExp(source.variable)}\\}?`);
+    const pattern = `${escapeRegExp(item.name)}@\\$\\{?${escapeRegExp(source.variable)}\\}?`;
+    indirect = new RegExp(pattern);
+    indirectExact = new RegExp(`^${pattern}$`);
   }
 
   const hasLiteral = text.includes(pinned);
@@ -664,11 +899,34 @@ export function validateBootstrapPin(filePath, text, item, versionSourceText = n
     fail(`${filePath} must use only the exact bootstrap ${pinned}`);
   }
 
-  for (const line of text.split("\n").filter((candidate) => /(?:^\s*|\$\(\s*)npx\s/.test(candidate))) {
-    const literalLine = line.includes(pinned);
-    const indirectLine = indirect !== null && indirect.test(line);
-    if (!literalLine && !indirectLine) {
-      fail(`${filePath} contains an unreviewed npx execution: ${line.trim()}`);
+  for (const command of shellScriptCommands(text)) {
+    if (isCommandLookup(command)) {
+      continue;
+    }
+    let execIndex = 0;
+    while (execIndex < command.length) {
+      const token = command[execIndex];
+      if (
+        !token.quoted &&
+        (SHELL_COMMAND_PREFIXES.has(token.text) ||
+          /^[A-Za-z_][A-Za-z0-9_]*=/.test(token.text) ||
+          (execIndex > 0 && token.text.startsWith("-")))
+      ) {
+        execIndex += 1;
+        continue;
+      }
+      break;
+    }
+    const executable = command[execIndex];
+    if (executable && executable.text.split("/").pop() === "npx") {
+      if (!isReviewedNpxInvocation(command.slice(execIndex + 1), pinned, indirectExact)) {
+        fail(`${filePath} contains an unreviewed npx execution: ${command.map((token) => token.text).join(" ")}`);
+      }
+      continue;
+    }
+    const strayNpx = command.find((token) => !token.quoted && token.text.split("/").pop() === "npx");
+    if (strayNpx) {
+      fail(`${filePath} contains an unreviewed npx execution: ${command.map((token) => token.text).join(" ")}`);
     }
   }
 }
@@ -873,7 +1131,7 @@ async function verifyBootstrap(policy, root, context) {
     [...policy.bootstrap.npm, ...policy.bootstrap.githubReleases].flatMap((item) => item.files),
   );
   const shellFiles = (
-    await Promise.all([".agents", ".claude", ".codex", "scripts"].map((directory) => shellFilesUnder(root, directory)))
+    await Promise.all(BOOTSTRAP_SCRIPT_DIRS.map((directory) => shellFilesUnder(root, directory)))
   ).flat();
   validateDownloadScripts(shellFiles, inventoriedFiles);
 

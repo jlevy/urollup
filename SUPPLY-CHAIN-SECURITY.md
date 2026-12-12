@@ -357,6 +357,13 @@ bootstrap inventory.
 | --- | --- | --- | --- |
 | get-tbd (repo setup and fallback) | 0.14.0 | 2026-12-09 | First-party; `tbd setup --auto` upgraded repo surfaces to 0.14.0 and raised `tbd_fallback_version` to 0.14.0 (required by `tbd hook` fallback launchers) |
 
+Because `get-tbd` `0.14.0` was published on `2026-12-09`, machines without a local
+`tbd 0.14.0` binary will see the hook launchers’ `npx --before=<14d>` cool-off reject
+the fallback until `2026-12-23` (Antigravity hooks emit a safe `{}` no-op and
+Claude/Codex hooks report the cool-off message).
+Machines with `tbd 0.14.0` installed locally use the local-first path and do not invoke
+`npx`.
+
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.
 -->

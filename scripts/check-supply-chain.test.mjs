@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  BOOTSTRAP_SCRIPT_DIRS,
   assertAged,
   assertNoExpiredExceptions,
   assertEqualProvenance,
@@ -126,6 +127,10 @@ test("GitHub provenance prefers explicit tokens and supports local gh credential
   assert.equal(selectGithubToken({ GH_TOKEN: " gh-token " }, "local-token"), "gh-token");
   assert.equal(selectGithubToken({}, " local-token\n"), "local-token");
   assert.equal(selectGithubToken({}, ""), undefined);
+});
+
+test("bootstrap script scan covers every agent and repository script directory", () => {
+  assert.deepEqual(BOOTSTRAP_SCRIPT_DIRS, [".agents", ".claude", ".codex", "scripts"]);
 });
 
 test("every shell downloader is explicitly inventoried", () => {
@@ -306,18 +311,40 @@ test("@latest is rejected even beside a correct pin", () => {
 });
 
 test("a second npx line escaping the pin is caught", () => {
-  const hook = 'npx --yes "get-tbd@$configured_fallback_version" closing\nnpx --yes some-other-tool run\n';
-  assert.throws(
-    () => validateBootstrapPin("hook.sh", hook, PIN, CONFIG),
-    /unreviewed npx execution/,
-  );
-  const subshellHook = 'if output=$(npx --yes "get-tbd@$configured_fallback_version" hook); then :; fi\n';
-  assert.doesNotThrow(() => validateBootstrapPin("hook.sh", subshellHook, PIN, CONFIG));
-  const badSubshellHook = 'if output=$(npx --yes "get-tbd@$configured_fallback_version" hook); then :; fi\nif bad=$(npx --yes some-other-tool run); then :; fi\n';
-  assert.throws(
-    () => validateBootstrapPin("hook.sh", badSubshellHook, PIN, CONFIG),
-    /unreviewed npx execution/,
-  );
+  const validBase = 'npx --yes "get-tbd@$configured_fallback_version" closing\n';
+  const bypasses = [
+    `${validBase}npx --yes some-other-tool run\n`,
+    `if output=$(npx --yes "get-tbd@$configured_fallback_version" hook); then :; fi\nif bad=$(npx --yes some-other-tool run); then :; fi\n`,
+    `${validBase}out=\`npx --yes some-other-tool\`\n`,
+    `${validBase}true && npx --yes some-other-tool\n`,
+    `${validBase}echo hi | npx --yes some-other-tool\n`,
+    `${validBase}true; npx --yes some-other-tool\n`,
+    `${validBase}(npx --yes some-other-tool)\n`,
+    `${validBase}FOO=1 npx --yes some-other-tool\n`,
+    `${validBase}exec npx --yes some-other-tool\n`,
+    `${validBase}/usr/local/bin/npx --yes some-other-tool\n`,
+    `${validBase}echo "$(npx --yes some-other-tool)"\n`,
+    `${validBase}npx --yes some-other-tool # get-tbd@0.7.1\n`,
+    `npx --yes "get-tbd@$configured_fallback_version" && npx --yes some-other-tool\n`,
+    `npx --yes some-other-tool "get-tbd@$configured_fallback_version"\n`,
+    `npx --yes -p some-other-tool "get-tbd@$configured_fallback_version"\n`,
+    `${validBase}xargs npx --yes some-other-tool\n`,
+  ];
+  for (const script of bypasses) {
+    assert.throws(
+      () => validateBootstrapPin("hook.sh", script, PIN, CONFIG),
+      /unreviewed npx execution/,
+      script,
+    );
+  }
+  const allowed = [
+    'if output=$(npx --yes --before="$cutoff" --ignore-scripts "get-tbd@$configured_fallback_version" hook); then :; fi\n',
+    'if ! command -v npx &> /dev/null; then echo "npx is unavailable"; fi\nnpx --yes "get-tbd@$configured_fallback_version" closing\n',
+    '# Fallback requires npx.\ntbd_json_noop "Local tbd lacks hook and npx is unavailable; install get-tbd@$configured_fallback_version"\nif output=$(npx --yes "get-tbd@$configured_fallback_version" hook); then :; fi\n',
+  ];
+  for (const script of allowed) {
+    assert.doesNotThrow(() => validateBootstrapPin("hook.sh", script, PIN, CONFIG), script);
+  }
 });
 
 const FIRST_PARTY = [
