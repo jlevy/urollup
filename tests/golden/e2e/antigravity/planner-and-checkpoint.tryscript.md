@@ -52,33 +52,33 @@ REQUEST SIZES (inclusive input tokens)
 Count 2  p50 9,200  p90 9,700  p99 9,700  max 9,700
 
 AGENT BREAKDOWN
-VALUE        REQUESTS  INPUT  OUTPUT  TOTAL      COST
------------  --------  -----  ------  -----  --------
+VALUE        REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-----------  --------  -----  ------  -----  -------
 antigravity         2  18.9K     750  19.7K  $0.0093+
------------  --------  -----  ------  -----  --------
+-----------  --------  -----  ------  -----  -------
 TOTAL               2  18.9K     750  19.7K  $0.0093+
 
 MODEL BREAKDOWN
-VALUE               REQUESTS  INPUT  OUTPUT  TOTAL      COST
-------------------  --------  -----  ------  -----  --------
-unknown                    1  9,700     450  10.2K         -
-gemini-4-neon-high         1  9,200     300  9,500   $0.0093
-------------------  --------  -----  ------  -----  --------
+VALUE               REQUESTS  INPUT  OUTPUT  TOTAL     COST
+------------------  --------  -----  ------  -----  -------
+unknown                    1  9,700     450  10.2K        -
+gemini-4-neon-high         1  9,200     300  9,500  $0.0093
+------------------  --------  -----  ------  -----  -------
 TOTAL                      2  18.9K     750  19.7K  $0.0093+
 
 PROJECT BREAKDOWN
-VALUE    REQUESTS  INPUT  OUTPUT  TOTAL      COST
--------  --------  -----  ------  -----  --------
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-------  --------  -----  ------  -----  -------
 unknown         2  18.9K     750  19.7K  $0.0093+
--------  --------  -----  ------  -----  --------
+-------  --------  -----  ------  -----  -------
 TOTAL           2  18.9K     750  19.7K  $0.0093+
 
 EFFORT BREAKDOWN
-VALUE    REQUESTS  INPUT  OUTPUT  TOTAL      COST
--------  --------  -----  ------  -----  --------
-unknown         1  9,700     450  10.2K         -
-high            1  9,200     300  9,500   $0.0093
--------  --------  -----  ------  -----  --------
+VALUE    REQUESTS  INPUT  OUTPUT  TOTAL     COST
+-------  --------  -----  ------  -----  -------
+unknown         1  9,700     450  10.2K        -
+high            1  9,200     300  9,500  $0.0093
+-------  --------  -----  ------  -----  -------
 TOTAL           2  18.9K     750  19.7K  $0.0093+
 ? 0
 ```
@@ -348,10 +348,10 @@ $ urollup daily --all --timezone UTC
 urollup daily
 Selection all  Scope self  Timezone UTC
 
-DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL      COST
-----------  --------  --------  ----------  -----------  ------  -----  --------
+DATE        REQUESTS  UNCACHED  CACHE READ  CACHE WRITE  OUTPUT  TOTAL     COST
+----------  --------  --------  ----------  -----------  ------  -----  -------
 2026-11-15         2     1,700       17.2K            -     750  19.7K  $0.0093+
-----------  --------  --------  ----------  -----------  ------  -----  --------
+----------  --------  --------  ----------  -----------  ------  -----  -------
 TOTAL              2     1,700       17.2K            -     750  19.7K  $0.0093+
 
 COST (list-price estimate)
@@ -446,10 +446,10 @@ $ urollup sessions --all --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT        PROJECT  MODEL               FIRST       LAST        REQUESTS  TOKENS  CACHE      COST  STATUS
--------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  --------  ------
+SESSION        AGENT        PROJECT  MODEL               FIRST       LAST        REQUESTS  TOKENS  CACHE     COST   STATUS
+-------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  -------   ------
 00000000…0001  antigravity  unknown  gemini-4-neon-high  2026-11-15  2026-11-15         2   19.7K  91.0%  $0.0093+
--------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  --------  ------
+-------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  -------   ------
 TOTAL (1)                                                                               2   19.7K  91.0%  $0.0093+
 
 COST (list-price estimate)
@@ -559,10 +559,10 @@ $ urollup sessions --source . --no-default-sources --timezone UTC
 urollup sessions
 Selection all  Scope self  Timezone UTC
 
-SESSION        AGENT        PROJECT  MODEL               FIRST       LAST        REQUESTS  TOKENS  CACHE      COST  STATUS
--------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  --------  ------
+SESSION        AGENT        PROJECT  MODEL               FIRST       LAST        REQUESTS  TOKENS  CACHE     COST   STATUS
+-------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  -------   ------
 00000000…0001  antigravity  unknown  gemini-4-neon-high  2026-11-15  2026-11-15         2   19.7K  91.0%  $0.0093+
--------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  --------  ------
+-------------  -----------  -------  ------------------  ----------  ----------  --------  ------  -----  -------   ------
 TOTAL (1)                                                                               2   19.7K  91.0%  $0.0093+
 
 COST (list-price estimate)

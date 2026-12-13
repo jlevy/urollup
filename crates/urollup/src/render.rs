@@ -130,15 +130,39 @@ impl Cell {
         }
     }
 
+    /// Whether this cell is a right-aligned numeric value with a trailing `+` lower-bound
+    /// marker (such as `$142.50+` or `12.4M+`). Placing `+` in a 1-column overhang after
+    /// the right-aligned column keeps all numeric digits and decimal points aligned.
+    fn has_numeric_trailing_plus(&self, align: Align) -> bool {
+        if !align_is_right(align) {
+            return false;
+        }
+        match self {
+            Self::Plain { text, .. } => text.strip_suffix('+').is_some_and(|body| {
+                body.bytes().last().is_some_and(|byte| {
+                    byte.is_ascii_digit() || matches!(byte, b'K' | b'M' | b'B' | b'T' | b'%')
+                })
+            }),
+            Self::Bar { .. } => false,
+        }
+    }
+
+    fn body_width(&self, align: Align) -> usize {
+        let width = self.visible_width();
+        if self.has_numeric_trailing_plus(align) { width.saturating_sub(1) } else { width }
+    }
+
     fn write_padded(
         &self,
         output: &mut String,
         width: usize,
         align: Align,
+        plus_overhang: bool,
         omit_trailing_pad: bool,
         color: bool,
     ) {
-        let len = self.visible_width();
+        let has_plus = self.has_numeric_trailing_plus(align);
+        let len = self.body_width(align);
         let pad = width.saturating_sub(len);
         match self {
             Self::Plain { text, style } => {
@@ -163,6 +187,9 @@ impl Cell {
                     output.push_str(&paint(&padded, *style, color));
                 } else {
                     output.push_str(&padded);
+                }
+                if plus_overhang && !has_plus && !omit_trailing_pad {
+                    output.push(' ');
                 }
             }
             Self::Bar { eighths, width: bar_width } => {
@@ -206,6 +233,9 @@ impl Cell {
                     for _ in 0..pad {
                         output.push(' ');
                     }
+                }
+                if plus_overhang && !omit_trailing_pad {
+                    output.push(' ');
                 }
             }
         }
@@ -285,20 +315,25 @@ impl Table {
     fn write_to(&self, output: &mut String, color: bool) {
         let cols = self.headers.len();
         let mut widths: Vec<usize> = self.headers.iter().map(|h| h.chars().count()).collect();
+        let mut plus_overhang = vec![false; cols];
         for row in self.rows.iter().chain(self.footer.iter()) {
             for (index, cell) in row.iter().enumerate().take(cols) {
-                widths[index] = widths[index].max(cell.visible_width());
+                let align = self.align[index];
+                widths[index] = widths[index].max(cell.body_width(align));
+                if cell.has_numeric_trailing_plus(align) {
+                    plus_overhang[index] = true;
+                }
             }
         }
         let header_cells: Vec<Cell> = self.headers.iter().map(|h| Cell::plain(*h)).collect();
-        write_table_row(output, &header_cells, &widths, &self.align, color);
-        write_table_rule(output, &widths, color);
+        write_table_row(output, &header_cells, &widths, &self.align, &plus_overhang, color);
+        write_table_rule(output, &widths, &plus_overhang, color);
         for row in &self.rows {
-            write_table_row(output, row, &widths, &self.align, color);
+            write_table_row(output, row, &widths, &self.align, &plus_overhang, color);
         }
         if let Some(footer) = &self.footer {
-            write_table_rule(output, &widths, color);
-            write_table_row(output, footer, &widths, &self.align, color);
+            write_table_rule(output, &widths, &plus_overhang, color);
+            write_table_row(output, footer, &widths, &self.align, &plus_overhang, color);
         }
     }
 }
@@ -308,6 +343,7 @@ fn write_table_row(
     cells: &[Cell],
     widths: &[usize],
     align: &[Align],
+    plus_overhang: &[bool],
     color: bool,
 ) {
     let Some(last_non_empty) = cells.iter().rposition(|cell| cell.visible_width() > 0) else {
@@ -319,19 +355,30 @@ fn write_table_row(
             output.push_str("  ");
         }
         let omit_trailing = index == last_non_empty;
-        cell.write_padded(output, widths[index], align[index], omit_trailing, color);
+        cell.write_padded(
+            output,
+            widths[index],
+            align[index],
+            plus_overhang[index],
+            omit_trailing,
+            color,
+        );
     }
     output.push('\n');
 }
 
-fn write_table_rule(output: &mut String, widths: &[usize], color: bool) {
+fn write_table_rule(output: &mut String, widths: &[usize], plus_overhang: &[bool], color: bool) {
     let mut rule = String::new();
+    let cols = widths.len();
     for (index, &width) in widths.iter().enumerate() {
         if index > 0 {
             rule.push_str("  ");
         }
         for _ in 0..width {
             rule.push('-');
+        }
+        if plus_overhang[index] && index + 1 < cols {
+            rule.push(' ');
         }
     }
     output.push_str(&paint(&rule, STYLE_DETAIL, color));
@@ -3486,10 +3533,10 @@ mod tests {
         for (idx, glyph) in expected_glyphs.iter().enumerate() {
             let cell = super::Cell::Bar { eighths: idx + 1, width: 1 };
             let mut plain = String::new();
-            cell.write_padded(&mut plain, 1, super::Align::Left, true, false);
+            cell.write_padded(&mut plain, 1, super::Align::Left, false, true, false);
             assert_eq!(plain, glyph.to_string());
             let mut colored = String::new();
-            cell.write_padded(&mut colored, 1, super::Align::Left, true, true);
+            cell.write_padded(&mut colored, 1, super::Align::Left, false, true, true);
             assert_eq!(strip_ansi(&colored), plain);
         }
 
@@ -3823,5 +3870,93 @@ mod tests {
         assert!(md.contains("97.7%"), "{md}");
         assert!(md.contains("| 30.0% |"), "{md}");
         assert!(md.contains("| **52.6%** |"), "{md}");
+    }
+
+    #[test]
+    fn right_aligned_trailing_plus_hangs_after_column_to_preserve_decimal_alignment() {
+        // Case 1: trailing '+' in the last column (e.g., report breakdown / daily COST).
+        let mut last_col =
+            super::Table::new(&[("MODEL", super::Align::Left), ("COST", super::Align::Right)]);
+        last_col.push(vec![super::Cell::name("alpha"), super::Cell::metric("$142.50")]);
+        last_col.push(vec![super::Cell::name("beta"), super::Cell::metric("$1,234.56+")]);
+        last_col.push(vec![super::Cell::name("gamma"), super::Cell::metric("-")]);
+        last_col.set_footer(vec![
+            super::Cell::styled("TOTAL", super::STYLE_TOTAL),
+            super::Cell::styled("$1,377.06+", super::STYLE_TOTAL),
+        ]);
+        let mut plain = String::new();
+        last_col.write_to(&mut plain, false);
+        assert_eq!(
+            plain,
+            concat!(
+                "MODEL       COST\n",
+                "-----  ---------\n",
+                "alpha    $142.50\n",
+                "beta   $1,234.56+\n",
+                "gamma          -\n",
+                "-----  ---------\n",
+                "TOTAL  $1,377.06+\n",
+            )
+        );
+        let mut colored = String::new();
+        last_col.write_to(&mut colored, true);
+        assert_eq!(strip_ansi(&colored), plain);
+
+        // Case 2: trailing '+' in a middle column before STATUS (some rows empty STATUS).
+        let mut mid_col = super::Table::new(&[
+            ("SESSION", super::Align::Left),
+            ("COST", super::Align::Right),
+            ("STATUS", super::Align::Left),
+        ]);
+        mid_col.push(vec![
+            super::Cell::name("s-1"),
+            super::Cell::metric("$142.50"),
+            super::Cell::plain(""),
+        ]);
+        mid_col.push(vec![
+            super::Cell::name("s-2"),
+            super::Cell::metric("$12.00"),
+            super::Cell::styled("partial", super::STYLE_PARTIAL),
+        ]);
+        mid_col.push(vec![
+            super::Cell::name("s-3"),
+            super::Cell::metric("$1,234.56+"),
+            super::Cell::styled("partial", super::STYLE_PARTIAL),
+        ]);
+        mid_col.set_footer(vec![
+            super::Cell::styled("TOTAL", super::STYLE_TOTAL),
+            super::Cell::styled("$1,389.06+", super::STYLE_TOTAL),
+            super::Cell::styled("partial", super::STYLE_PARTIAL),
+        ]);
+        let mut mid_plain = String::new();
+        mid_col.write_to(&mut mid_plain, false);
+        assert_eq!(
+            mid_plain,
+            concat!(
+                "SESSION       COST   STATUS\n",
+                "-------  ---------   -------\n",
+                "s-1        $142.50\n",
+                "s-2         $12.00   partial\n",
+                "s-3      $1,234.56+  partial\n",
+                "-------  ---------   -------\n",
+                "TOTAL    $1,389.06+  partial\n",
+            )
+        );
+        // Every decimal point in COST lands on the exact same column index.
+        let dot_columns: Vec<usize> = mid_plain.lines().filter_map(|line| line.find('.')).collect();
+        assert_eq!(dot_columns, vec![15, 15, 15, 15]);
+        // Every non-empty STATUS starts on the exact same column index.
+        let status_columns: Vec<usize> = mid_plain
+            .lines()
+            .filter_map(|line| line.find("partial").or_else(|| line.find("STATUS")))
+            .collect();
+        assert_eq!(status_columns, vec![21, 21, 21, 21]);
+        // No line carries trailing whitespace.
+        for line in mid_plain.lines() {
+            assert!(!line.ends_with(' '), "trailing whitespace in {line:?}");
+        }
+        let mut mid_colored = String::new();
+        mid_col.write_to(&mut mid_colored, true);
+        assert_eq!(strip_ansi(&mid_colored), mid_plain);
     }
 }
