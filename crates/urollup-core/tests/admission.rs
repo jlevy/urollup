@@ -257,9 +257,8 @@ fn source_rows_cover_every_sources_manifest_entry_and_source_row() {
             let slot = worker_slot(&[&discovery]);
             let admission = MemoryAdmission::unlimited();
             let workers = NonZeroUsize::new(2).expect("positive workers");
-            let ingested =
-                ingest(discovery, true, &Decoding { admission: &admission, workers, slot })
-                    .expect("the case ingests");
+            let ingested = ingest(discovery, true, &Decoding::new(&admission, workers, slot))
+                .expect("the case ingests");
             if case == "shared source ID" {
                 let ids: Vec<_> =
                     ingested.manifest.entries.iter().map(|entry| &entry.source).collect();
@@ -287,7 +286,7 @@ fn fewer_slots_decode_on_fewer_threads_with_the_same_result() {
             let run = |admission: &MemoryAdmission| {
                 admission.raise_hold(Hold::Coordinating, slot).expect("the coordinating slot fits");
                 let workers = NonZeroUsize::new(8).expect("positive workers");
-                ingest(discover(&roots), true, &Decoding { admission, workers, slot })
+                ingest(discover(&roots), true, &Decoding::new(admission, workers, slot))
                     .expect("the fixture ingests")
             };
             let unlimited = run(&MemoryAdmission::unlimited());
@@ -404,7 +403,7 @@ fn ingest_codex(
     codex_rollout::ingest_discovery_with_admission(
         discovery,
         true,
-        &Decoding { admission, workers: workers(count), slot },
+        &Decoding::new(admission, workers(count), slot),
     )
 }
 
@@ -515,14 +514,14 @@ fn ingest_codex_with(
     codex_rollout::ingest_discovery_with_admission(
         discovery,
         true,
-        &Decoding { admission, workers: workers(count), slot },
+        &Decoding::new(admission, workers(count), slot),
     )
 }
 
 /// The threads a Codex ingest of `count` workers decodes on under a budget of `bytes`.
 fn decode_threads(bytes: u64, count: usize, slot: u64) -> usize {
     let admission = budget(bytes);
-    Decoding { admission: &admission, workers: workers(count), slot }.threads().get()
+    Decoding::new(&admission, workers(count), slot).threads().get()
 }
 
 #[test]
@@ -888,7 +887,7 @@ fn the_codex_index_reserve_covers_the_built_session_index() {
         let ingested = codex_rollout::ingest_discovery_with_admission(
             discovery,
             true,
-            &Decoding { admission: &admission, workers: workers(2), slot },
+            &Decoding::new(&admission, workers(2), slot),
         )
         .expect("the case ingests");
         let mut index = SessionIndex::default();
@@ -928,7 +927,7 @@ fn codex_decode_charges_are_pinned_to_what_the_ingest_keeps() {
         let ingested = codex_rollout::ingest_discovery_with_admission(
             discovery,
             true,
-            &Decoding { admission: &admission, workers: workers(2), slot },
+            &Decoding::new(&admission, workers(2), slot),
         )
         .expect("the case ingests");
         let entries = &ingested.manifest.entries;
@@ -1072,7 +1071,7 @@ fn ingest_claude_with(
     claude_project::ingest_discovery_with_admission(
         discover(&[root.to_owned()]),
         true,
-        &Decoding { admission, workers: workers(count), slot },
+        &Decoding::new(admission, workers(count), slot),
     )
 }
 
@@ -1235,7 +1234,7 @@ fn claude_decode_charges_are_pinned_to_what_the_ingest_keeps() {
         let ingested = claude_project::ingest_discovery_with_admission(
             discovery,
             true,
-            &Decoding { admission: &admission, workers: workers(2), slot },
+            &Decoding::new(&admission, workers(2), slot),
         )
         .expect("the case ingests");
         let entries = &ingested.manifest.entries;

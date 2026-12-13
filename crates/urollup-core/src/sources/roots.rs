@@ -25,6 +25,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use crate::progress::Progress;
 use crate::sources::manifest::{Representation, SkippedLink, SkippedLinkReason};
 use crate::sources::reader::LogicalSource;
 
@@ -65,13 +66,28 @@ pub struct Discovery {
 
 /// Walks `roots` and groups the `.jsonl`, `.jsonl.zst` and `.jsonl.gz` files under them.
 pub fn discover(roots: &[PathBuf]) -> Discovery {
-    discover_pruning(roots, |_| false)
+    discover_pruning_with_progress(roots, |_| false, None)
+}
+
+/// Walks `roots`, reporting directories read and logical sources found to `progress`.
+pub fn discover_with_progress(roots: &[PathBuf], progress: Option<&Progress>) -> Discovery {
+    discover_pruning_with_progress(roots, |_| false, progress)
 }
 
 /// Walks `roots`, skipping any subdirectory whose filename satisfies `skip_dir`.
 pub fn discover_pruning(
     roots: &[PathBuf],
     skip_dir: impl Fn(&std::ffi::OsStr) -> bool,
+) -> Discovery {
+    discover_pruning_with_progress(roots, skip_dir, None)
+}
+
+/// Walks `roots`, skipping any subdirectory whose filename satisfies `skip_dir` and
+/// reporting directories read and logical sources found to `progress`.
+pub fn discover_pruning_with_progress(
+    roots: &[PathBuf],
+    skip_dir: impl Fn(&std::ffi::OsStr) -> bool,
+    progress: Option<&Progress>,
 ) -> Discovery {
     let mut discovery = Discovery::default();
     let mut canonical_roots = Vec::new();
@@ -103,6 +119,7 @@ pub fn discover_pruning(
             seen_files: &mut seen_files,
             seen_dirs: &mut seen_dirs,
             skip_dir: &skip_dir,
+            progress,
         };
         if canonical_root.is_file() {
             if Representation::of_path(root).is_some() {
@@ -130,6 +147,7 @@ struct Walk<'a> {
     seen_files: &'a mut BTreeSet<PathBuf>,
     seen_dirs: &'a mut BTreeSet<PathBuf>,
     skip_dir: &'a dyn Fn(&std::ffi::OsStr) -> bool,
+    progress: Option<&'a Progress>,
 }
 
 /// Walks one root: every real path first, then the symlinks it holds, so a file reached
@@ -141,6 +159,9 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
     state.seen_dirs.insert(canonical_root.to_owned());
     loop {
         while let Some(directory) = stack.pop() {
+            if let Some(progress) = state.progress {
+                progress.add_discovered(1, 0);
+            }
             for path in read_sorted(&directory, state) {
                 let file_type = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata.file_type(),
@@ -294,7 +315,11 @@ fn record_file(path: &Path, canonical: &Path, root: &Path, state: &mut Walk<'_>)
     }
     let Some(relative) = path.strip_prefix(root).ok() else { return };
     let locator = locator_for(relative);
+    let is_new = !state.found.contains_key(&locator);
     state.found.entry(locator).or_default().insert(path.to_owned(), representation);
+    if is_new && let Some(progress) = state.progress {
+        progress.add_discovered(0, 1);
+    }
 }
 
 /// The root-relative locator: `/` separators, no `.zst` or `.gz` suffix after `.jsonl`,

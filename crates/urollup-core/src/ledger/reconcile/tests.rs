@@ -272,7 +272,7 @@ fn decoding_charges_every_push_reconciliation_reports() {
     assert!(!reported.is_empty());
     let admission = MemoryAdmission::unlimited();
     let workers = NonZeroUsize::new(1).unwrap();
-    let decoding = Decoding { admission: &admission, workers, slot: 0 };
+    let decoding = Decoding::new(&admission, workers, 0);
     decoding.reconcile(Agent::Claude, pushing_input(), &LatestRevision, 0, 0).unwrap();
     for component in Component::ALL {
         let pushed: u64 = reported

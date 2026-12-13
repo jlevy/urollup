@@ -720,7 +720,7 @@ pub fn ingest_discovery_with_capacity(
     ingest_discovery_with_admission(
         discovery,
         missing_is_error,
-        &Decoding { admission: &admission, workers, slot },
+        &Decoding::new(&admission, workers, slot),
     )
 }
 
@@ -757,7 +757,11 @@ pub fn ingest_discovery_with_admission(
         &discovery.sources,
         threads,
         |source| source_weight(&source.files),
-        |source| decode_source(source, decoding),
+        |source| -> Result<DecodedSource, AdapterError> {
+            let result = decode_source(source, decoding)?;
+            decoding.record_decoded(&result.entry);
+            Ok(result)
+        },
     );
     if let Some(refusal) = decoding.admission.refusal() {
         return Err(refusal.into());

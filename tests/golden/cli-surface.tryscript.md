@@ -52,8 +52,18 @@ Options:
 
           [default: auto]
 
+      --progress <PROGRESS>
+          Show interactive stderr progress: auto, always or never
+
+          Possible values:
+          - auto:   Draw at an interactive terminal for human formats (`table`, `text`) only
+          - always: Draw for every output format, still only at an interactive terminal
+          - never:  Never draw
+
+          [default: auto]
+
       --no-progress
-          Disable the interactive progress indicator
+          Disable the interactive progress indicator (equivalent to --progress never)
 
   -h, --help
           Print help (see a summary with '-h')
@@ -132,9 +142,10 @@ Usage: urollup report [OPTIONS]
 Options:
       --color <COLOR>            Colorize human output: auto, always or never [default: auto] [possible values: auto, always, never]
       --current                  Select the session running this command from an exact agent environment signal
-      --no-progress              Disable the interactive progress indicator
+      --progress <PROGRESS>      Show interactive stderr progress: auto, always or never [default: auto] [possible values: auto, always, never]
       --session <SELECTOR>       Select a native ID, analytical thr- ID, or transcript path; repeatable
       --all                      Select every discovered session
+      --no-progress              Disable the interactive progress indicator (equivalent to --progress never)
       --scope <SCOPE>            Include only selected threads or also their spawned subagent descendants [possible values: self, descendants]
       --format <FORMAT>          Output format: table, text, markdown (md), json, jsonl or yaml [default: table] [possible values: table, text, markdown, json, jsonl, yaml]
       --bar-size <N>             Width of proportional share bars in human output (default: 10 for text, 0 for table; 0 hides bars)
@@ -210,10 +221,11 @@ $ urollup
 !   help      Print this message or the help of the given subcommand(s)
 !
 ! Options:
-!       --color <COLOR>  Colorize human output: auto, always or never [default: auto] [possible values: auto, always, never]
-!       --no-progress    Disable the interactive progress indicator
-!   -h, --help           Print help (see more with '--help')
-!   -V, --version        Print version
+!       --color <COLOR>        Colorize human output: auto, always or never [default: auto] [possible values: auto, always, never]
+!       --progress <PROGRESS>  Show interactive stderr progress: auto, always or never [default: auto] [possible values: auto, always, never]
+!       --no-progress          Disable the interactive progress indicator (equivalent to --progress never)
+!   -h, --help                 Print help (see more with '--help')
+!   -V, --version              Print version
 ? 2
 ```
 

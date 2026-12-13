@@ -1,6 +1,6 @@
 //! Argument parsing, stream handling and exit translation for the `urollup` executable.
 //!
-//! [`run_with_context`] takes stdout and stderr as injected writers plus explicit
+//! [`run_for_process`] takes stdout and stderr as injected writers plus explicit
 //! terminal capabilities, so stream and exit behavior is unit-testable without spawning
 //! a process. stdout carries only requested data (help and version text count as
 //! requested); every diagnostic goes to stderr.
@@ -24,6 +24,7 @@ use urollup_core::ledger::capacity::{
     ObservationCapacity, RamBudget, physical_memory_bytes, resolve_capacity,
 };
 use urollup_core::ledger::reconcile::ReconcileError;
+use urollup_core::progress::{Progress, ProgressPhase};
 use urollup_core::query::{
     GroupBy, LastDays, QueryMetadata, QuerySource, ReportOptions, ReportView, ResolvedTimeZone,
     TimeWindow, daily_with_last, report_with_options, sessions,
@@ -36,6 +37,9 @@ use urollup_core::sources::decode::strings_at;
 use urollup_core::sources::parallel;
 use urollup_core::sources::reader::{self, PeekLine, PeekLines, ReadOptions};
 use urollup_core::sources::roots::{self, DiscoveredSource, Discovery};
+
+use crate::progress_line::{ProgressMode, ProgressPlan, TerminalFacts, should_draw};
+use crate::progress_ticker::{ProgressIo, Ticker};
 
 const STYLE_HEADING: AnsiStyle = AnsiColor::Cyan.on_default().bold();
 const STYLE_ERROR: AnsiStyle = AnsiColor::Red.on_default().bold();
@@ -123,7 +127,11 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = ColorWhen::Auto, global = true)]
     color: ColorWhen,
 
-    /// Disable the interactive progress indicator
+    /// Show interactive stderr progress: auto, always or never
+    #[arg(long, value_enum, default_value_t = ProgressMode::Auto, global = true)]
+    progress: ProgressMode,
+
+    /// Disable the interactive progress indicator (equivalent to --progress never)
     #[arg(long, global = true)]
     no_progress: bool,
 
@@ -487,16 +495,43 @@ where
     run_with_context(args, stdout, stderr, TerminalContext::default(), ColorEnvironment::default())
 }
 
-/// Run with explicit terminal and environment capabilities.
-///
-/// Keeping these inputs separate from the writers makes the TTY branches deterministic
-/// under unit tests while `main` still probes the real destination streams.
+/// Run with explicit terminal and environment capabilities (non-drawing inert progress
+/// for unit tests that do not test the progress ticker directly).
+#[cfg(test)]
 pub(crate) fn run_with_context<I, T>(
     args: I,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     terminals: TerminalContext,
     color_environment: ColorEnvironment,
+) -> Exit
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let facts = TerminalFacts::from_stderr_and_env(
+        terminals.stderr_is_terminal,
+        Some(OsString::from("xterm-256color")),
+        None,
+    );
+    let never = Duration::from_secs(60 * 60);
+    let progress_io = ProgressIo {
+        out: Box::new(io::sink()),
+        timing: crate::progress_ticker::Timing { delay: never, tick: never },
+        width: || 80,
+    };
+    run_for_process(args, stdout, stderr, terminals, &facts, color_environment, progress_io)
+}
+
+/// Run with explicit terminal facts, color environment, and progress ticker I/O.
+pub(crate) fn run_for_process<I, T>(
+    args: I,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    terminals: TerminalContext,
+    terminal_facts: &TerminalFacts,
+    color_environment: ColorEnvironment,
+    progress_io: ProgressIo,
 ) -> Exit
 where
     I: IntoIterator<Item = T>,
@@ -545,20 +580,29 @@ where
         .enabled(terminals.stdout_is_terminal);
     let stderr_color = ColorContext { when: cli.color, machine, environment: color_environment }
         .enabled(terminals.stderr_is_terminal);
+    let progress_color =
+        ColorContext { when: cli.color, machine: false, environment: color_environment }
+            .enabled(terminals.stderr_is_terminal);
     let show_stats = match stats_requested(std::env::var_os(STATS_VARIABLE).as_deref()) {
         Ok(show_stats) => show_stats,
         Err(failure) => return report_failure(stderr, &failure, stderr_color),
     };
-    let progress = !cli.no_progress && !machine && terminals.stderr_is_terminal;
-    if progress {
-        write_progress(stderr, "Reading usage logs…");
-    }
+    let progress_mode = if cli.no_progress { ProgressMode::Never } else { cli.progress };
+    let draw_progress = should_draw(progress_mode, terminal_facts, machine, true);
     let mut stats = Stats::default();
     let started = Instant::now();
-    let result = execute(report_command, stdout_color, &mut stats);
+    let (progress_handle, mut ticker) = if draw_progress {
+        let handle = Progress::new();
+        let plan = ProgressPlan { draw: true, color: progress_color };
+        let ticker = Ticker::start(plan, handle.clone(), started, progress_io);
+        (Some(handle), Some(ticker))
+    } else {
+        (None, None)
+    };
+    let result = execute(report_command, stdout_color, &mut stats, progress_handle.as_ref());
     let total = started.elapsed();
-    if progress {
-        clear_progress(stderr);
+    if let Some(mut ticker) = ticker.take() {
+        ticker.stop();
     }
     if show_stats {
         // Statistics are diagnostics: a closed stderr must not change the outcome.
@@ -609,6 +653,7 @@ impl Corpus {
         query: &SelectionQuery,
         allowed_agents: &BTreeSet<Agent>,
         stats: &mut Stats,
+        progress: Option<&Progress>,
     ) -> Result<Self, Failure> {
         let include = |agent: Agent| allowed_agents.is_empty() || allowed_agents.contains(&agent);
         let started = Instant::now();
@@ -671,10 +716,41 @@ impl Corpus {
                 }
             }
         }
-        let mut claude_discovery = roots::discover(&claude_roots);
         let codex_roots = codex_rollout::rollout_roots(&codex_roots);
-        let mut codex_discovery = roots::discover(&codex_roots);
-        let mut antigravity_discovery = antigravity::discover_roots(&antigravity_roots);
+        let discover_agents: Vec<Agent> = [
+            (!claude_roots.is_empty()).then_some(Agent::Claude),
+            (!codex_roots.is_empty()).then_some(Agent::Codex),
+            (!antigravity_roots.is_empty()).then_some(Agent::Antigravity),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let discover_count = discover_agents.len();
+        let mut discover_pos = 0_usize;
+        if let Some(progress) = progress {
+            progress.enter(ProgressPhase::Discovering);
+        }
+        if !claude_roots.is_empty() {
+            if let Some(progress) = progress {
+                progress.set_agent_scope(Agent::Claude, discover_pos, discover_count);
+            }
+            discover_pos += 1;
+        }
+        let mut claude_discovery = roots::discover_with_progress(&claude_roots, progress);
+        if !codex_roots.is_empty() {
+            if let Some(progress) = progress {
+                progress.set_agent_scope(Agent::Codex, discover_pos, discover_count);
+            }
+            discover_pos += 1;
+        }
+        let mut codex_discovery = roots::discover_with_progress(&codex_roots, progress);
+        if !antigravity_roots.is_empty()
+            && let Some(progress) = progress
+        {
+            progress.set_agent_scope(Agent::Antigravity, discover_pos, discover_count);
+        }
+        let mut antigravity_discovery =
+            antigravity::discover_roots_with_progress(&antigravity_roots, progress);
         // Every worker slot, the coordinating one included, carries the decoders of the
         // compressed sources discovery found.
         let slot =
@@ -691,16 +767,49 @@ impl Corpus {
             &admission,
         )?;
         stats.phase("discovery", started);
-        let decoding = Decoding { admission: &admission, workers, slot };
+        let total_sources = u64::try_from(
+            codex_discovery
+                .sources
+                .len()
+                .saturating_add(claude_discovery.sources.len())
+                .saturating_add(antigravity_discovery.sources.len()),
+        )
+        .unwrap_or(u64::MAX);
+        if let Some(progress) = progress {
+            progress.begin_decoding(total_sources);
+        }
+        let decoding = match progress {
+            Some(progress) => Decoding::new(&admission, workers, slot).with_progress(progress),
+            None => Decoding::new(&admission, workers, slot),
+        };
         // The threads decode runs on, which a budget can make fewer than the workers asked
         // for; with this ledger's unlimited budget, the same count.
         stats.workers = Some(decoding.threads());
+
+        let ingest_agents: Vec<Agent> = [
+            (!codex_discovery.sources.is_empty()).then_some(Agent::Codex),
+            (!claude_discovery.sources.is_empty()).then_some(Agent::Claude),
+            (!antigravity_discovery.sources.is_empty()).then_some(Agent::Antigravity),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let ingest_count = ingest_agents.len();
+        let mut ingest_pos = 0_usize;
 
         // Codex is the larger corpus. Index and drop each dialect's discovery tables before
         // the next starts, so the peak is one ingest working set plus compact ledgers.
         let mut index = SessionIndex::default();
         let mut index_elapsed = Duration::ZERO;
 
+        let codex_has_sources = !codex_discovery.sources.is_empty();
+        if codex_has_sources {
+            if let Some(progress) = progress {
+                progress.set_agent_scope(Agent::Codex, ingest_pos, ingest_count);
+                progress.enter(ProgressPhase::Decoding);
+            }
+            ingest_pos += 1;
+        }
         let started = Instant::now();
         let mut codex = codex_rollout::ingest_discovery_with_admission(
             codex_discovery,
@@ -710,11 +819,22 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("codex_ingest", started);
         stats.agent("codex", &codex);
+        if codex_has_sources && let Some(progress) = progress {
+            progress.enter(ProgressPhase::Indexing);
+        }
         let started = Instant::now();
         index.add(Agent::Codex, &codex).map_err(|error| Failure::selection(&error))?;
         codex.release_discovery();
         index_elapsed += started.elapsed();
 
+        let claude_has_sources = !claude_discovery.sources.is_empty();
+        if claude_has_sources {
+            if let Some(progress) = progress {
+                progress.set_agent_scope(Agent::Claude, ingest_pos, ingest_count);
+                progress.enter(ProgressPhase::Decoding);
+            }
+            ingest_pos += 1;
+        }
         let started = Instant::now();
         let mut claude = claude_project::ingest_discovery_with_admission(
             claude_discovery,
@@ -724,11 +844,19 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("claude_ingest", started);
         stats.agent("claude", &claude);
+        if claude_has_sources && let Some(progress) = progress {
+            progress.enter(ProgressPhase::Indexing);
+        }
         let started = Instant::now();
         index.add(Agent::Claude, &claude).map_err(|error| Failure::selection(&error))?;
         claude.release_discovery();
         index_elapsed += started.elapsed();
 
+        let antigravity_has_sources = !antigravity_discovery.sources.is_empty();
+        if antigravity_has_sources && let Some(progress) = progress {
+            progress.set_agent_scope(Agent::Antigravity, ingest_pos, ingest_count);
+            progress.enter(ProgressPhase::Decoding);
+        }
         let started = Instant::now();
         let mut antigravity = antigravity::ingest_discovery_with_admission(
             antigravity_discovery,
@@ -739,6 +867,9 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("antigravity_ingest", started);
         stats.agent("antigravity", &antigravity);
+        if antigravity_has_sources && let Some(progress) = progress {
+            progress.enter(ProgressPhase::Indexing);
+        }
         let started = Instant::now();
         index.add(Agent::Antigravity, &antigravity).map_err(|error| Failure::selection(&error))?;
         antigravity.release_discovery();
@@ -750,6 +881,12 @@ impl Corpus {
             allowed_agents.clone()
         };
         stats.record("session_index", index_elapsed);
+        if let Some(progress) = progress {
+            if ingest_count != 1 {
+                progress.set_all_scope();
+            }
+            progress.enter(ProgressPhase::Summarizing);
+        }
         Ok(Self { claude, codex, antigravity, included_agents, index })
     }
 
@@ -1637,6 +1774,7 @@ fn execute(
     command: ReportCommand<'_>,
     color: bool,
     stats: &mut Stats,
+    progress: Option<&Progress>,
 ) -> Result<CommandOutput, Failure> {
     let args = command.args();
     let bar_size = args.output.bar_size.unwrap_or(if args.output.format == OutputFormat::Text {
@@ -1730,7 +1868,7 @@ fn execute(
         ..SelectionQuery::default()
     };
     let selection_name = selection_name(&query);
-    let corpus = Corpus::discover(args, &query, &allowed_agents, stats)?;
+    let corpus = Corpus::discover(args, &query, &allowed_agents, stats, progress)?;
     let started = Instant::now();
     let selected = corpus.index.select(&query).map_err(|error| Failure::selection(&error))?;
     let all = query.all && query.current.is_none() && query.sessions.is_empty();
@@ -1997,18 +2135,8 @@ fn styled_text(rendered: &clap::builder::StyledStr, color: bool) -> String {
     output
 }
 
-fn paint(text: &str, style: AnsiStyle, color: bool) -> String {
+pub(crate) fn paint(text: &str, style: AnsiStyle, color: bool) -> String {
     if color { format!("{style}{text}{style:#}") } else { text.to_owned() }
-}
-
-fn write_progress(stderr: &mut dyn Write, message: &str) {
-    // The clear-and-rewrite sequence is emitted only after stderr has been proven to be
-    // a terminal. Redirected and machine-oriented workflows never see control bytes.
-    let _ = write!(stderr, "\r\x1b[2K{message}").and_then(|()| stderr.flush());
-}
-
-fn clear_progress(stderr: &mut dyn Write) {
-    let _ = write!(stderr, "\r\x1b[2K").and_then(|()| stderr.flush());
 }
 
 /// Classify the result of writing and flushing stdout after the required work succeeded.
@@ -2035,11 +2163,13 @@ mod tests {
 
     use super::{
         Agent, AgentStats, Cli, ColorContext, ColorEnvironment, ColorWhen, Command, Exit,
-        ExplicitDialect, Failure, MAX_JOBS, OutputFormat, ReportArgs, ScopeArg, Stats,
-        TerminalContext, classify_explicit_source, classify_records, codex_thread_from_locator,
-        decoding_workers, derive_agent_thread_id, execute, ingest_capacity, narrow_discoveries,
-        run, run_with_context, stats_requested,
+        ExplicitDialect, Failure, MAX_JOBS, OutputFormat, Progress, ProgressPhase, ReportArgs,
+        ScopeArg, Stats, TerminalContext, TerminalFacts, classify_explicit_source,
+        classify_records, codex_thread_from_locator, decoding_workers, derive_agent_thread_id,
+        execute, ingest_capacity, narrow_discoveries, run, run_for_process, run_with_context,
+        stats_requested,
     };
+    use crate::progress_ticker::{ERASE_LINE, ProgressIo, SharedBuffer, Timing};
     use clap::Parser;
     use urollup_core::adapters::{AdapterError, claude_project, codex_rollout};
     use urollup_core::ledger::admission::MemoryAdmission;
@@ -2236,39 +2366,105 @@ mod tests {
         assert_eq!(plain.stderr, "");
     }
 
+    fn interactive_terminal_facts() -> TerminalFacts {
+        TerminalFacts {
+            stderr_is_terminal: true,
+            term: Some(OsString::from("xterm-256color")),
+            term_may_be_unset: false,
+            ci: None,
+        }
+    }
+
     #[test]
     fn interactive_table_progress_is_stderr_only_and_cleans_up() {
         let terminals = TerminalContext { stdout_is_terminal: true, stderr_is_terminal: true };
-        let outcome = invoke_with_context(
-            fixture_report_args(&["--color", "never"]),
-            terminals,
-            ColorEnvironment::default(),
-        );
-        assert_eq!(outcome.exit, Exit::Success);
-        assert_eq!(outcome.stderr, "\r\u{1b}[2KReading usage logs…\r\u{1b}[2K");
-        assert!(outcome.stdout.starts_with("urollup report\n"), "{}", outcome.stdout);
-        assert!(!outcome.stdout.contains("Reading usage logs"));
+        let immediate = Timing { delay: Duration::ZERO, tick: Duration::from_millis(1) };
 
-        let disabled = invoke_with_context(
-            fixture_report_args(&["--no-progress", "--color", "never"]),
-            terminals,
-            ColorEnvironment::default(),
-        );
-        assert_eq!(disabled.exit, Exit::Success);
-        assert_eq!(disabled.stderr, "");
+        // Disabled via `--no-progress` or `--progress never` emits nothing on stderr.
+        for extra in [
+            &["--no-progress", "--color", "never"][..],
+            &["--progress", "never", "--color", "never"][..],
+        ] {
+            let shared_stderr = SharedBuffer::default();
+            let mut stdout = Vec::new();
+            let mut stderr = shared_stderr.clone();
+            let exit = run_for_process(
+                fixture_report_args(extra),
+                &mut stdout,
+                &mut stderr,
+                terminals,
+                &interactive_terminal_facts(),
+                ColorEnvironment::default(),
+                ProgressIo {
+                    out: Box::new(shared_stderr.clone()),
+                    timing: immediate,
+                    width: || 120,
+                },
+            );
+            assert_eq!(exit, Exit::Success);
+            assert_eq!(shared_stderr.text(), "");
+            assert!(String::from_utf8(stdout).expect("utf8").starts_with("urollup report\n"));
+        }
 
-        let redirected = invoke_with_context(
+        // Redirected stderr or CI never draws, even with `--progress always`.
+        for facts in [
+            TerminalFacts { stderr_is_terminal: false, ..interactive_terminal_facts() },
+            TerminalFacts { ci: Some(OsString::from("true")), ..interactive_terminal_facts() },
+            TerminalFacts { term: Some(OsString::from("dumb")), ..interactive_terminal_facts() },
+        ] {
+            let shared_stderr = SharedBuffer::default();
+            let mut stdout = Vec::new();
+            let mut stderr = shared_stderr.clone();
+            let exit = run_for_process(
+                fixture_report_args(&["--progress", "always", "--color", "never"]),
+                &mut stdout,
+                &mut stderr,
+                TerminalContext {
+                    stdout_is_terminal: true,
+                    stderr_is_terminal: facts.stderr_is_terminal,
+                },
+                &facts,
+                ColorEnvironment::default(),
+                ProgressIo {
+                    out: Box::new(shared_stderr.clone()),
+                    timing: immediate,
+                    width: || 120,
+                },
+            );
+            assert_eq!(exit, Exit::Success);
+            assert_eq!(shared_stderr.text(), "");
+        }
+
+        // Interactive table run with immediate timing draws only on stderr and ends erased if drawn.
+        let shared_stderr = SharedBuffer::default();
+        let mut stdout = Vec::new();
+        let mut stderr = shared_stderr.clone();
+        let exit = run_for_process(
             fixture_report_args(&["--color", "never"]),
-            TerminalContext { stdout_is_terminal: true, stderr_is_terminal: false },
+            &mut stdout,
+            &mut stderr,
+            terminals,
+            &interactive_terminal_facts(),
             ColorEnvironment::default(),
+            ProgressIo { out: Box::new(shared_stderr.clone()), timing: immediate, width: || 120 },
         );
-        assert_eq!(redirected.exit, Exit::Success);
-        assert_eq!(redirected.stderr, "");
+        assert_eq!(exit, Exit::Success);
+        let stdout_text = String::from_utf8(stdout).expect("utf8");
+        assert!(stdout_text.starts_with("urollup report\n"), "{stdout_text}");
+        assert!(!stdout_text.contains(ERASE_LINE));
+        let stderr_text = shared_stderr.text();
+        if !stderr_text.is_empty() {
+            assert!(stderr_text.starts_with(ERASE_LINE), "{stderr_text:?}");
+            assert!(stderr_text.ends_with(ERASE_LINE), "{stderr_text:?}");
+        }
     }
 
     #[test]
     fn progress_cleans_up_before_runtime_diagnostics() {
-        let outcome = invoke_with_context(
+        let shared_stderr = SharedBuffer::default();
+        let mut stdout = Vec::new();
+        let mut stderr = shared_stderr.clone();
+        let exit = run_for_process(
             [
                 "urollup",
                 "report",
@@ -2280,17 +2476,53 @@ mod tests {
             ]
             .into_iter()
             .map(OsString::from)
-            .collect(),
+            .collect::<Vec<_>>(),
+            &mut stdout,
+            &mut stderr,
             TerminalContext { stdout_is_terminal: true, stderr_is_terminal: true },
+            &interactive_terminal_facts(),
             ColorEnvironment::default(),
+            ProgressIo {
+                out: Box::new(shared_stderr.clone()),
+                timing: Timing { delay: Duration::ZERO, tick: Duration::from_millis(1) },
+                width: || 120,
+            },
         );
-        assert_eq!(outcome.exit, Exit::Runtime);
-        assert_eq!(outcome.stdout, "");
-        assert!(
-            outcome.stderr.starts_with("\r\u{1b}[2KReading usage logs…\r\u{1b}[2Kerror:"),
-            "{:?}",
-            outcome.stderr
-        );
+        assert_eq!(exit, Exit::Runtime);
+        assert!(stdout.is_empty());
+        let stderr_text = shared_stderr.text();
+        assert!(stderr_text.contains("error:"), "{stderr_text:?}");
+        if let Some((before_error, _)) = stderr_text.split_once("error:")
+            && !before_error.is_empty()
+        {
+            assert!(before_error.ends_with(ERASE_LINE), "{stderr_text:?}");
+        }
+    }
+
+    #[test]
+    fn progress_handle_records_exact_end_to_end_counts_across_fixtures() {
+        let cli = Cli::try_parse_from(fixture_report_args(&["--color", "never"]))
+            .expect("fixture args parse");
+        let progress = Progress::new();
+        let mut stats = Stats::default();
+        let output =
+            execute(cli.command.as_report().expect("report"), false, &mut stats, Some(&progress))
+                .expect("fixture report succeeds");
+        assert!(output.text.starts_with("urollup report\n"));
+
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.phase, ProgressPhase::Summarizing);
+        assert!(snapshot.dirs >= 1, "{snapshot:?}");
+        assert!(snapshot.sources_discovered >= 1, "{snapshot:?}");
+        let expected_sources: u64 =
+            stats.agents.iter().map(|agent| u64::try_from(agent.sources).unwrap_or(0)).sum();
+        let expected_requests: u64 =
+            stats.agents.iter().map(|agent| u64::try_from(agent.requests).unwrap_or(0)).sum();
+        assert_eq!(snapshot.decode, Some((expected_sources, expected_sources)));
+        assert!(snapshot.bytes_read > 0, "{snapshot:?}");
+        assert!(snapshot.records > 0, "{snapshot:?}");
+        assert!(snapshot.sessions > 0, "{snapshot:?}");
+        assert_eq!(snapshot.requests, expected_requests);
     }
 
     #[test]
@@ -2361,6 +2593,7 @@ mod tests {
                 "--format",
                 "--timezone",
                 "--color",
+                "--progress",
                 "--no-progress",
             ] {
                 assert!(outcome.stdout.contains(flag), "{command} help lacks {flag}");
@@ -3184,7 +3417,7 @@ mod tests {
     fn a_command_records_every_phase_and_both_agents() {
         let cli = Cli::try_parse_from(fixture_report_args(&["--format", "json"])).unwrap();
         let mut stats = Stats::default();
-        execute(cli.command.as_report().unwrap(), false, &mut stats).unwrap();
+        execute(cli.command.as_report().unwrap(), false, &mut stats, None).unwrap();
 
         assert!(stats.workers.is_some());
         let phases: Vec<_> = stats.phases.iter().map(|(name, _)| *name).collect();
@@ -3261,8 +3494,8 @@ mod tests {
         let cli =
             Cli::try_parse_from(fixture_report_args(&["--max-rows", "1", "--format", "json"]))
                 .unwrap();
-        let error =
-            execute(cli.command.as_report().unwrap(), false, &mut Stats::default()).unwrap_err();
+        let error = execute(cli.command.as_report().unwrap(), false, &mut Stats::default(), None)
+            .unwrap_err();
         assert_eq!(error.exit, Exit::Runtime);
         assert!(
             error.message.contains("exceed the reconciliation capacity of 1 compact rows (1 rows)"),
@@ -3346,8 +3579,9 @@ mod tests {
                 "json",
             ])
             .expect("parse args");
-            let output = execute(cli.command.as_report().unwrap(), false, &mut Stats::default())
-                .expect("direct brain/ or conversation dir ingests cleanly");
+            let output =
+                execute(cli.command.as_report().unwrap(), false, &mut Stats::default(), None)
+                    .expect("direct brain/ or conversation dir ingests cleanly");
             let json: serde_json::Value = serde_json::from_str(&output.text).expect("valid json");
             assert_eq!(json["totals"]["requests"]["owned"], 1, "for {explicit:?}: {}", output.text);
             assert_eq!(json["totals"]["tokens"]["total"], 150, "for {explicit:?}: {}", output.text);

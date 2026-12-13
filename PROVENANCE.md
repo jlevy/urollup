@@ -46,6 +46,9 @@ Source:
 | --- | --- | --- |
 | `crates/urollup/src/yaml.rs` | `crates/fdu-core/src/emit/emit_scalar.rs`, `crates/fdu-core/src/emit/emit_yaml.rs` | Adapted the dependency-free YAML 1.1/1.2 scalar policy and block `YamlSink` to emit directly from `serde_json::Value` for urollup’s `--format yaml` documents |
 | `crates/urollup/src/skill_install.rs` | `crates/fdu/src/skill_install.rs` | Adapted the marker-guarded, atomic staged-rename skill installer for `urollup skill --install`, adding `--user` dual-directory scope and runtime version rendering |
+| `crates/urollup-core/src/progress.rs` | `crates/fdu-core/src/progress.rs` | Adapted the 128-byte cache-line-aligned polled `Progress` handle for urollup’s session-indexing phases (`Discovering`, `Decoding`, `Reconciling`, `Indexing`, `Summarizing`), agent scope packing, and decode/session/request counters |
+| `crates/urollup/src/progress_line.rs` | `crates/fdu/src/progress_line.rs` | Adapted `ProgressMode`, `TerminalFacts`, `should_draw`, braille-spinner single-line frame rendering, 5-second throughput annotations, and deterministic terminal-width shrinking for urollup’s indexing metrics |
+| `crates/urollup/src/progress_ticker.rs` | `crates/fdu/src/progress_ticker.rs` | Adapted the background 500 ms delay / 100 ms tick redraw thread and single-owner `\r\x1b[2K` line-cleanup guard with `COLUMNS`/80-column fallback and zero extra crates |
 
 ## metaproc at `d101cd9`
 

@@ -34,13 +34,14 @@ use crate::ledger::reconcile::{
 };
 use crate::ledger::scope::{ComponentRole, ComponentSlot, IdScope, IdentityBasis, KeySpec};
 use crate::ledger::tokens::TokenMeasures;
+use crate::progress::Progress;
 use crate::selection::{Agent, agent_thread_identity};
 use crate::sources::decode::parse_timestamp;
 use crate::sources::evidence::{EvidenceRef, SourceTable};
 use crate::sources::manifest::{ManifestEntry, SnapshotManifest};
 use crate::sources::parallel::{default_workers, source_weight, try_read_in_parallel};
 use crate::sources::reader::{RawRecord, ReadOptions, RecordDisposition, SourceSpec, read_source};
-use crate::sources::roots::{DiscoveredSource, Discovery, discover_pruning};
+use crate::sources::roots::{DiscoveredSource, Discovery, discover_pruning_with_progress};
 
 const DIALECT: &str = "antigravity";
 const AGENT_NAMESPACE: &str = "antigravity";
@@ -276,10 +277,18 @@ fn strip_jsonl_extension(name: &str) -> Option<&str> {
 /// Discovers Antigravity transcript sources under `homes`, pruning `chunks`, `steps` and
 /// `scratch` directories before filtering so large `brain/` workspaces scan quickly.
 pub fn discover_roots(homes: &[PathBuf]) -> Discovery {
+    discover_roots_with_progress(homes, None)
+}
+
+/// Discovers Antigravity transcript sources under `homes`, reporting walked directories
+/// and discovered files to `progress`.
+pub fn discover_roots_with_progress(homes: &[PathBuf], progress: Option<&Progress>) -> Discovery {
     let expanded = transcript_roots(homes);
-    let raw = discover_pruning(&expanded, |name| {
-        matches!(name.to_str(), Some("chunks" | "steps" | "scratch"))
-    });
+    let raw = discover_pruning_with_progress(
+        &expanded,
+        |name| matches!(name.to_str(), Some("chunks" | "steps" | "scratch")),
+        progress,
+    );
     filter_discovery(raw)
 }
 
@@ -297,7 +306,7 @@ pub fn ingest_roots(roots: &[PathBuf], missing_is_error: bool) -> Result<Ingeste
         discovery,
         roots,
         missing_is_error,
-        &Decoding { admission: &admission, workers: default_workers(), slot },
+        &Decoding::new(&admission, default_workers(), slot),
     )
 }
 
@@ -315,7 +324,7 @@ pub fn ingest_roots_with_options(
         discovery,
         roots,
         missing_is_error,
-        &Decoding { admission: &admission, workers, slot },
+        &Decoding::new(&admission, workers, slot),
     )
 }
 
@@ -352,7 +361,9 @@ pub fn ingest_discovery_with_admission(
         workers,
         |source| source_weight(&source.files),
         |source| -> Result<DecodedSource, AdapterError> {
-            decoding.admission.scope(|| decode_source(source, decoding))
+            let result = decoding.admission.scope(|| decode_source(source, decoding))?;
+            decoding.record_decoded(&result.entry);
+            Ok(result)
         },
     ) {
         Ok(decoded) => decoded,
@@ -1640,11 +1651,7 @@ mod tests {
             crate::ledger::capacity::MemoryBudget::exact(budget, "tight"),
             crate::ledger::admission::ProcessModel::DEFAULT,
         );
-        let decoding = Decoding {
-            admission: &admission,
-            workers: NonZeroUsize::new(1).expect("non-zero"),
-            slot,
-        };
+        let decoding = Decoding::new(&admission, NonZeroUsize::new(1).expect("non-zero"), slot);
         let err = ingest_discovery_with_admission(
             discovery,
             &[dir.path().to_path_buf()],

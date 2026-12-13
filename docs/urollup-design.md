@@ -3864,7 +3864,8 @@ Queries and output:
 | `--require-priced` | Exit 3 when any tokens are unpriced | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.4) |
 | `--compact` | Force the narrow terminal table layout | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--color` | Choose `auto`, `always` or `never` for human-facing terminal color; `NO_COLOR` turns it off unconditionally and `FORCE_COLOR` forces automatic mode | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1), Confirmed |
-| `--no-progress` | Disable interactive progress unconditionally | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1), Confirmed |
+| `--progress` | Choose `auto`, `always` or `never` for the interactive stderr progress indicator (`always` still requires an interactive terminal) | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1), Confirmed |
+| `--no-progress` | Disable interactive progress unconditionally (equivalent to `--progress never`) | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1), Confirmed |
 | `--no-cost` | Omit monetary amounts from tables, Markdown, JSON, JSONL and YAML while pricing coverage still appears | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--annotation-set` | Group by a named, imported annotation set | [§3.5](#35-purpose-and-annotations) | 2, Candidate |
 | `--baseline` | Name the baseline saved JSON report for `compare` | [§6.3](#63-commands) | 2 |
