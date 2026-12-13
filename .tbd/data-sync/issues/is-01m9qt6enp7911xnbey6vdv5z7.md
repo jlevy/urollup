@@ -5,7 +5,7 @@ title: End-to-end interactive progress indicator for session indexing
 kind: epic
 status: in_progress
 priority: 2
-version: 7
+version: 8
 delegate: antigravity-2ff888ce@spud10.local
 labels: []
 dependencies: []
@@ -18,7 +18,11 @@ child_order_hints:
 hold: null
 hold_until: null
 created_at: 2026-12-13T13:41:38.086Z
-updated_at: 2026-12-13T13:41:41.830Z
+updated_at: 2026-12-13T16:10:20.877Z
 started_at: 2026-12-13T13:41:41.829Z
 ---
 Add an fdu-style, polled, one-line interactive stderr progress indicator accurately tracking urollup session indexing end-to-end across discovery, parallel decoding, reconciliation, session indexing, and summarizing.
+
+## Notes
+
+Implemented all 5 sub-beads (uro-7wjm, uro-jlnu, uro-7382, uro-35vt, uro-crae) in PR #60: https://github.com/jlevy/urollup/pull/60
