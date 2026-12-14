@@ -30,7 +30,10 @@ pub mod claude_project;
 pub mod codex_rollout;
 pub mod discovery;
 
-fn is_windows_drive(segment: &str) -> bool {
+/// Maximum ancestor hops when inheriting a child thread's project from its parent.
+pub(crate) const MAX_PROJECT_INHERITANCE_DEPTH: usize = 16;
+
+pub(crate) fn is_windows_drive(segment: &str) -> bool {
     matches!(segment.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':'])
 }
 
@@ -42,17 +45,11 @@ fn is_home_prefix(prefix: &[&str]) -> bool {
     }
 }
 
-/// Derives a logical project name from a recorded working directory path without touching
-/// the local filesystem (`uro-f5ss`).
-///
-/// Recognizes nested git worktree directories (`<repo>/.claude/worktrees/<name>`,
-/// `<repo>/.codex/worktrees/<name>`, `<repo>/.git/worktrees/<name>`, and
-/// `<repo>/.worktrees/<name>`) as well as Codex's standard
-/// `$CODEX_HOME/worktrees/<id>/<repo>` layout under a user home directory, returning
-/// `<repo>` while keeping the thread's recorded `cwd` untouched.
-pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
+/// Splits `path` on `/` and `\` and lexically normalizes `.` and `..` segments without
+/// touching the filesystem.
+pub(crate) fn normalized_path_segments(path: &str) -> Vec<&str> {
     let mut segments: Vec<&str> = Vec::new();
-    for segment in cwd.split(['/', '\\']) {
+    for segment in path.split(['/', '\\']) {
         match segment {
             "" | "." => {}
             ".." => {
@@ -63,6 +60,62 @@ pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
             other => segments.push(other),
         }
     }
+    segments
+}
+
+/// Returns true when `segment` has the canonical 36-byte hyphenated UUID layout
+/// (`8-4-4-4-12` ASCII hex digits).
+pub(crate) fn looks_like_uuid(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    })
+}
+
+/// Returns true when an Antigravity `.../antigravity/worktrees/<owner>/<leaf>` entry is
+/// an isolated subagent worktree (keyed by a parent conversation ID and/or a `subagent-`
+/// leaf directory) rather than a repository branch worktree (`worktrees/<repo>/<branch>`).
+pub(crate) fn is_antigravity_subagent_worktree(owner: &str, leaf: &str) -> bool {
+    looks_like_uuid(owner)
+        || leaf.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("subagent-"))
+}
+
+/// Returns true when `child` is strictly nested inside `ancestor` after lexical path
+/// normalization, excluding filesystem roots and user home directories so a session
+/// started in `/` or `~` never claims unrelated repositories beneath it.
+pub(crate) fn path_is_descendant(child: &str, ancestor: &str) -> bool {
+    let ancestor_segs = normalized_path_segments(ancestor);
+    let child_segs = normalized_path_segments(child);
+    if ancestor_segs.is_empty()
+        || is_home_prefix(&ancestor_segs)
+        || child_segs.len() <= ancestor_segs.len()
+    {
+        return false;
+    }
+    ancestor_segs.iter().zip(&child_segs).enumerate().all(|(index, (left, right))| {
+        if index == 0 && is_windows_drive(left) && is_windows_drive(right) {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    })
+}
+
+/// Derives a logical project name from a recorded working directory path without touching
+/// the local filesystem (`uro-f5ss`).
+///
+/// Recognizes nested git worktree directories (`<repo>/.claude/worktrees/<name>`,
+/// `<repo>/.codex/worktrees/<name>`, `<repo>/.git/worktrees/<name>`, and
+/// `<repo>/.worktrees/<name>`), Codex's `$CODEX_HOME/worktrees/<id>/<repo>` layout under
+/// a user home directory, and Antigravity's `.../antigravity/worktrees/<repo>/<branch>`
+/// repository worktrees, returning `<repo>` while keeping the thread's recorded `cwd`
+/// untouched.
+pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
+    let segments = normalized_path_segments(cwd);
     for index in 1..segments.len() {
         let seg = segments[index];
         if seg == ".codex"
@@ -78,6 +131,14 @@ pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
             // prefix is a user home directory, or a truncated path would return the OS
             // username.
             continue;
+        }
+        if seg.eq_ignore_ascii_case("antigravity")
+            && segments.get(index + 1).is_some_and(|next| next.eq_ignore_ascii_case("worktrees"))
+            && let (Some(&owner), Some(&leaf)) = (segments.get(index + 2), segments.get(index + 3))
+            && !is_antigravity_subagent_worktree(owner, leaf)
+            && !is_windows_drive(owner)
+        {
+            return Some(owner);
         }
         let is_two_part_worktree = matches!(seg, ".claude" | ".codex" | ".git")
             && segments.get(index + 1) == Some(&"worktrees")
@@ -902,11 +963,48 @@ mod tests {
             project_name_from_cwd("/Users/dev/urollup/sub/../.claude/worktrees/wt"),
             Some("urollup")
         );
+        // Antigravity repo branch worktrees (`worktrees/<repo>/<branch>`) map to `<repo>`.
+        assert_eq!(
+            project_name_from_cwd(
+                "/Users/alice/.gemini/antigravity/worktrees/squares/coverage_n1024"
+            ),
+            Some("squares")
+        );
+        assert_eq!(
+            project_name_from_cwd(
+                "/Users/alice/.gemini/antigravity/worktrees/squares/coverage_n1024/packing"
+            ),
+            Some("squares")
+        );
         assert_eq!(project_name_from_cwd("/work/proj:"), Some("proj:"));
         assert_eq!(project_name_from_cwd("/"), None);
         assert_eq!(project_name_from_cwd(r"C:\"), None);
         assert_eq!(project_name_from_cwd(r"C:\.."), None);
         assert_eq!(project_name_from_cwd(""), None);
+    }
+
+    #[test]
+    fn path_is_descendant_checks_strict_nesting_and_guards_roots_and_homes() {
+        use super::path_is_descendant;
+
+        assert!(path_is_descendant("/Users/dev/wrk/squares/packing", "/Users/dev/wrk/squares"));
+        assert!(path_is_descendant(
+            "/Users/dev/wrk/squares/.claude/worktrees",
+            "/Users/dev/wrk/squares"
+        ));
+        assert!(path_is_descendant(
+            r"c:\Users\dev\wrk\squares\packing\sub",
+            r"C:\Users\dev\wrk\squares"
+        ));
+        assert!(!path_is_descendant("/Users/dev/wrk/squares", "/Users/dev/wrk/squares"));
+        assert!(!path_is_descendant("/Users/dev/wrk/squares-extra", "/Users/dev/wrk/squares"));
+        assert!(!path_is_descendant("/Users/dev/wrk/fdu", "/Users/dev/wrk/squares"));
+        // Roots and user home directories must not claim unrelated repositories beneath them.
+        assert!(!path_is_descendant("/Users/dev/wrk/squares", "/Users/dev"));
+        assert!(!path_is_descendant("/home/dev/wrk/squares", "/home/dev"));
+        assert!(!path_is_descendant("/root/wrk/squares", "/root"));
+        assert!(!path_is_descendant("/Users/dev/wrk/squares", "/"));
+        assert!(!path_is_descendant(r"C:\Users\dev\wrk\squares", r"C:\Users\dev"));
     }
 
     #[test]

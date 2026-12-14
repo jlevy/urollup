@@ -65,8 +65,10 @@ discovered conversations only:
 
 - `workspace_uris` (JSON list of `file://` URIs) populates `Thread::project` from the
   workspace directory basename.
-  Subagent worktree URIs under `.../antigravity/worktrees/<parent-id>/<worktree>` do not
-  use the ephemeral worktree directory name; instead they inherit the parent
+  Repository branch worktrees under `.../antigravity/worktrees/<project>/<branch>`
+  resolve directly to `<project>`, while isolated subagent worktrees under
+  `.../antigravity/worktrees/<parent-id>/subagent-...` (or any UUID `<parent-id>`) do
+  not use the ephemeral worktree name or raw UUID; instead they inherit the parent
   conversation’s project from `conversation_summaries.db`.
 - `agent_name` populates `Thread::purpose`.
 - `parent_conversation_id` creates proven `RelationshipKind::Spawn` edges from parent to

@@ -567,6 +567,7 @@ struct SourceFacts {
     evidence: Option<EvidenceRef>,
     version: Option<String>,
     project: Option<Sym>,
+    cwd: Option<Sym>,
     last_main_evidence: Option<EvidenceRef>,
     active_inline: Option<NativeThread>,
     inline_threads: Vec<(NativeThread, EvidenceRef, Option<EvidenceRef>)>,
@@ -576,6 +577,7 @@ impl SourceFacts {
     fn remap(&mut self, remap: &Remap) {
         self.thread = remap.thread(self.thread);
         self.project = self.project.map(|project| remap.sym(project));
+        self.cwd = self.cwd.map(|cwd| remap.sym(cwd));
         self.active_inline = self.active_inline.map(|inline| remap.thread(inline));
         for (child, _, _) in &mut self.inline_threads {
             *child = remap.thread(*child);
@@ -1082,6 +1084,7 @@ impl SourceDecoder {
                 evidence: None,
                 version: None,
                 project: None,
+                cwd: None,
                 last_main_evidence: None,
                 active_inline: None,
                 inline_threads: Vec::new(),
@@ -1148,7 +1151,7 @@ impl SourceDecoder {
         let Ok(head) = LineHead::read(
             raw.bytes,
             facts.version.is_none(),
-            facts.project.is_none(),
+            facts.project.is_none() || facts.cwd.is_none(),
             subagent && !self.session_named,
         ) else {
             return RecordDisposition::Malformed;
@@ -1161,6 +1164,11 @@ impl SourceDecoder {
         }
         if facts.version.is_none() {
             facts.version = head.version.as_deref().map(str::to_owned);
+        }
+        if facts.cwd.is_none()
+            && let Some(cwd) = head.cwd.as_deref().filter(|cwd| !cwd.is_empty())
+        {
+            facts.cwd = Some(self.strings.intern(cwd));
         }
         if facts.project.is_none() {
             facts.project =
@@ -1646,6 +1654,7 @@ impl DeepSize for SourceFacts {
             evidence: _,
             version,
             project: _,
+            cwd: _,
             last_main_evidence: _,
             active_inline: _,
             inline_threads,
@@ -2320,11 +2329,18 @@ fn thread_graph(corpus: &Corpus, sources: &SourceTable) -> Result<ThreadGraph, A
 
     let mut thread_evidence: HashMap<NativeThread, Vec<EvidenceRef>> = HashMap::new();
     let mut project_by_thread: HashMap<NativeThread, Sym> = HashMap::new();
+    let mut cwd_by_thread: HashMap<NativeThread, Sym> = HashMap::new();
     let mut facts_by_source: Vec<&SourceFacts> = corpus.facts.iter().collect();
     facts_by_source.sort_by(|left, right| left.source_id.cmp(&right.source_id));
     for facts in facts_by_source {
         if let Some(evidence) = &facts.evidence {
             thread_evidence.entry(facts.thread).or_default().push(*evidence);
+        }
+        if let Some(cwd) = facts.cwd {
+            cwd_by_thread.entry(facts.thread).or_insert(cwd);
+            for (inline, _, _) in &facts.inline_threads {
+                cwd_by_thread.entry(*inline).or_insert(cwd);
+            }
         }
         if let Some(project) = facts.project {
             project_by_thread.entry(facts.thread).or_insert(project);
@@ -2344,6 +2360,55 @@ fn thread_graph(corpus: &Corpus, sources: &SourceTable) -> Result<ThreadGraph, A
         if let Some(project) = record.project {
             project_by_thread.entry(record.thread).or_insert(project);
         }
+    }
+    // A spawned Claude subagent running inside a subdirectory of its parent's working
+    // directory (or without a cwd/project of its own) inherits its ancestor's project.
+    let mut parent_by_child: HashMap<NativeThread, NativeThread> = HashMap::new();
+    for &(ref kind, from, to, _) in &relationships {
+        if matches!(kind, RelationshipKind::Spawn | RelationshipKind::InlineSidechain) && from != to
+        {
+            parent_by_child.entry(to).or_insert(from);
+        }
+    }
+    let inherited_projects: Vec<(NativeThread, Sym)> = native_threads
+        .iter()
+        .copied()
+        .filter(|native| native.is_child())
+        .filter_map(|child| {
+            let own_project = project_by_thread.get(&child).copied();
+            let child_cwd = cwd_by_thread.get(&child).map(|sym| strings.resolve(*sym));
+            let mut visited = HashSet::new();
+            visited.insert(child);
+            let mut current = child;
+            let mut inherited = None;
+            for _ in 0..super::MAX_PROJECT_INHERITANCE_DEPTH {
+                let parent = parent_by_child.get(&current).copied().or_else(|| {
+                    let main = NativeThread::main(current.session);
+                    (main != current).then_some(main)
+                });
+                let Some(parent) = parent else { break };
+                if !visited.insert(parent) {
+                    break;
+                }
+                if let Some(&ancestor_project) = project_by_thread.get(&parent) {
+                    if own_project.is_none() {
+                        inherited = Some(ancestor_project);
+                        break;
+                    }
+                    if let (Some(child_cwd), Some(&ancestor_cwd)) =
+                        (child_cwd, cwd_by_thread.get(&parent))
+                        && super::path_is_descendant(child_cwd, strings.resolve(ancestor_cwd))
+                    {
+                        inherited = Some(ancestor_project);
+                    }
+                }
+                current = parent;
+            }
+            inherited.map(|project| (child, project))
+        })
+        .collect();
+    for (child, project) in inherited_projects {
+        project_by_thread.insert(child, project);
     }
     for evidence in thread_evidence.values_mut() {
         evidence.sort();
@@ -3266,5 +3331,104 @@ mod tests {
         assert_eq!(a.text_order(b, &merged), Ordering::Greater, "\"b\" sorts after \"a\"");
         let main_a = NativeThread::main(b.session);
         assert_eq!(main_a.text_order(b, &merged), Ordering::Less, "no agent sorts first");
+    }
+
+    #[test]
+    fn subagents_in_parent_subdirectories_or_without_cwd_inherit_parent_project() {
+        use crate::ledger::entities::Basis;
+        let root = tempfile::tempdir().expect("tempdir");
+        let project_dir = root.path().join("-Users-dev-wrk-squares");
+        let subagents_dir = project_dir.join("sess-1").join("subagents");
+        std::fs::create_dir_all(&subagents_dir).expect("dirs");
+
+        let line = |uuid: &str, msg: &str, cwd: Option<&str>| {
+            let cwd_field = cwd.map(|value| format!(r#""cwd":"{value}","#)).unwrap_or_default();
+            format!(
+                r#"{{"type":"assistant","uuid":"{uuid}","sessionId":"sess-1",{cwd_field}"timestamp":"2026-10-23T10:00:00Z","message":{{"id":"{msg}","model":"claude-opus-5-5","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+            )
+        };
+        std::fs::write(
+            project_dir.join("sess-1.jsonl"),
+            format!("{}\n", line("u-main", "msg-main", Some("/Users/dev/wrk/squares"))),
+        )
+        .expect("write main");
+        // Subagent running in a subdirectory of parent's repo -> inherits `squares`.
+        std::fs::write(
+            subagents_dir.join("agent-sub-packing.jsonl"),
+            format!("{}\n", line("u-sub1", "msg-sub1", Some("/Users/dev/wrk/squares/packing"))),
+        )
+        .expect("write sub-packing");
+        // Subagent running in `.claude/worktrees` inside parent's repo -> inherits `squares`.
+        std::fs::write(
+            subagents_dir.join("agent-sub-wt.jsonl"),
+            format!(
+                "{}\n",
+                line("u-sub2", "msg-sub2", Some("/Users/dev/wrk/squares/.claude/worktrees"))
+            ),
+        )
+        .expect("write sub-wt");
+        // Subagent without cwd -> inherits `squares`.
+        std::fs::write(
+            subagents_dir.join("agent-sub-nocwd.jsonl"),
+            format!("{}\n", line("u-sub3", "msg-sub3", None)),
+        )
+        .expect("write sub-nocwd");
+        // Subagent intentionally pointed at a sibling repo -> keeps `fdu`.
+        std::fs::write(
+            subagents_dir.join("agent-sub-other.jsonl"),
+            format!("{}\n", line("u-sub4", "msg-sub4", Some("/Users/dev/wrk/fdu"))),
+        )
+        .expect("write sub-other");
+
+        // Parent started in home directory must NOT overwrite a subagent's real repository project.
+        let home_dir = root.path().join("-Users-dev");
+        let home_sub = home_dir.join("sess-home").join("subagents");
+        std::fs::create_dir_all(&home_sub).expect("home dirs");
+        std::fs::write(
+            home_dir.join("sess-home.jsonl"),
+            r#"{"type":"assistant","uuid":"u-hmain","sessionId":"sess-home","cwd":"/Users/dev","timestamp":"2026-10-23T10:00:00Z","message":{"id":"msg-hmain","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":5}}}
+"#,
+        )
+        .expect("write home main");
+        std::fs::write(
+            home_sub.join("agent-hsub.jsonl"),
+            r#"{"type":"assistant","uuid":"u-hsub","sessionId":"sess-home","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:00:00Z","message":{"id":"msg-hsub","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":5}}}
+"#,
+        )
+        .expect("write home sub");
+
+        let ingested = super::ingest_root(root.path()).expect("ingests");
+        let project_of = |session: &str, agent: Option<&str>| {
+            ingested
+                .threads
+                .values()
+                .find(|thread| {
+                    thread.native_key.get("session_id").map(String::as_str) == Some(session)
+                        && thread.native_key.get("agent_id").map(String::as_str) == agent
+                })
+                .map(|thread| thread.project.clone())
+        };
+        assert_eq!(project_of("sess-1", None), Some(Basis::Observed("squares".to_owned())));
+        assert_eq!(
+            project_of("sess-1", Some("sub-packing")),
+            Some(Basis::Observed("squares".to_owned()))
+        );
+        assert_eq!(
+            project_of("sess-1", Some("sub-wt")),
+            Some(Basis::Observed("squares".to_owned()))
+        );
+        assert_eq!(
+            project_of("sess-1", Some("sub-nocwd")),
+            Some(Basis::Observed("squares".to_owned()))
+        );
+        assert_eq!(
+            project_of("sess-1", Some("sub-other")),
+            Some(Basis::Observed("fdu".to_owned()))
+        );
+        assert_eq!(project_of("sess-home", None), Some(Basis::Observed("dev".to_owned())));
+        assert_eq!(
+            project_of("sess-home", Some("hsub")),
+            Some(Basis::Observed("squares".to_owned()))
+        );
     }
 }
