@@ -752,6 +752,9 @@ pub fn ingest_discovery_with_admission(
     let (unreadable_diag, unreadable_gaps) =
         super::unreadable_path_losses(&discovery.unreadable, "Claude Code");
 
+    let active_decoding =
+        if discovery.sources.is_empty() { decoding.without_progress() } else { *decoding };
+    let decoding = &active_decoding;
     let threads = decoding.begin(Agent::Claude, discovery.sources.len())?;
     let decoded = try_read_in_parallel(
         &discovery.sources,

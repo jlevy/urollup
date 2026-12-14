@@ -2288,11 +2288,16 @@ Candidate ([§9.1](#report-presentation) and [§9.1](#configuration-defaults)).
   terminal or when another force mechanism is present.
   `--color always` forces human-facing color, and `FORCE_COLOR` forces `auto`; machine
   formats remain plain under both.
-- **Progress (Confirmed, [Decision 30](#decision-30-interactive-progress)):** noticeably
-  long operations show progress by default only during interactive human use.
-  Progress is rendered on stderr and cleaned up on success and error.
-  Noninteractive, redirected, piped and machine-readable workflows suppress it
-  automatically, and `--no-progress` disables it unconditionally.
+- **Progress (Confirmed, [Decision 30](#decision-30-interactive-progress)):**
+  `--progress <auto|always|never>` controls a polled single-line interactive stderr
+  progress indicator covering discovery, decoding, reconciliation, indexing and
+  summarizing. Under `auto` (the default), progress appears after a 500 ms delay only for
+  human-facing output on an interactive stderr terminal; redirected stderr, `CI`
+  environments, `TERM=dumb` and machine-readable formats suppress it automatically.
+  `--progress always` draws on an interactive stderr terminal even for machine-readable
+  formats, while still keeping stdout plain and never drawing when stderr is
+  noninteractive. `--progress never` and `--no-progress` disable progress
+  unconditionally, and any visible line is erased on both success and error.
 - **Other terminal presentation (Candidate, [§9.1](#report-presentation)):** tables fit
   the terminal width, and below 100 columns on a terminal, or with `--compact`, they
   keep only the period or group, token totals and cost; piped output never switches
@@ -3743,22 +3748,30 @@ tested accordingly.
 
 #### Decision 30: Interactive Progress
 
-**Choice:** Milestone 0.1 table commands show a transient scan indicator by default only
-during interactive human use.
-Progress renders on stderr, never stdout, and clears on both success and error.
-Noninteractive, redirected, piped and machine-readable workflows suppress it
-automatically, and `--no-progress` disables it unconditionally.
+**Choice:** Milestone 0.1 commands show a polled single-line interactive progress
+indicator on stderr after a 500 ms first-frame delay, redrawing at 100 ms across
+discovery, per-agent decoding (with an exact post-discovery file denominator and
+percentage), reconciliation, indexing and summarizing.
+`--progress <auto|always|never>` controls the mode (`auto` suppresses progress on
+machine-readable formats; `always` enables it for machine formats on an interactive
+terminal while keeping stdout plain; `never` and `--no-progress` disable it
+unconditionally). Redirected stderr, `CI` environments and `TERM=dumb` suppress progress
+automatically, and the indicator always clears on both success and error.
 
-**Rationale:** A person should be able to distinguish a long scan from a hung process
-without making agent, pipe, snapshot or parser output unstable.
+**Rationale:** A person should be able to distinguish a long scan or decode from a hung
+process and see which phase and agent are active, without adding flicker on fast runs or
+making agent, pipe, snapshot or parser output unstable.
 
-**Tradeoffs:** The milestone 0.1 commands show one transient scan status rather than
-attempting a percentage without a trustworthy denominator.
-Tests inject terminal capabilities and cover explicit success, error and real
-process-stream paths.
+**Tradeoffs:** Polling an atomic progress handle from a dedicated background ticker
+thread keeps `urollup-core` free of callbacks and limits worker overhead to once per
+completed source file, at the cost of a small synchronization boundary on stderr and a
+non-blocking width probe (`COLUMNS`, Unix `stty size` on stderr’s terminal, or an
+80-column fallback).
+Tests inject terminal capabilities and deterministic ticker I/O to cover gating,
+rendering, success, error cleanup and real process-stream paths.
 
-**Confirmed:** 2026-09-16; see [§6.4](#64-queries-output-formats-and-streams) and
-[§8.2](#82-engineering-conventions).
+**Confirmed:** 2026-09-16 (updated 2026-12-14); see
+[§6.4](#64-queries-output-formats-and-streams) and [§8.2](#82-engineering-conventions).
 
 ### 10.2 Future Enhancements
 

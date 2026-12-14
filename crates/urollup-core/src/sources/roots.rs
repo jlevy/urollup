@@ -315,8 +315,15 @@ fn record_file(path: &Path, canonical: &Path, root: &Path, state: &mut Walk<'_>)
     }
     let Some(relative) = path.strip_prefix(root).ok() else { return };
     let locator = locator_for(relative);
-    let is_new = !state.found.contains_key(&locator);
-    state.found.entry(locator).or_default().insert(path.to_owned(), representation);
+    let mut is_new = false;
+    state
+        .found
+        .entry(locator)
+        .or_insert_with(|| {
+            is_new = true;
+            LogicalSource::default()
+        })
+        .insert(path.to_owned(), representation);
     if is_new && let Some(progress) = state.progress {
         progress.add_discovered(0, 1);
     }

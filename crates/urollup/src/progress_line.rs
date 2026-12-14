@@ -291,14 +291,15 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     }
     // One decimal place below 10.0, whole units at 10 and above (same rule as fdu).
     let tenths = (value.saturating_mul(10).saturating_add(divisor / 2)) / divisor;
-    if tenths >= 10_240 && unit_index + 1 < UNITS.len() {
-        return format!("1.0 {}", UNITS[unit_index + 1]);
-    }
     if tenths < 100 {
         format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit_index])
     } else {
         let whole = (value.saturating_add(divisor / 2)) / divisor;
-        format!("{whole} {}", UNITS[unit_index])
+        if whole >= 1024 && unit_index + 1 < UNITS.len() {
+            format!("1.0 {}", UNITS[unit_index + 1])
+        } else {
+            format!("{whole} {}", UNITS[unit_index])
+        }
     }
 }
 
@@ -357,13 +358,15 @@ fn decode_rates(facts: &FrameFacts, elapsed: Duration) -> Option<(String, String
     )
     .unwrap_or(u64::MAX);
     let mib_unit = 1_048_576_u128;
+    let gib_unit = 1_073_741_824_u128;
     let bytes_per_sec =
         u128::from(facts.bytes_read).saturating_mul(1_000_000_000).saturating_add(nanos / 2)
             / nanos;
-    let byte_rate = if bytes_per_sec >= 1_073_741_824 {
-        format!("{} GiB/s", scaled_decimal(bytes_per_sec, 1_073_741_824, 1))
+    let mib_tenths = bytes_per_sec.saturating_mul(10).saturating_add(mib_unit / 2) / mib_unit;
+    let byte_rate = if mib_tenths >= 10_240 {
+        format!("{} GiB/s", scaled_decimal(bytes_per_sec, gib_unit, 1))
     } else {
-        format!("{} MiB/s", scaled_decimal(bytes_per_sec, mib_unit, 1))
+        format!("{}.{} MiB/s", mib_tenths / 10, mib_tenths % 10)
     };
     Some((human_count(files_per_sec), byte_rate))
 }
@@ -829,6 +832,27 @@ mod tests {
         assert_eq!(human_bytes(438_304_768), "418 MiB");
         assert_eq!(human_bytes(1_932_735_283), "1.8 GiB");
         assert_eq!(human_bytes(41_070_624_768), "38 GiB");
+        // Half-up rounding boundaries promote to the next unit instead of printing 1024.
+        assert_eq!(human_bytes(1_023 * 1_024 + 410), "1023 KiB"); // ~1023.4 KiB
+        assert_eq!(human_bytes(1_023 * 1_024 + 511), "1023 KiB");
+        assert_eq!(human_bytes(1_023 * 1_024 + 512), "1.0 MiB"); // 1023.5 KiB
+        assert_eq!(human_bytes(1_023 * 1_048_576 + 524_287), "1023 MiB");
+        assert_eq!(human_bytes(1_023 * 1_048_576 + 524_288), "1.0 GiB"); // 1023.5 MiB
+        assert_eq!(human_bytes(1_023 * 1_073_741_824 + 536_870_912), "1.0 TiB"); // 1023.5 GiB
+    }
+
+    #[test]
+    fn decode_rates_promotes_rounded_mib_threshold_to_gib() {
+        let mut facts = decode_facts(Phase::Decoding);
+        // 1023.95 MiB/s rounded to one decimal would be 1024.0 MiB/s; promote to 1.0 GiB/s.
+        facts.bytes_read = 6 * 1_073_689_396;
+        let (_, promoted) = decode_rates(&facts, ms(6_000)).expect("rates after 5 s");
+        assert_eq!(promoted, "1.0 GiB/s");
+
+        // Just below 1023.95 MiB/s stays in MiB/s.
+        facts.bytes_read = 6 * 1_073_689_395;
+        let (_, below) = decode_rates(&facts, ms(6_000)).expect("rates after 5 s");
+        assert_eq!(below, "1023.9 MiB/s");
     }
 
     #[test]

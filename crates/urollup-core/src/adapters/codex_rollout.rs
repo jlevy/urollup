@@ -923,6 +923,9 @@ pub fn ingest_discovery_with_admission(
     let (unreadable_diag, unreadable_gaps) =
         super::unreadable_path_losses(&discovery.unreadable, "Codex");
 
+    let active_decoding =
+        if discovery.sources.is_empty() { decoding.without_progress() } else { *decoding };
+    let decoding = &active_decoding;
     let threads = decoding.begin(Agent::Codex, discovery.sources.len())?;
     let thread_ids = Arc::new(thread_ids_from_locators(
         discovery.sources.iter().map(|source| source.locator.as_str()),

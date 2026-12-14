@@ -63,14 +63,15 @@ pub(crate) struct ProgressIo {
 
 impl ProgressIo {
     /// Production resources: process stderr, shipped 500 ms / 100 ms timings, and `COLUMNS`
-    /// width detection with an 80-column fallback.
+    /// width detection with Unix `stty size` probing on stderr's terminal and an 80-column
+    /// fallback.
     pub(crate) fn for_process() -> Self {
         Self { out: Box::new(io::stderr()), timing: Timing::default(), width: stderr_width }
     }
 }
 
-/// Terminal column width from `COLUMNS` when valid, probed from `/dev/tty` via `stty size`
-/// on Unix terminals when `COLUMNS` is unset, or [`FALLBACK_WIDTH`] (`80`).
+/// Terminal column width from `COLUMNS` when valid, probed from stderr's terminal via
+/// `stty size` on Unix when `COLUMNS` is unset, or [`FALLBACK_WIDTH`] (`80`).
 pub(crate) fn stderr_width() -> usize {
     if let Some(width) = env::var("COLUMNS")
         .ok()
@@ -85,14 +86,15 @@ pub(crate) fn stderr_width() -> usize {
 #[cfg(unix)]
 fn probe_terminal_width() -> Option<usize> {
     use std::io::IsTerminal as _;
+    use std::os::fd::AsFd as _;
 
     if !io::stderr().is_terminal() {
         return None;
     }
-    let tty = std::fs::File::open("/dev/tty").ok()?;
+    let tty = io::stderr().as_fd().try_clone_to_owned().ok()?;
     let output = std::process::Command::new("stty")
         .arg("size")
-        .stdin(tty)
+        .stdin(std::process::Stdio::from(tty))
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -100,6 +102,11 @@ fn probe_terminal_width() -> Option<usize> {
         return None;
     }
     let text = std::str::from_utf8(&output.stdout).ok()?;
+    parse_stty_size(text)
+}
+
+#[cfg(any(unix, test))]
+fn parse_stty_size(text: &str) -> Option<usize> {
     let mut parts = text.split_whitespace();
     let _rows = parts.next()?;
     parts.next()?.parse::<usize>().ok().filter(|width| *width > 0)
@@ -118,16 +125,18 @@ pub(crate) struct LineState {
     pub frame_on_screen: bool,
     /// Output stream for the line.
     pub out: Box<dyn Write + Send>,
+    /// Reusable buffer so erase and frame are emitted in one `write_all` syscall.
+    buffer: String,
 }
 
 impl LineState {
     /// Draws `frame` over the current line; stops silently on the first write failure.
     pub(crate) fn draw(&mut self, frame: &str) {
-        let written = self
-            .out
-            .write_all(ERASE_LINE.as_bytes())
-            .and_then(|()| self.out.write_all(frame.as_bytes()))
-            .and_then(|()| self.out.flush());
+        self.buffer.clear();
+        self.buffer.reserve(ERASE_LINE.len() + frame.len());
+        self.buffer.push_str(ERASE_LINE);
+        self.buffer.push_str(frame);
+        let written = self.out.write_all(self.buffer.as_bytes()).and_then(|()| self.out.flush());
         match written {
             Ok(()) => self.frame_on_screen = true,
             Err(_) => self.stopped = true,
@@ -153,7 +162,12 @@ impl Line {
     /// Creates an empty line drawing to `out`.
     pub(crate) fn new(out: Box<dyn Write + Send>) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(LineState { stopped: false, frame_on_screen: false, out }),
+            state: Mutex::new(LineState {
+                stopped: false,
+                frame_on_screen: false,
+                out,
+                buffer: String::new(),
+            }),
         })
     }
 
@@ -208,6 +222,31 @@ impl Ticker {
     #[cfg(test)]
     pub(crate) fn line(&self) -> &Arc<Line> {
         &self.line
+    }
+
+    /// Blocks until at least one frame has been drawn on screen, the line stops, or
+    /// `timeout` elapses. Used by CLI tests so assertions never depend on scheduler timing.
+    #[cfg(test)]
+    pub(crate) fn wait_for_frame(&self, timeout: Duration) -> bool {
+        if self.thread.is_none() {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let state = self.line.lock();
+                if state.frame_on_screen {
+                    return true;
+                }
+                if state.stopped {
+                    return false;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -382,7 +421,7 @@ mod tests {
 
     impl Write for FailsAfterOneFrame {
         fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            if self.writes >= 2 {
+            if self.writes >= 1 {
                 return Err(io::Error::other("stderr closed"));
             }
             self.writes += 1;
@@ -412,5 +451,40 @@ mod tests {
         assert_eq!(accepted.text().matches(ERASE_LINE).count(), 1);
         ticker.stop();
         assert!(!ticker.line().lock().frame_on_screen);
+    }
+
+    struct RecordingWrites(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl Write for RecordingWrites {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).push(buffer.to_vec());
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn draw_emits_erase_and_frame_in_a_single_write() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let line = Line::new(Box::new(RecordingWrites(Arc::clone(&writes))));
+        line.lock().draw("⠋ codex · Decoding");
+        line.lock().draw("⠙ codex · Decoding");
+
+        let recorded = writes.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], format!("{ERASE_LINE}⠋ codex · Decoding").as_bytes());
+        assert_eq!(recorded[1], format!("{ERASE_LINE}⠙ codex · Decoding").as_bytes());
+    }
+
+    #[test]
+    fn parse_stty_size_extracts_positive_column_count() {
+        assert_eq!(parse_stty_size("40 132\n"), Some(132));
+        assert_eq!(parse_stty_size("24  80"), Some(80));
+        assert_eq!(parse_stty_size("40 0\n"), None);
+        assert_eq!(parse_stty_size("40\n"), None);
+        assert_eq!(parse_stty_size("not a size"), None);
     }
 }

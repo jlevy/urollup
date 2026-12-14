@@ -342,6 +342,9 @@ pub fn ingest_discovery_with_admission(
     let (unreadable_diag, unreadable_gaps) =
         super::unreadable_path_losses(&discovery.unreadable, "Antigravity");
 
+    let active_decoding =
+        if discovery.sources.is_empty() { decoding.without_progress() } else { *decoding };
+    let decoding = &active_decoding;
     let workers = decoding.begin(Agent::Antigravity, discovery.sources.len())?;
     let loaded = if discovery.sources.is_empty() {
         LoadedSummaries::default()

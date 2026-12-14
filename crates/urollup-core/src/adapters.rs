@@ -409,6 +409,13 @@ impl<'a> Decoding<'a> {
         self
     }
 
+    /// Returns a copy of this decoding configuration with any progress handle detached.
+    #[must_use]
+    pub const fn without_progress(mut self) -> Self {
+        self.progress = None;
+        self
+    }
+
     /// Records one completed source file's bytes and scanned JSONL records, if a progress
     /// handle is attached.
     pub(crate) fn record_decoded(&self, entry: &ManifestEntry) {
@@ -900,5 +907,52 @@ mod tests {
         assert_eq!(project_name_from_cwd(r"C:\"), None);
         assert_eq!(project_name_from_cwd(r"C:\.."), None);
         assert_eq!(project_name_from_cwd(""), None);
+    }
+
+    #[test]
+    fn empty_discovery_ingestion_leaves_progress_phase_and_scope_unchanged() {
+        use crate::progress::{Progress, ProgressPhase, ProgressScope};
+        use crate::sources::roots::Discovery;
+
+        let admission = MemoryAdmission::unlimited();
+        let slot = super::worker_slot(&[]);
+        let progress = Progress::new();
+        progress.set_agent_scope(Agent::Codex, 0, 2);
+        progress.enter(ProgressPhase::Indexing);
+
+        let decoding = Decoding::new(&admission, workers(1), slot).with_progress(&progress);
+        let expected_scope =
+            Some(ProgressScope::Agent { agent: Agent::Codex, position: 0, count: 2 });
+
+        let codex = super::codex_rollout::ingest_discovery_with_admission(
+            Discovery::default(),
+            false,
+            &decoding,
+        )
+        .expect("empty codex discovery succeeds");
+        assert_eq!(codex.ledger.requests.len(), 0);
+        assert_eq!(progress.snapshot().phase, ProgressPhase::Indexing);
+        assert_eq!(progress.snapshot().scope, expected_scope);
+
+        let claude = super::claude_project::ingest_discovery_with_admission(
+            Discovery::default(),
+            false,
+            &decoding,
+        )
+        .expect("empty claude discovery succeeds");
+        assert_eq!(claude.ledger.requests.len(), 0);
+        assert_eq!(progress.snapshot().phase, ProgressPhase::Indexing);
+        assert_eq!(progress.snapshot().scope, expected_scope);
+
+        let antigravity = super::antigravity::ingest_discovery_with_admission(
+            Discovery::default(),
+            &[],
+            false,
+            &decoding,
+        )
+        .expect("empty antigravity discovery succeeds");
+        assert_eq!(antigravity.ledger.requests.len(), 0);
+        assert_eq!(progress.snapshot().phase, ProgressPhase::Indexing);
+        assert_eq!(progress.snapshot().scope, expected_scope);
     }
 }
