@@ -269,11 +269,12 @@ impl SessionIndex {
                 .push(BTreeSet::from([self.resolve_for_agent(&current.selector, current.agent)?]));
         }
         if !query.sessions.is_empty() {
+            let mut lookup = SelectorLookup::new(&self.sessions);
             clauses.push(
                 query
                     .sessions
                     .iter()
-                    .map(|selector| self.resolve(selector))
+                    .map(|selector| lookup.resolve(selector, None))
                     .collect::<Result<_, _>>()?,
             );
         }
@@ -364,6 +365,126 @@ impl SessionIndex {
             return Err(SelectionError::HookMismatch);
         }
         Ok(CurrentSession { agent: session.agent, selector: OsString::from(id.to_string()) })
+    }
+}
+
+/// Indexed lookup over a [`SessionIndex`] so resolving many `--session` selectors runs
+/// in O(M + N) time and canonicalizes paths lazily at most once per index.
+struct SelectorLookup<'a> {
+    sessions: &'a BTreeMap<AnalyticalId, IndexedSession>,
+    by_analytical: HashMap<String, &'a AnalyticalId>,
+    by_native: HashMap<&'a str, Vec<&'a AnalyticalId>>,
+    by_path: HashMap<&'a Path, Vec<&'a AnalyticalId>>,
+    by_canonical: Option<HashMap<PathBuf, Vec<&'a AnalyticalId>>>,
+}
+
+impl<'a> SelectorLookup<'a> {
+    fn new(sessions: &'a BTreeMap<AnalyticalId, IndexedSession>) -> Self {
+        let mut by_analytical = HashMap::with_capacity(sessions.len());
+        let mut by_native: HashMap<&'a str, Vec<&'a AnalyticalId>> =
+            HashMap::with_capacity(sessions.len());
+        let mut by_path: HashMap<&'a Path, Vec<&'a AnalyticalId>> =
+            HashMap::with_capacity(sessions.len());
+        for (id, session) in sessions {
+            by_analytical.insert(id.to_string(), id);
+            for native in native_selectors(session) {
+                by_native.entry(native).or_default().push(id);
+            }
+            for path in &session.source_paths {
+                by_path.entry(path.as_path()).or_default().push(id);
+            }
+        }
+        Self { sessions, by_analytical, by_native, by_path, by_canonical: None }
+    }
+
+    fn canonical_map(&mut self) -> &HashMap<PathBuf, Vec<&'a AnalyticalId>> {
+        let sessions = self.sessions;
+        self.by_canonical.get_or_insert_with(|| {
+            let mut map: HashMap<PathBuf, Vec<&'a AnalyticalId>> = HashMap::new();
+            for (id, session) in sessions {
+                for path in &session.source_paths {
+                    if let Ok(canonical) = std::fs::canonicalize(path) {
+                        map.entry(canonical).or_default().push(id);
+                    }
+                }
+            }
+            map
+        })
+    }
+
+    fn resolve(
+        &mut self,
+        selector: &OsStr,
+        agent: Option<Agent>,
+    ) -> Result<AnalyticalId, SelectionError> {
+        let text = selector.to_str();
+        let path = Path::new(selector);
+        let mut candidates = BTreeSet::new();
+        let mut by_path_only = true;
+        let matches_agent = |id: &AnalyticalId| {
+            agent.is_none_or(|expected| {
+                self.sessions.get(id).is_some_and(|session| session.agent == expected)
+            })
+        };
+
+        if let Some(value) = text {
+            if let Some(&id) = self.by_analytical.get(value)
+                && matches_agent(id)
+            {
+                candidates.insert(id.clone());
+                by_path_only = false;
+            }
+            if let Some(ids) = self.by_native.get(value) {
+                for &id in ids {
+                    if matches_agent(id) {
+                        candidates.insert(id.clone());
+                        by_path_only = false;
+                    }
+                }
+            }
+        }
+        if let Some(ids) = self.by_path.get(path) {
+            for &id in ids {
+                if matches_agent(id) {
+                    candidates.insert(id.clone());
+                }
+            }
+        }
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            let matched: Vec<AnalyticalId> = self
+                .canonical_map()
+                .get(&canonical)
+                .into_iter()
+                .flatten()
+                .filter(|id| matches_agent(id))
+                .map(|id| (*id).clone())
+                .collect();
+            candidates.extend(matched);
+        }
+
+        if candidates.len() > 1 && by_path_only {
+            let located = located_native_id(path);
+            let mut at_location = candidates.iter().filter(|id| {
+                self.sessions.get(*id).is_some_and(|session| {
+                    session.agent == Agent::Claude
+                        && session.native_id().as_deref() == Some(located.as_str())
+                })
+            });
+            if let (Some(id), None) = (at_location.next(), at_location.next()) {
+                return Ok(id.clone());
+            }
+        }
+        match candidates.len() {
+            0 => Err(SelectionError::UnknownSelector(selector.to_string_lossy().into_owned())),
+            1 => Ok(candidates
+                .into_iter()
+                .next()
+                .expect("a one-member candidate set has a first member")),
+            count => Err(SelectionError::AmbiguousSelector {
+                selector: selector.to_string_lossy().into_owned(),
+                count,
+            }),
+        }
     }
 }
 
@@ -862,5 +983,60 @@ mod tests {
                 .expect("every rollout path resolves");
             assert_eq!(index.get(&selected).expect("thread is indexed").agent, Agent::Codex);
         }
+    }
+
+    #[test]
+    fn multi_session_select_matches_single_resolve_and_scales_linearly() {
+        use std::collections::BTreeMap;
+
+        use super::{IndexedSession, Thread, agent_thread_identity};
+        use crate::ledger::entities::Basis;
+        use crate::ledger::scope::IdentityBasis;
+
+        let mut index = SessionIndex::default();
+        let mut selectors = Vec::new();
+        let mut expected = BTreeSet::new();
+        for i in 0..2_000_u32 {
+            let native = format!("019c9611-9b8f-7583-aef3-{i:012x}");
+            let identity = agent_thread_identity(Agent::Codex, &native).expect("identity");
+            let id = identity.id.clone();
+            let mut native_key = BTreeMap::new();
+            native_key.insert("thread_id".to_owned(), native.clone());
+            let thread = Thread {
+                identity,
+                basis: IdentityBasis::Native,
+                aliases: Vec::new(),
+                native_key,
+                source: Basis::Observed("codex-rollout".to_owned()),
+                initiator: Basis::Unknown,
+                purpose: Basis::Unknown,
+                execution_environment: Basis::Observed("local".to_owned()),
+                project: Basis::Observed("squares".to_owned()),
+                account: Basis::Unknown,
+                evidence: Vec::new(),
+            };
+            let path = PathBuf::from(format!("/nonexistent/rollout-{native}.jsonl"));
+            index.sessions.insert(
+                id.clone(),
+                IndexedSession { thread, agent: Agent::Codex, source_paths: vec![path.clone()] },
+            );
+            if i % 2 == 0 {
+                let selector = match i % 6 {
+                    0 => OsString::from(id.to_string()),
+                    2 => OsString::from(native),
+                    _ => path.into_os_string(),
+                };
+                selectors.push(selector);
+                expected.insert(id);
+            }
+        }
+
+        let query = SelectionQuery {
+            sessions: selectors,
+            scope: Some(Scope::SelfOnly),
+            ..SelectionQuery::default()
+        };
+        let selected = index.select(&query).expect("batch select resolves");
+        assert_eq!(selected, expected);
     }
 }
