@@ -19,6 +19,7 @@ pub mod accounting;
 pub mod adapters;
 pub mod artifacts;
 pub mod ledger;
+pub mod progress;
 pub mod query;
 pub mod selection;
 pub mod sources;

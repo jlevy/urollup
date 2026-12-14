@@ -402,7 +402,7 @@ fn ingest(agent: Agent, root: &Path, count: usize) -> Ingested {
                 discovery,
                 &[root.to_owned()],
                 true,
-                &Decoding { admission: &admission, workers: workers(count), slot },
+                &Decoding::new(&admission, workers(count), slot),
             )
         }
         Agent::Pi => unreachable!("Pi has no adapter"),
@@ -477,7 +477,7 @@ fn ingest_tracked(agent: Agent, roots: &[PathBuf], count: usize) -> Tracked {
         margin.store(u64::MAX, Ordering::Relaxed);
     }
     TRACKING.store(true, Ordering::Relaxed);
-    let decoding = Decoding { admission: &admission, workers: workers(count), slot: 0 };
+    let decoding = Decoding::new(&admission, workers(count), 0);
     let ingested = match agent {
         Agent::Claude => {
             claude_project::ingest_discovery_with_admission(discovery, true, &decoding)
@@ -1588,7 +1588,7 @@ fn ingest_both_tracked(codex: &Path, claude: &Path, count: usize) -> (Tracked, I
         margin.store(u64::MAX, Ordering::Relaxed);
     }
     TRACKING.store(true, Ordering::Relaxed);
-    let decoding = Decoding { admission: &admission, workers: workers(count), slot: 0 };
+    let decoding = Decoding::new(&admission, workers(count), 0);
     let codex = codex_rollout::ingest_discovery_with_admission(codex_discovery, true, &decoding)
         .expect("the Codex home ingests");
     let claude = claude_project::ingest_discovery_with_admission(claude_discovery, true, &decoding)

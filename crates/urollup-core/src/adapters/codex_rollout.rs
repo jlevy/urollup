@@ -881,7 +881,7 @@ pub fn ingest_discovery_with_capacity(
     ingest_discovery_with_admission(
         discovery,
         missing_is_error,
-        &Decoding { admission: &admission, workers, slot },
+        &Decoding::new(&admission, workers, slot),
     )
 }
 
@@ -923,6 +923,9 @@ pub fn ingest_discovery_with_admission(
     let (unreadable_diag, unreadable_gaps) =
         super::unreadable_path_losses(&discovery.unreadable, "Codex");
 
+    let active_decoding =
+        if discovery.sources.is_empty() { decoding.without_progress() } else { *decoding };
+    let decoding = &active_decoding;
     let threads = decoding.begin(Agent::Codex, discovery.sources.len())?;
     let thread_ids = Arc::new(thread_ids_from_locators(
         discovery.sources.iter().map(|source| source.locator.as_str()),
@@ -931,7 +934,11 @@ pub fn ingest_discovery_with_admission(
         &discovery.sources,
         threads,
         |source| source_weight(&source.files),
-        |source| decode_rollout(source, &thread_ids, decoding),
+        |source| -> Result<(ManifestEntry, DecodedRollout), AdapterError> {
+            let result = decode_rollout(source, &thread_ids, decoding)?;
+            decoding.record_decoded(&result.0);
+            Ok(result)
+        },
     );
     if let Some(refusal) = decoding.admission.refusal() {
         return Err(refusal.into());

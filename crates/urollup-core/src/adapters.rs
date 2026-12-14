@@ -16,6 +16,7 @@ use crate::ledger::identity::AnalyticalId;
 use crate::ledger::reconcile::{
     Ledger, ReconcileError, ReconcileInput, ReconcileStage, RevisionSelector, reconcile_with_stages,
 };
+use crate::progress::{Progress, ProgressPhase};
 use crate::selection::Agent;
 use crate::sources::evidence::EvidenceRef;
 use crate::sources::manifest::{
@@ -391,9 +392,38 @@ pub struct Decoding<'a> {
     pub workers: NonZeroUsize,
     /// One worker slot `b` in bytes, the same for both agents ([`worker_slot`]).
     pub slot: u64,
+    /// Optional polled progress handle updated per decoded source and at phase transitions.
+    pub progress: Option<&'a Progress>,
 }
 
-impl Decoding<'_> {
+impl<'a> Decoding<'a> {
+    /// Constructs a [`Decoding`] configuration with no attached progress handle.
+    pub const fn new(admission: &'a MemoryAdmission, workers: NonZeroUsize, slot: u64) -> Self {
+        Self { admission, workers, slot, progress: None }
+    }
+
+    /// Attaches `progress` to this decoding configuration.
+    #[must_use]
+    pub const fn with_progress(mut self, progress: &'a Progress) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// Returns a copy of this decoding configuration with any progress handle detached.
+    #[must_use]
+    pub const fn without_progress(mut self) -> Self {
+        self.progress = None;
+        self
+    }
+
+    /// Records one completed source file's bytes and scanned JSONL records, if a progress
+    /// handle is attached.
+    pub(crate) fn record_decoded(&self, entry: &ManifestEntry) {
+        if let Some(progress) = self.progress {
+            progress.add_decoded(1, entry.file_len, entry.counters.records);
+        }
+    }
+
     /// The threads decode runs on: `min(workers, slots)`, where the slot count is
     /// `clamp(⌊B / (8 × H × b)⌋, 1, max(8, workers))`. It depends only on the budget, `b`
     /// and an explicit worker count past eight, and fewer threads never change a result.
@@ -502,6 +532,9 @@ impl Decoding<'_> {
     /// `estimate`, the modeled heap of building its observations, and refuses before
     /// construction allocates.
     pub(crate) fn construct(&self, agent: Agent, estimate: u64) -> Result<(), AdapterError> {
+        if let Some(progress) = self.progress {
+            progress.enter(ProgressPhase::Reconciling);
+        }
         Ok(self.admission.checkpoint(Phase::Construction(agent), estimate, &[])?)
     }
 
@@ -523,6 +556,9 @@ impl Decoding<'_> {
         held: u64,
         after: u64,
     ) -> Result<Ledger, AdapterError> {
+        if let Some(progress) = self.progress {
+            progress.enter(ProgressPhase::Reconciling);
+        }
         let counts = model::ReconcileCounts::of(&input);
         debug_assert!(
             meets_thread_precondition(&input),
@@ -570,7 +606,14 @@ impl Decoding<'_> {
     /// Commits `agent`'s ingest: releases its phase charges and discovery hold and holds
     /// what it retains ([`Retained`]).
     pub(crate) fn commit(&self, agent: Agent, ingested: &Ingested) -> Result<(), AdapterError> {
-        Ok(self.admission.commit(agent, Retained::of(agent, ingested).total())?)
+        self.admission.commit(agent, Retained::of(agent, ingested).total())?;
+        if let Some(progress) = self.progress {
+            progress.add_reconciled(
+                u64::try_from(ingested.threads.len()).unwrap_or(u64::MAX),
+                u64::try_from(ingested.ledger.requests.len()).unwrap_or(u64::MAX),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -773,7 +816,7 @@ mod tests {
         admission.raise_hold(Hold::Coordinating, slot).unwrap();
         admission.raise_hold(Hold::Coordinating, slot / 2).unwrap();
         assert_eq!(admission.charged(), slot, "a smaller hold keeps the larger");
-        let decoding = Decoding { admission: &admission, workers: workers(8), slot };
+        let decoding = Decoding::new(&admission, workers(8), slot);
         assert_eq!(decoding.threads(), workers(2));
         assert_eq!(decoding.begin(Agent::Codex, 1_000).unwrap(), workers(2));
         assert_eq!(
@@ -789,7 +832,7 @@ mod tests {
         assert_eq!(one.begin(Agent::Claude, 1_000).unwrap(), workers(1));
         assert_eq!(admission.charged(), 2 * slot + model::work_order(1_000));
         let unlimited = MemoryAdmission::unlimited();
-        let many = Decoding { admission: &unlimited, workers: workers(16), slot };
+        let many = Decoding::new(&unlimited, workers(16), slot);
         assert_eq!(many.begin(Agent::Codex, 0).unwrap(), workers(16));
     }
 
@@ -799,7 +842,7 @@ mod tests {
         let budget = ProcessModel::DEFAULT.baseline + slot;
         let admission =
             MemoryAdmission::new(MemoryBudget::exact(budget, "test"), ProcessModel::DEFAULT);
-        let decoding = Decoding { admission: &admission, workers: workers(8), slot };
+        let decoding = Decoding::new(&admission, workers(8), slot);
         let error = decoding.begin(Agent::Codex, 0).unwrap_err();
         let super::AdapterError::Capacity(CapacityError::Memory { phase, estimate, .. }) = error
         else {
@@ -864,5 +907,52 @@ mod tests {
         assert_eq!(project_name_from_cwd(r"C:\"), None);
         assert_eq!(project_name_from_cwd(r"C:\.."), None);
         assert_eq!(project_name_from_cwd(""), None);
+    }
+
+    #[test]
+    fn empty_discovery_ingestion_leaves_progress_phase_and_scope_unchanged() {
+        use crate::progress::{Progress, ProgressPhase, ProgressScope};
+        use crate::sources::roots::Discovery;
+
+        let admission = MemoryAdmission::unlimited();
+        let slot = super::worker_slot(&[]);
+        let progress = Progress::new();
+        progress.set_agent_scope(Agent::Codex, 0, 2);
+        progress.enter(ProgressPhase::Indexing);
+
+        let decoding = Decoding::new(&admission, workers(1), slot).with_progress(&progress);
+        let expected_scope =
+            Some(ProgressScope::Agent { agent: Agent::Codex, position: 0, count: 2 });
+
+        let codex = super::codex_rollout::ingest_discovery_with_admission(
+            Discovery::default(),
+            false,
+            &decoding,
+        )
+        .expect("empty codex discovery succeeds");
+        assert_eq!(codex.ledger.requests.len(), 0);
+        assert_eq!(progress.snapshot().phase, ProgressPhase::Indexing);
+        assert_eq!(progress.snapshot().scope, expected_scope);
+
+        let claude = super::claude_project::ingest_discovery_with_admission(
+            Discovery::default(),
+            false,
+            &decoding,
+        )
+        .expect("empty claude discovery succeeds");
+        assert_eq!(claude.ledger.requests.len(), 0);
+        assert_eq!(progress.snapshot().phase, ProgressPhase::Indexing);
+        assert_eq!(progress.snapshot().scope, expected_scope);
+
+        let antigravity = super::antigravity::ingest_discovery_with_admission(
+            Discovery::default(),
+            &[],
+            false,
+            &decoding,
+        )
+        .expect("empty antigravity discovery succeeds");
+        assert_eq!(antigravity.ledger.requests.len(), 0);
+        assert_eq!(progress.snapshot().phase, ProgressPhase::Indexing);
+        assert_eq!(progress.snapshot().scope, expected_scope);
     }
 }

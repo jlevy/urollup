@@ -112,10 +112,13 @@ and pricing semantics, and the planned reusable workflow.
 For the 0.1.0 terminal contract, automatic color is limited to interactive human-facing
 output (`table` and `text`) and can always be disabled with `--color never` or
 `NO_COLOR`; `--color always` and `FORCE_COLOR` support an explicitly forced human
-presentation. Interactive human-facing commands show a transient scan indicator by
-default; progress is written to stderr and `--no-progress` always disables it.
-Redirected, piped, Markdown and machine-readable (`json`, `jsonl`, `yaml`) workflows
-stay plain and noninteractive.
+presentation. Interactive human-facing commands show a transient, single-line stderr
+progress indicator across discovery, decoding, reconciliation, indexing, and summarizing
+after a 500 ms delay; `--progress <auto|always|never>` controls it (`always` keeps live
+stderr progress at an interactive terminal even for JSON/YAML output, while
+`--no-progress` always disables it).
+Redirected, piped, `CI`, Markdown and machine-readable (`json`, `jsonl`, `yaml`)
+workflows stay plain and noninteractive.
 
 ## Status
 

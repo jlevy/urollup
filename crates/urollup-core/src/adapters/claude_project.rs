@@ -720,7 +720,7 @@ pub fn ingest_discovery_with_capacity(
     ingest_discovery_with_admission(
         discovery,
         missing_is_error,
-        &Decoding { admission: &admission, workers, slot },
+        &Decoding::new(&admission, workers, slot),
     )
 }
 
@@ -752,12 +752,19 @@ pub fn ingest_discovery_with_admission(
     let (unreadable_diag, unreadable_gaps) =
         super::unreadable_path_losses(&discovery.unreadable, "Claude Code");
 
+    let active_decoding =
+        if discovery.sources.is_empty() { decoding.without_progress() } else { *decoding };
+    let decoding = &active_decoding;
     let threads = decoding.begin(Agent::Claude, discovery.sources.len())?;
     let decoded = try_read_in_parallel(
         &discovery.sources,
         threads,
         |source| source_weight(&source.files),
-        |source| decode_source(source, decoding),
+        |source| -> Result<DecodedSource, AdapterError> {
+            let result = decode_source(source, decoding)?;
+            decoding.record_decoded(&result.entry);
+            Ok(result)
+        },
     );
     if let Some(refusal) = decoding.admission.refusal() {
         return Err(refusal.into());
