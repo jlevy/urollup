@@ -10,7 +10,7 @@
 //! and erases the line with `\r\x1b[2K` before any report output or diagnostic is written.
 
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -69,13 +69,43 @@ impl ProgressIo {
     }
 }
 
-/// Terminal column width from `COLUMNS` when valid, or [`FALLBACK_WIDTH`] (`80`).
+/// Terminal column width from `COLUMNS` when valid, probed from `/dev/tty` via `stty size`
+/// on Unix terminals when `COLUMNS` is unset, or [`FALLBACK_WIDTH`] (`80`).
 pub(crate) fn stderr_width() -> usize {
-    env::var("COLUMNS")
+    if let Some(width) = env::var("COLUMNS")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|width| *width > 0)
-        .unwrap_or(FALLBACK_WIDTH)
+    {
+        return width;
+    }
+    probe_terminal_width().unwrap_or(FALLBACK_WIDTH)
+}
+
+#[cfg(unix)]
+fn probe_terminal_width() -> Option<usize> {
+    if !io::stderr().is_terminal() {
+        return None;
+    }
+    let tty = std::fs::File::open("/dev/tty").ok()?;
+    let output = std::process::Command::new("stty")
+        .arg("size")
+        .stdin(tty)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let mut parts = text.split_whitespace();
+    let _rows = parts.next()?;
+    parts.next()?.parse::<usize>().ok().filter(|width| *width > 0)
+}
+
+#[cfg(not(unix))]
+fn probe_terminal_width() -> Option<usize> {
+    None
 }
 
 /// State of the single progress line on stderr.
@@ -196,6 +226,7 @@ fn redraw_until_stopped(
 ) {
     let mut wait = timing.delay;
     let mut spinner_step = 0_usize;
+    let mut cached_width = 0_usize;
     loop {
         match stopped.recv_timeout(wait) {
             Err(RecvTimeoutError::Timeout) => {}
@@ -205,7 +236,12 @@ fn redraw_until_stopped(
         let Some(facts) = frame_facts(&progress.snapshot()) else {
             continue;
         };
-        let frame = render_frame(&facts, started.elapsed(), spinner_step, width(), plan.color);
+        // Probe terminal width on the first visible frame and once per 10 ticks (~1 s)
+        // so resizes take effect without spawning a width probe on every 100 ms redraw.
+        if cached_width == 0 || spinner_step.is_multiple_of(10) {
+            cached_width = width();
+        }
+        let frame = render_frame(&facts, started.elapsed(), spinner_step, cached_width, plan.color);
         let mut state = line.lock();
         if state.stopped {
             return;
@@ -306,7 +342,7 @@ mod tests {
         let frames: Vec<&str> = text.split(ERASE_LINE).collect();
         assert_eq!(frames[0], "");
         assert!(
-            frames[1].starts_with("⠋ codex (1/2)   Decoding      40%   4 / 10 files"),
+            frames[1].starts_with("⠋ codex (1/2)       · Decoding    ·  40% ·  4 / 10 files"),
             "{frames:?}"
         );
         assert!(frames[2].starts_with('⠙'));

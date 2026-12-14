@@ -150,6 +150,9 @@ pub(crate) struct FrameFacts {
     pub phase: Phase,
     /// Active scope label (for example `codex (1/3)`, `claude`, or `all`).
     pub scope: Option<String>,
+    /// Fixed column width reserved for `scope` when padded, so switching agents never
+    /// shifts subsequent columns horizontally.
+    pub scope_width: usize,
     /// Directories walked during discovery.
     pub dirs: u64,
     /// Logical source files discovered during root walks.
@@ -180,6 +183,18 @@ pub(crate) fn format_scope(scope: ProgressScope) -> String {
     }
 }
 
+/// Fixed width reserved for the scope slot: wide enough for `antigravity (3/3)` (17
+/// columns) in multi-agent runs so agent transitions never shift later segments, or the
+/// exact label width in single-agent runs where the scope never changes.
+fn scope_fixed_width(scope: Option<ProgressScope>, label: Option<&str>) -> usize {
+    match (scope, label) {
+        (Some(ProgressScope::All), _) => SCOPE_MULTI_AGENT_WIDTH,
+        (Some(ProgressScope::Agent { count, .. }), _) if count > 1 => SCOPE_MULTI_AGENT_WIDTH,
+        (Some(ProgressScope::Agent { .. }), Some(text)) => text_columns(text),
+        (Some(ProgressScope::Agent { .. }), None) | (None, _) => 0,
+    }
+}
+
 /// Maps a core [`ProgressSnapshot`] into [`FrameFacts`], returning `None` while the handle
 /// is still in [`ProgressPhase::Starting`].
 pub(crate) fn frame_facts(snapshot: &ProgressSnapshot) -> Option<FrameFacts> {
@@ -191,9 +206,12 @@ pub(crate) fn frame_facts(snapshot: &ProgressSnapshot) -> Option<FrameFacts> {
         ProgressPhase::Indexing => Phase::Indexing,
         ProgressPhase::Summarizing => Phase::Summarizing,
     };
+    let scope = snapshot.scope.map(format_scope);
+    let scope_width = scope_fixed_width(snapshot.scope, scope.as_deref());
     Some(FrameFacts {
         phase,
-        scope: snapshot.scope.map(format_scope),
+        scope,
+        scope_width,
         dirs: snapshot.dirs,
         sources_discovered: snapshot.sources_discovered,
         decode: snapshot.decode,
@@ -225,9 +243,17 @@ const WIDE_COUNT_COLUMNS: usize = 9;
 /// Fixed column width for binary byte sizes (`1023 GiB`).
 const BYTES_COLUMNS: usize = 8;
 
-/// Fixed column width for the scope slot when padded (`antigravity (3/3)` = 17 chars; keep
-/// standard width 12 for `codex (1/3)` / `claude (2/3)` so common labels stay aligned).
-const SCOPE_PADDED_WIDTH: usize = 12;
+/// Fixed column width for elapsed duration (`999.9 s`).
+const ELAPSED_COLUMNS: usize = 7;
+
+/// Fixed column width for cumulative file throughput (`99,999`).
+const RATE_FILES_COLUMNS: usize = 6;
+
+/// Fixed column width for cumulative byte throughput (`999.9 MiB/s`).
+const RATE_BYTES_COLUMNS: usize = 11;
+
+/// Fixed column width for multi-agent scope labels (`antigravity (3/3)` = 17 columns).
+const SCOPE_MULTI_AGENT_WIDTH: usize = 17;
 
 const STYLE_SPINNER: AnsiStyle = AnsiColor::Cyan.on_default();
 const STYLE_SCOPE: AnsiStyle = AnsiColor::BrightCyan.on_default().bold();
@@ -312,7 +338,7 @@ fn whole_percent(done: u64, total: u64) -> u64 {
 }
 
 /// Cumulative decode throughput shown only after five seconds, matching `fdu`.
-fn decode_rates(facts: &FrameFacts, elapsed: Duration) -> Option<String> {
+fn decode_rates(facts: &FrameFacts, elapsed: Duration) -> Option<(String, String)> {
     if elapsed <= Duration::from_secs(5)
         || !matches!(facts.phase, Phase::Decoding | Phase::Reconciling)
     {
@@ -334,12 +360,12 @@ fn decode_rates(facts: &FrameFacts, elapsed: Duration) -> Option<String> {
     let bytes_per_sec =
         u128::from(facts.bytes_read).saturating_mul(1_000_000_000).saturating_add(nanos / 2)
             / nanos;
-    let rate_text = if bytes_per_sec >= 1_073_741_824 {
+    let byte_rate = if bytes_per_sec >= 1_073_741_824 {
         format!("{} GiB/s", scaled_decimal(bytes_per_sec, 1_073_741_824, 1))
     } else {
         format!("{} MiB/s", scaled_decimal(bytes_per_sec, mib_unit, 1))
     };
-    Some(format!("{} files/s, {rate_text}", human_count(files_per_sec)))
+    Some((human_count(files_per_sec), byte_rate))
 }
 
 const fn char_columns(c: char) -> usize {
@@ -420,13 +446,14 @@ impl FactsSlot {
 struct Slots {
     spinner: char,
     scope: Option<String>,
+    scope_width: usize,
     scope_padded: bool,
     phase: &'static str,
     phase_padded: bool,
     aligned: bool,
     facts: FactsSlot,
     elapsed: Option<String>,
-    rates: Option<String>,
+    rates: Option<(String, String)>,
 }
 
 impl Slots {
@@ -478,6 +505,7 @@ impl Slots {
         Self {
             spinner: SPINNER[step % SPINNER.len()],
             scope: facts.scope.clone(),
+            scope_width: facts.scope_width,
             scope_padded: true,
             phase: facts.phase.word(),
             phase_padded: true,
@@ -492,6 +520,7 @@ impl Slots {
         Self {
             spinner: SPINNER[step % SPINNER.len()],
             scope: None,
+            scope_width: 0,
             scope_padded: false,
             phase: phase.word(),
             phase_padded: false,
@@ -508,11 +537,14 @@ impl Slots {
         if let Some(scope) = &self.scope {
             segments.push((scope.clone(), Some(STYLE_SCOPE)));
             let pad = if self.scope_padded {
-                SCOPE_PADDED_WIDTH.saturating_sub(text_columns(scope))
+                self.scope_width.saturating_sub(text_columns(scope))
             } else {
                 0
             };
-            segments.push((" ".repeat(2 + pad), None));
+            if pad > 0 {
+                segments.push((" ".repeat(pad), None));
+            }
+            segments.push((" · ".to_owned(), Some(STYLE_DIM)));
         }
         segments.push((self.phase.to_owned(), Some(STYLE_PHASE)));
         if self.phase_padded {
@@ -527,7 +559,8 @@ impl Slots {
         match &self.facts {
             FactsSlot::None => {}
             FactsSlot::Discovery { files, dirs } => {
-                segments.push((format!("  {}", align(files, SHORT_COUNT_COLUMNS)), None));
+                segments.push((" · ".to_owned(), Some(STYLE_DIM)));
+                segments.push((align(files, SHORT_COUNT_COLUMNS), None));
                 segments.push((" files".to_owned(), Some(STYLE_DIM)));
                 if let Some(dirs) = dirs {
                     segments.push((" · ".to_owned(), Some(STYLE_DIM)));
@@ -537,7 +570,12 @@ impl Slots {
             }
             FactsSlot::Decode { percent, done, total, bytes, records } => {
                 let done = align(done, total.chars().count());
-                segments.push((format!("  {percent}  {done}"), None));
+                let percent_text =
+                    if self.aligned { percent.clone() } else { percent.trim().to_owned() };
+                segments.push((" · ".to_owned(), Some(STYLE_DIM)));
+                segments.push((percent_text, None));
+                segments.push((" · ".to_owned(), Some(STYLE_DIM)));
+                segments.push((done, None));
                 segments.push((" / ".to_owned(), Some(STYLE_DIM)));
                 segments.push((total.clone(), None));
                 segments.push((" files".to_owned(), Some(STYLE_DIM)));
@@ -552,7 +590,8 @@ impl Slots {
                 }
             }
             FactsSlot::Summary { sessions, requests, bytes } => {
-                segments.push((format!("  {}", align(sessions, SHORT_COUNT_COLUMNS)), None));
+                segments.push((" · ".to_owned(), Some(STYLE_DIM)));
+                segments.push((align(sessions, SHORT_COUNT_COLUMNS), None));
                 segments.push((" sessions".to_owned(), Some(STYLE_DIM)));
                 if let Some(requests) = requests {
                     segments.push((" · ".to_owned(), Some(STYLE_DIM)));
@@ -566,15 +605,16 @@ impl Slots {
             }
         }
         if let Some(elapsed) = &self.elapsed {
-            let facts_present = !matches!(&self.facts, FactsSlot::None);
-            segments.push(if facts_present {
-                (" · ".to_owned(), Some(STYLE_DIM))
-            } else {
-                ("  ".to_owned(), None)
-            });
-            segments.push((elapsed.clone(), Some(STYLE_DIM)));
-            if let Some(rates) = &self.rates {
-                segments.push((format!(" ({rates})"), Some(STYLE_DIM)));
+            segments.push((" · ".to_owned(), Some(STYLE_DIM)));
+            segments.push((align(elapsed, ELAPSED_COLUMNS), Some(STYLE_DIM)));
+            if let Some((files_rate, bytes_rate)) = &self.rates {
+                segments.push((" · ".to_owned(), Some(STYLE_DIM)));
+                segments.push((
+                    format!("{} files/s", align(files_rate, RATE_FILES_COLUMNS)),
+                    Some(STYLE_DIM),
+                ));
+                segments.push((" · ".to_owned(), Some(STYLE_DIM)));
+                segments.push((align(bytes_rate, RATE_BYTES_COLUMNS), Some(STYLE_DIM)));
             }
         }
         segments
@@ -631,9 +671,10 @@ fn paint_segment(text: &str, style: Option<AnsiStyle>, color: bool) -> String {
 ///
 /// Always leaves the final terminal column empty (`width.saturating_sub(1)`) so terminals
 /// do not auto-wrap onto a second line. When the full frame exceeds that budget, it
-/// shrinks deterministically: optional throughput rates drop first, then scope/phase
-/// padding, then fixed-column alignment, then secondary counters (`records`/`dirs`/`requests`),
-/// then bytes, then scope elision, and finally minimal `spinner + phase`.
+/// shrinks deterministically while keeping fixed-width numeric alignment as long as
+/// possible: optional throughput rates drop first, then secondary counters
+/// (`records`/`dirs`/`requests`), then scope/phase padding, then bytes, then numeric
+/// alignment, then scope elision, and finally minimal `spinner + phase`.
 ///
 /// The returned string omits the leading `\r\x1b[2K`; `progress_ticker` prepends it.
 pub(crate) fn render_frame(
@@ -650,17 +691,17 @@ pub(crate) fn render_frame(
         slots.rates = None;
     }
     if slots.columns() > limit {
+        slots.facts.drop_secondary();
+    }
+    if slots.columns() > limit {
         slots.scope_padded = false;
         slots.phase_padded = false;
     }
     if slots.columns() > limit {
-        slots.aligned = false;
-    }
-    if slots.columns() > limit {
-        slots.facts.drop_secondary();
-    }
-    if slots.columns() > limit {
         slots.facts.drop_bytes();
+    }
+    if slots.columns() > limit {
+        slots.aligned = false;
     }
     if slots.columns() > limit
         && let Some(scope) = &slots.scope
@@ -729,6 +770,7 @@ mod tests {
         FrameFacts {
             phase,
             scope: Some("codex (1/3)".to_owned()),
+            scope_width: SCOPE_MULTI_AGENT_WIDTH,
             dirs: 84,
             sources_discovered: 2_860,
             decode: Some((1_204, 2_860)),
@@ -794,6 +836,7 @@ mod tests {
         let discovering = FrameFacts {
             phase: Phase::Discovering,
             scope: Some("codex (1/3)".to_owned()),
+            scope_width: SCOPE_MULTI_AGENT_WIDTH,
             dirs: 84,
             sources_discovered: 1_240,
             decode: None,
@@ -804,30 +847,31 @@ mod tests {
         };
         assert_eq!(
             render_frame(&discovering, ms(600), 0, 120, false),
-            "⠋ codex (1/3)   Discovering    1,240 files ·     84 dirs · 0.6 s"
+            "⠋ codex (1/3)       · Discovering ·   1,240 files ·     84 dirs ·   0.6 s"
         );
 
         let decoding = decode_facts(Phase::Decoding);
         assert_eq!(
             render_frame(&decoding, ms(3_100), 2, 120, false),
-            "⠹ codex (1/3)   Decoding      42%  1,204 / 2,860 files ·  418 MiB ·   412,309 records · 3.1 s"
+            "⠹ codex (1/3)       · Decoding    ·  42% · 1,204 / 2,860 files ·  418 MiB ·   412,309 records ·   3.1 s"
         );
 
         // After 5 seconds, cumulative throughput rates appear when width permits.
         assert_eq!(
-            render_frame(&decoding, ms(6_000), 4, 140, false),
-            "⠼ codex (1/3)   Decoding      42%  1,204 / 2,860 files ·  418 MiB ·   412,309 records · 6.0 s (201 files/s, 69.7 MiB/s)"
+            render_frame(&decoding, ms(6_000), 4, 150, false),
+            "⠼ codex (1/3)       · Decoding    ·  42% · 1,204 / 2,860 files ·  418 MiB ·   412,309 records ·   6.0 s ·    201 files/s ·  69.7 MiB/s"
         );
 
         let reconciling = decode_facts(Phase::Reconciling);
         assert_eq!(
             render_frame(&reconciling, ms(4_200), 5, 120, false),
-            "⠴ codex (1/3)   Reconciling   42%  1,204 / 2,860 files ·  418 MiB ·   412,309 records · 4.2 s"
+            "⠴ codex (1/3)       · Reconciling ·  42% · 1,204 / 2,860 files ·  418 MiB ·   412,309 records ·   4.2 s"
         );
 
         let summarizing = FrameFacts {
             phase: Phase::Summarizing,
             scope: Some("all".to_owned()),
+            scope_width: SCOPE_MULTI_AGENT_WIDTH,
             dirs: 142,
             sources_discovered: 3_990,
             decode: Some((3_990, 3_990)),
@@ -838,8 +882,59 @@ mod tests {
         };
         assert_eq!(
             render_frame(&summarizing, ms(11_200), 7, 120, false),
-            "⠧ all           Summarizing    3,412 sessions ·   184,920 requests ·  2.9 GiB · 11.2 s"
+            "⠧ all               · Summarizing ·   3,412 sessions ·   184,920 requests ·  2.9 GiB ·  11.2 s"
         );
+    }
+
+    #[test]
+    fn fixed_width_segments_stay_aligned_across_agent_and_counter_updates() {
+        let bullet_positions = |frame: &str| -> Vec<usize> {
+            frame.chars().enumerate().filter_map(|(i, c)| (c == '·').then_some(i)).collect()
+        };
+        let early = FrameFacts {
+            phase: Phase::Decoding,
+            scope: Some("codex (1/3)".to_owned()),
+            scope_width: SCOPE_MULTI_AGENT_WIDTH,
+            dirs: 10,
+            sources_discovered: 30_085,
+            decode: Some((5, 30_085)),
+            bytes_read: 512,
+            records: 42,
+            sessions: 0,
+            requests: 0,
+        };
+        let mid = FrameFacts {
+            phase: Phase::Decoding,
+            scope: Some("claude (2/3)".to_owned()),
+            scope_width: SCOPE_MULTI_AGENT_WIDTH,
+            dirs: 40,
+            sources_discovered: 30_085,
+            decode: Some((4_865, 30_085)),
+            bytes_read: 12 * 1_073_741_824,
+            records: 412_309,
+            sessions: 0,
+            requests: 0,
+        };
+        let late = FrameFacts {
+            phase: Phase::Reconciling,
+            scope: Some("antigravity (3/3)".to_owned()),
+            scope_width: SCOPE_MULTI_AGENT_WIDTH,
+            dirs: 80,
+            sources_discovered: 30_085,
+            decode: Some((30_085, 30_085)),
+            bytes_read: 24 * 1_073_741_824,
+            records: 3_982_110,
+            sessions: 0,
+            requests: 0,
+        };
+        let f1 = render_frame(&early, ms(600), 0, 150, false);
+        let f2 = render_frame(&mid, ms(22_900), 1, 150, false);
+        let f3 = render_frame(&late, ms(142_300), 2, 150, false);
+        // Leading 6 bullets (scope, phase, %, files, bytes, records -> elapsed) stay fixed.
+        assert_eq!(&bullet_positions(&f1)[..6], &bullet_positions(&f2)[..6], "{f1}\n{f2}");
+        assert_eq!(&bullet_positions(&f2)[..6], &bullet_positions(&f3)[..6], "{f2}\n{f3}");
+        // Rates also stay fixed-width once both frames are past the 5 s threshold.
+        assert_eq!(bullet_positions(&f2), bullet_positions(&f3), "{f2}\n{f3}");
     }
 
     #[test]
@@ -854,6 +949,7 @@ mod tests {
         let facts = FrameFacts {
             phase: Phase::Discovering,
             scope: Some("claude".to_owned()),
+            scope_width: "claude".len(),
             dirs: 0,
             sources_discovered: 0,
             decode: None,
@@ -865,7 +961,7 @@ mod tests {
         assert_eq!(
             render_frame(&facts, ms(600), 0, 100, true),
             format!(
-                "{CYAN}⠋{RESET} {scope_style}claude{scope_reset}        {BOLD}Discovering{RESET}  {DIM}0.6 s{RESET}"
+                "{CYAN}⠋{RESET} {scope_style}claude{scope_reset}{DIM} · {RESET}{BOLD}Discovering{RESET}{DIM} ·   0.6 s{RESET}"
             )
         );
     }
@@ -873,7 +969,7 @@ mod tests {
     #[test]
     fn frame_shrinks_cleanly_across_widths_and_never_wraps() {
         let decoding = decode_facts(Phase::Decoding);
-        for width in [140, 110, 90, 80, 70, 55, 40, 25, 18, 10, 4] {
+        for width in [150, 140, 110, 90, 80, 70, 55, 40, 25, 18, 10, 4] {
             let plain = render_frame(&decoding, ms(6_000), 2, width, false);
             assert!(
                 plain.chars().count() < width,
@@ -881,10 +977,10 @@ mod tests {
                 plain.chars().count()
             );
         }
-        // At 80 columns, rates + padding + alignment + records drop while keeping % / files / bytes / elapsed.
+        // At 80 columns, rates + records + scope/phase padding drop while keeping fixed-width numeric slots and consistent bullets.
         assert_eq!(
             render_frame(&decoding, ms(6_000), 2, 80, false),
-            "⠹ codex (1/3)  Decoding   42%  1,204 / 2,860 files · 418 MiB · 6.0 s"
+            "⠹ codex (1/3) · Decoding ·  42% · 1,204 / 2,860 files ·  418 MiB ·   6.0 s"
         );
         // Below 20 columns, minimal spinner + phase (truncated if narrower than the word).
         assert_eq!(render_frame(&decoding, ms(6_000), 2, 18, false), "⠹ Decoding");
