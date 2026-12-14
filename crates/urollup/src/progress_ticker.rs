@@ -10,7 +10,7 @@
 //! and erases the line with `\r\x1b[2K` before any report output or diagnostic is written.
 
 use std::env;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -84,6 +84,8 @@ pub(crate) fn stderr_width() -> usize {
 
 #[cfg(unix)]
 fn probe_terminal_width() -> Option<usize> {
+    use std::io::IsTerminal as _;
+
     if !io::stderr().is_terminal() {
         return None;
     }
