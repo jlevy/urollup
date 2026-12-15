@@ -2358,3 +2358,317 @@ fn project_filter_codex_scans_header_window_past_line_one_and_multi_hop_forks() 
         assert_eq!(sq_doc["diagnostics"], all_doc["diagnostics"]);
     }
 }
+
+#[test]
+fn project_filter_claude_matches_unnarrowed_across_progress_subagents_sidecars_and_cross_project_dedup()
+ {
+    let project_tokens_from_all = |doc: &serde_json::Value, project: &str| -> u64 {
+        doc["breakdowns"]["project"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["value"] == project)
+            .map_or(0, |row| row["tokens"]["total"].as_u64().unwrap())
+    };
+
+    // 1. `progress` nested `data.message.cwd` without top-level `cwd`.
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let claude_root = sandbox.path().join("claude");
+        let dir = claude_root.join("projects/-Users-dev-wrk-squares");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("sess-prog.jsonl"),
+            concat!(
+                r#"{"type":"progress","sessionId":"sess-prog","timestamp":"2026-10-23T10:00:00Z","data":{"message":{"type":"assistant","sessionId":"sess-prog","uuid":"u1","cwd":"/Users/dev/wrk/squares","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":50}}}}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"u1","sessionId":"sess-prog","timestamp":"2026-10-23T10:00:01Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":50}}}"#,
+                "\n",
+            ),
+        )
+        .expect("write progress cwd transcript");
+
+        let src = claude_root.to_str().unwrap();
+        let (code, all_doc, err) = run_json(&[
+            "report",
+            "--all",
+            "--group-by",
+            "project",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(project_tokens_from_all(&all_doc, "squares"), 250);
+
+        let (code, sq_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(sq_doc["totals"]["tokens"]["total"], 250);
+        assert_eq!(sq_doc["diagnostics"], all_doc["diagnostics"]);
+    }
+
+    // 2. Copied-then-continued multi-session subagent file.
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let claude_root = sandbox.path().join("claude");
+        let sub_dir = claude_root.join("projects/-Users-dev-wrk-other/sess-oth/subagents");
+        std::fs::create_dir_all(&sub_dir).expect("sub dir");
+        std::fs::write(
+            sub_dir.join("agent-sub1.jsonl"),
+            concat!(
+                r#"{"type":"assistant","uuid":"u1","sessionId":"sess-oth","cwd":"/Users/dev/wrk/other","timestamp":"2026-10-23T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"u2","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":50}}}"#,
+                "\n",
+            ),
+        )
+        .expect("write continued subagent");
+
+        let src = claude_root.to_str().unwrap();
+        let (code, all_doc, err) = run_json(&[
+            "report",
+            "--all",
+            "--group-by",
+            "project",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(project_tokens_from_all(&all_doc, "squares"), 250);
+
+        let (code, sq_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(sq_doc["totals"]["tokens"]["total"], 250);
+        assert_eq!(sq_doc["diagnostics"], all_doc["diagnostics"]);
+    }
+
+    // 3. Cross-session `.meta.json` `toolUseId` spawn linkage (`squares` vs `packing`).
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let claude_root = sandbox.path().join("claude");
+        let sq_dir = claude_root.join("projects/-Users-dev-wrk-squares");
+        let oth_sub = claude_root.join("projects/-Users-dev-wrk-other/sess-oth/subagents");
+        std::fs::create_dir_all(&sq_dir).expect("sq dir");
+        std::fs::create_dir_all(&oth_sub).expect("oth sub");
+        std::fs::write(
+            sq_dir.join("sess-sq.jsonl"),
+            r#"{"type":"assistant","uuid":"u-sq","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:00:00Z","message":{"id":"m-sq","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_spawn_1"}],"usage":{"input_tokens":100,"output_tokens":50}}}
+"#,
+        )
+        .expect("write issuer");
+        std::fs::write(
+            oth_sub.join("agent-sub1.jsonl"),
+            r#"{"type":"assistant","uuid":"u-sub","sessionId":"sess-oth","cwd":"/Users/dev/wrk/squares/packing","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m-sub","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":20}}}
+"#,
+        )
+        .expect("write spawned subagent");
+        std::fs::write(
+            oth_sub.join("agent-sub1.meta.json"),
+            r#"{"agentType":"worker","toolUseId":"toolu_spawn_1"}"#,
+        )
+        .expect("write sidecar");
+
+        let src = claude_root.to_str().unwrap();
+        let (code, all_doc, err) = run_json(&[
+            "report",
+            "--all",
+            "--group-by",
+            "project",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(project_tokens_from_all(&all_doc, "squares"), 210);
+        assert_eq!(project_tokens_from_all(&all_doc, "packing"), 0);
+
+        let (code, sq_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(sq_doc["totals"]["tokens"]["total"], 210);
+
+        let (code, pack_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "packing",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(pack_doc["totals"]["tokens"]["total"].as_u64().unwrap_or(0), 0);
+        assert_eq!(pack_doc["totals"]["requests"]["owned"], 0);
+    }
+
+    // 4. Rewritten-`sessionId` shared `uuid`/`message.id` cross-project dedup.
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let claude_root = sandbox.path().join("claude");
+        let oth_dir = claude_root.join("projects/-Users-dev-wrk-other");
+        let sq_dir = claude_root.join("projects/-Users-dev-wrk-squares");
+        std::fs::create_dir_all(&oth_dir).expect("oth dir");
+        std::fs::create_dir_all(&sq_dir).expect("sq dir");
+        std::fs::write(
+            oth_dir.join("sess-orig.jsonl"),
+            r#"{"type":"assistant","uuid":"u-shared","sessionId":"sess-orig","cwd":"/Users/dev/wrk/other","timestamp":"2026-10-23T10:00:00Z","message":{"id":"m-shared","model":"claude-opus-5-5","usage":{"input_tokens":900,"output_tokens":200}}}
+"#,
+        )
+        .expect("write orig");
+        std::fs::write(
+            sq_dir.join("sess-fork.jsonl"),
+            concat!(
+                r#"{"type":"assistant","uuid":"u-shared","sessionId":"sess-fork","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m-shared","model":"claude-opus-5-5","usage":{"input_tokens":900,"output_tokens":200}}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"u-own","sessionId":"sess-fork","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:02:00Z","message":{"id":"m-own","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":50}}}"#,
+                "\n",
+            ),
+        )
+        .expect("write fork");
+
+        let src = claude_root.to_str().unwrap();
+        let (code, all_doc, err) = run_json(&[
+            "report",
+            "--all",
+            "--group-by",
+            "project",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(project_tokens_from_all(&all_doc, "squares"), 250);
+
+        let (code, sq_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(sq_doc["totals"]["tokens"]["total"], 250);
+        assert_eq!(sq_doc["diagnostics"], all_doc["diagnostics"]);
+    }
+
+    // 5. Cross-project `progress` nested copy (zero spurious `claude-nested-copy-without-original`).
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let claude_root = sandbox.path().join("claude");
+        let oth_dir = claude_root.join("projects/-Users-dev-wrk-other");
+        let sq_dir = claude_root.join("projects/-Users-dev-wrk-squares");
+        std::fs::create_dir_all(&oth_dir).expect("oth dir");
+        std::fs::create_dir_all(&sq_dir).expect("sq dir");
+        std::fs::write(
+            oth_dir.join("sess-oth.jsonl"),
+            r#"{"type":"assistant","uuid":"u-orig","sessionId":"sess-oth","cwd":"/Users/dev/wrk/other","timestamp":"2026-10-23T10:00:00Z","message":{"id":"m-orig","model":"claude-opus-5-5","usage":{"input_tokens":300,"output_tokens":100}}}
+"#,
+        )
+        .expect("write other orig");
+        std::fs::write(
+            sq_dir.join("sess-sq.jsonl"),
+            concat!(
+                r#"{"type":"progress","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:00:30Z","data":{"message":{"type":"assistant","sessionId":"sess-sq","uuid":"u-orig","message":{"id":"m-orig","model":"claude-opus-5-5","usage":{"input_tokens":300,"output_tokens":100}}}}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"u-sq","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m-sq","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":50}}}"#,
+                "\n",
+            ),
+        )
+        .expect("write sq nested copy");
+
+        let src = claude_root.to_str().unwrap();
+        let (code, all_doc, err) = run_json(&[
+            "report",
+            "--all",
+            "--group-by",
+            "project",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(project_tokens_from_all(&all_doc, "squares"), 250);
+        assert_eq!(all_doc["diagnostics"], serde_json::json!([]));
+
+        let (code, sq_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(sq_doc["totals"]["tokens"]["total"], 250);
+        assert_eq!(
+            sq_doc["diagnostics"],
+            serde_json::json!([]),
+            "cross-project progress nested copy must not emit spurious claude-nested-copy-without-original"
+        );
+    }
+}
