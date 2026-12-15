@@ -212,6 +212,7 @@ impl SessionIndex {
         agent: Option<Agent>,
     ) -> Result<AnalyticalId, SelectionError> {
         let text = selector.to_str();
+        let parsed_analytical = text.and_then(|value| AnalyticalId::parse(value).ok());
         let path = Path::new(selector);
         let canonical = std::fs::canonicalize(path).ok();
         let mut candidates = BTreeSet::new();
@@ -220,7 +221,7 @@ impl SessionIndex {
             if agent.is_some_and(|expected| session.agent != expected) {
                 continue;
             }
-            let analytical = text.is_some_and(|value| value == id.to_string());
+            let analytical = parsed_analytical.as_ref() == Some(id);
             let native = text.is_some_and(|value| native_selectors(session).contains(value));
             let source_path = session.source_paths.iter().any(|source| {
                 source == path
@@ -233,32 +234,7 @@ impl SessionIndex {
                 by_path_only &= !(analytical || native);
             }
         }
-        if candidates.len() > 1 && by_path_only {
-            // A Claude transcript can hold records of several threads, as a copied subagent
-            // transcript continued under the session that holds it does. Its path then names
-            // the thread its location implies, the one a hook's transcript path means.
-            let located = located_native_id(path);
-            let mut at_location = candidates.iter().filter(|id| {
-                self.sessions.get(*id).is_some_and(|session| {
-                    session.agent == Agent::Claude
-                        && session.native_id().as_deref() == Some(located.as_str())
-                })
-            });
-            if let (Some(id), None) = (at_location.next(), at_location.next()) {
-                return Ok(id.clone());
-            }
-        }
-        match candidates.len() {
-            0 => Err(SelectionError::UnknownSelector(selector.to_string_lossy().into_owned())),
-            1 => Ok(candidates
-                .into_iter()
-                .next()
-                .expect("a one-member candidate set has a first member")),
-            count => Err(SelectionError::AmbiguousSelector {
-                selector: selector.to_string_lossy().into_owned(),
-                count,
-            }),
-        }
+        finish_resolve(&self.sessions, selector, path, candidates, by_path_only)
     }
 
     /// Applies session selectors, agent filters and hierarchy scope.
@@ -268,14 +244,19 @@ impl SessionIndex {
             clauses
                 .push(BTreeSet::from([self.resolve_for_agent(&current.selector, current.agent)?]));
         }
-        if !query.sessions.is_empty() {
-            clauses.push(
-                query
-                    .sessions
-                    .iter()
-                    .map(|selector| self.resolve(selector))
-                    .collect::<Result<_, _>>()?,
-            );
+        match query.sessions.as_slice() {
+            [] => {}
+            [only] => {
+                clauses.push(BTreeSet::from([self.resolve(only)?]));
+            }
+            many => {
+                let mut lookup = SelectorLookup::new(&self.sessions);
+                clauses.push(
+                    many.iter()
+                        .map(|selector| lookup.resolve(selector))
+                        .collect::<Result<_, _>>()?,
+                );
+            }
         }
         if query.all {
             clauses.push(self.sessions.keys().cloned().collect());
@@ -364,6 +345,115 @@ impl SessionIndex {
             return Err(SelectionError::HookMismatch);
         }
         Ok(CurrentSession { agent: session.agent, selector: OsString::from(id.to_string()) })
+    }
+}
+
+fn finish_resolve(
+    sessions: &BTreeMap<AnalyticalId, IndexedSession>,
+    selector: &OsStr,
+    path: &Path,
+    candidates: BTreeSet<AnalyticalId>,
+    by_path_only: bool,
+) -> Result<AnalyticalId, SelectionError> {
+    if candidates.len() > 1 && by_path_only {
+        // A Claude transcript can hold records of several threads, as a copied subagent
+        // transcript continued under the session that holds it does. Its path then names
+        // the thread its location implies, the one a hook's transcript path means.
+        let located = located_native_id(path);
+        let mut at_location = candidates.iter().filter(|id| {
+            sessions.get(*id).is_some_and(|session| {
+                session.agent == Agent::Claude
+                    && session.native_id().as_deref() == Some(located.as_str())
+            })
+        });
+        if let (Some(id), None) = (at_location.next(), at_location.next()) {
+            return Ok(id.clone());
+        }
+    }
+    let mut iter = candidates.into_iter();
+    match (iter.next(), iter.next()) {
+        (None, _) => Err(SelectionError::UnknownSelector(selector.to_string_lossy().into_owned())),
+        (Some(id), None) => Ok(id),
+        (Some(_), Some(_)) => Err(SelectionError::AmbiguousSelector {
+            selector: selector.to_string_lossy().into_owned(),
+            count: 2 + iter.count(),
+        }),
+    }
+}
+
+/// Indexed lookup over a [`SessionIndex`] so resolving many `--session` selectors runs
+/// in O(M + N) time and canonicalizes paths lazily at most once per index.
+struct SelectorLookup<'a> {
+    sessions: &'a BTreeMap<AnalyticalId, IndexedSession>,
+    by_native: HashMap<&'a str, Vec<&'a AnalyticalId>>,
+    by_path: HashMap<&'a Path, Vec<&'a AnalyticalId>>,
+    by_canonical: Option<HashMap<PathBuf, Vec<&'a AnalyticalId>>>,
+}
+
+impl<'a> SelectorLookup<'a> {
+    fn new(sessions: &'a BTreeMap<AnalyticalId, IndexedSession>) -> Self {
+        let mut by_native: HashMap<&'a str, Vec<&'a AnalyticalId>> =
+            HashMap::with_capacity(sessions.len());
+        let mut by_path: HashMap<&'a Path, Vec<&'a AnalyticalId>> =
+            HashMap::with_capacity(sessions.len());
+        for (id, session) in sessions {
+            for native in native_selectors(session) {
+                by_native.entry(native).or_default().push(id);
+            }
+            for path in &session.source_paths {
+                by_path.entry(path.as_path()).or_default().push(id);
+            }
+        }
+        Self { sessions, by_native, by_path, by_canonical: None }
+    }
+
+    fn canonical_map(&mut self) -> &HashMap<PathBuf, Vec<&'a AnalyticalId>> {
+        let sessions = self.sessions;
+        self.by_canonical.get_or_insert_with(|| {
+            let mut map: HashMap<PathBuf, Vec<&'a AnalyticalId>> = HashMap::new();
+            for (id, session) in sessions {
+                for path in &session.source_paths {
+                    if let Ok(canonical) = std::fs::canonicalize(path) {
+                        map.entry(canonical).or_default().push(id);
+                    }
+                }
+            }
+            map
+        })
+    }
+
+    fn resolve(&mut self, selector: &OsStr) -> Result<AnalyticalId, SelectionError> {
+        let text = selector.to_str();
+        let path = Path::new(selector);
+        let mut candidates = BTreeSet::new();
+        let mut by_path_only = true;
+
+        if let Some(value) = text {
+            if let Ok(parsed) = AnalyticalId::parse(value)
+                && self.sessions.contains_key(&parsed)
+            {
+                candidates.insert(parsed);
+                by_path_only = false;
+            }
+            if let Some(ids) = self.by_native.get(value) {
+                for &id in ids {
+                    candidates.insert(id.clone());
+                    by_path_only = false;
+                }
+            }
+        }
+        if let Some(ids) = self.by_path.get(path) {
+            for &id in ids {
+                candidates.insert(id.clone());
+            }
+        }
+        if let Ok(canonical) = std::fs::canonicalize(path)
+            && let Some(ids) = self.canonical_map().get(&canonical)
+        {
+            candidates.extend(ids.iter().map(|&id| id.clone()));
+        }
+
+        finish_resolve(self.sessions, selector, path, candidates, by_path_only)
     }
 }
 
@@ -862,5 +952,263 @@ mod tests {
                 .expect("every rollout path resolves");
             assert_eq!(index.get(&selected).expect("thread is indexed").agent, Agent::Codex);
         }
+    }
+
+    #[test]
+    fn multi_session_select_matches_single_resolve_and_scales_linearly() {
+        use std::collections::BTreeMap;
+
+        use super::{IndexedSession, Thread, agent_thread_identity};
+        use crate::ledger::entities::Basis;
+        use crate::ledger::scope::IdentityBasis;
+
+        let mut index = SessionIndex::default();
+        let mut selectors = Vec::new();
+        let mut expected = BTreeSet::new();
+        for i in 0..2_000_u32 {
+            let native = format!("019c9611-9b8f-7583-aef3-{i:012x}");
+            let identity = agent_thread_identity(Agent::Codex, &native).expect("identity");
+            let id = identity.id.clone();
+            let mut native_key = BTreeMap::new();
+            native_key.insert("thread_id".to_owned(), native.clone());
+            let thread = Thread {
+                identity,
+                basis: IdentityBasis::Native,
+                aliases: Vec::new(),
+                native_key,
+                source: Basis::Observed("codex-rollout".to_owned()),
+                initiator: Basis::Unknown,
+                purpose: Basis::Unknown,
+                execution_environment: Basis::Observed("local".to_owned()),
+                project: Basis::Observed("squares".to_owned()),
+                account: Basis::Unknown,
+                evidence: Vec::new(),
+            };
+            let path = PathBuf::from(format!("/nonexistent/rollout-{native}.jsonl"));
+            index.sessions.insert(
+                id.clone(),
+                IndexedSession { thread, agent: Agent::Codex, source_paths: vec![path.clone()] },
+            );
+            if i % 2 == 0 {
+                let selector = match i % 6 {
+                    0 => OsString::from(id.to_string()),
+                    2 => OsString::from(native),
+                    _ => path.into_os_string(),
+                };
+                selectors.push(selector);
+                expected.insert(id);
+            }
+        }
+
+        let query = SelectionQuery {
+            sessions: selectors.clone(),
+            scope: Some(Scope::SelfOnly),
+            ..SelectionQuery::default()
+        };
+        let selected = index.select(&query).expect("batch select resolves");
+        assert_eq!(selected, expected);
+        for selector in selectors.iter().take(6) {
+            let single = index.resolve(selector).expect("single resolve matches batch");
+            assert!(selected.contains(&single));
+        }
+    }
+
+    fn synthetic_session(
+        agent: Agent,
+        native_thread_key: &str,
+        native_key: &[(&str, &str)],
+        source_paths: Vec<PathBuf>,
+    ) -> (crate::ledger::identity::AnalyticalId, super::IndexedSession) {
+        use std::collections::BTreeMap;
+
+        use super::{IndexedSession, Thread, agent_thread_identity};
+        use crate::ledger::entities::Basis;
+        use crate::ledger::scope::IdentityBasis;
+
+        let identity = agent_thread_identity(agent, native_thread_key).expect("identity");
+        let id = identity.id.clone();
+        let native_key: BTreeMap<String, String> =
+            native_key.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let thread = Thread {
+            identity,
+            basis: IdentityBasis::Native,
+            aliases: Vec::new(),
+            native_key,
+            source: Basis::Observed("synthetic".to_owned()),
+            initiator: Basis::Unknown,
+            purpose: Basis::Unknown,
+            execution_environment: Basis::Observed("local".to_owned()),
+            project: Basis::Observed("project".to_owned()),
+            account: Basis::Unknown,
+            evidence: Vec::new(),
+        };
+        (id, IndexedSession { thread, agent, source_paths })
+    }
+
+    #[test]
+    fn multi_session_select_resolves_non_canonical_and_symlink_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub");
+        let file_a = dir.path().join("rollout-a.jsonl");
+        let file_b = dir.path().join("rollout-b.jsonl");
+        std::fs::write(&file_a, "\n").expect("write a");
+        std::fs::write(&file_b, "\n").expect("write b");
+
+        let (id_a, sess_a) = synthetic_session(
+            Agent::Codex,
+            "019c9611-9b8f-7583-aef3-00000000000a",
+            &[("thread_id", "019c9611-9b8f-7583-aef3-00000000000a")],
+            vec![file_a.clone()],
+        );
+        let (id_b, sess_b) = synthetic_session(
+            Agent::Codex,
+            "019c9611-9b8f-7583-aef3-00000000000b",
+            &[("thread_id", "019c9611-9b8f-7583-aef3-00000000000b")],
+            vec![file_b.clone()],
+        );
+        let mut index = SessionIndex::default();
+        index.sessions.insert(id_a.clone(), sess_a);
+        index.sessions.insert(id_b.clone(), sess_b);
+
+        // Non-canonical `sub/..` misses `by_path` and exercises `SelectorLookup::canonical_map()`.
+        let non_canonical_a = sub.join("../rollout-a.jsonl");
+        assert_ne!(non_canonical_a, file_a);
+
+        #[cfg(unix)]
+        let selector_b = {
+            let link_b = dir.path().join("link-b.jsonl");
+            std::os::unix::fs::symlink(&file_b, &link_b).expect("symlink");
+            link_b.into_os_string()
+        };
+        #[cfg(not(unix))]
+        let selector_b = sub.join("../rollout-b.jsonl").into_os_string();
+
+        let selectors = vec![non_canonical_a.into_os_string(), selector_b];
+        let from_resolve: BTreeSet<_> =
+            selectors.iter().map(|s| index.resolve(s).expect("single resolve")).collect();
+        let from_select = index
+            .select(&SelectionQuery {
+                sessions: selectors,
+                scope: Some(Scope::SelfOnly),
+                ..SelectionQuery::default()
+            })
+            .expect("multi-session select resolves via canonical_map");
+        assert_eq!(from_select, BTreeSet::from([id_a, id_b]));
+        assert_eq!(from_select, from_resolve);
+    }
+
+    #[test]
+    fn multi_session_select_matches_resolve_on_claude_disambiguation_and_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original_session = "00000000-0000-4000-8000-001800000001";
+        let resumed_session = "00000000-0000-4000-8000-001800000002";
+        let agent_id = "a0000000000180001";
+        let subagents_dir = dir
+            .path()
+            .join("projects/-Users-example-project")
+            .join(resumed_session)
+            .join("subagents");
+        std::fs::create_dir_all(&subagents_dir).expect("subagents dir");
+        let shared_claude_path = subagents_dir.join(format!("agent-{agent_id}.jsonl"));
+        std::fs::write(&shared_claude_path, "\n").expect("write claude file");
+
+        let codex_shared_path = dir.path().join("ambiguous-codex.jsonl");
+        std::fs::write(&codex_shared_path, "\n").expect("write codex file");
+        let codex_unique_path = dir.path().join("unique-codex.jsonl");
+        std::fs::write(&codex_unique_path, "\n").expect("write unique codex file");
+
+        // Two Claude subagent threads share `shared_claude_path`; its location names `resumed_session/agent_id`.
+        let (orig_id, orig_sess) = synthetic_session(
+            Agent::Claude,
+            &format!("{original_session}/{agent_id}"),
+            &[("session_id", original_session), ("agent_id", agent_id)],
+            vec![shared_claude_path.clone()],
+        );
+        let (resumed_id, resumed_sess) = synthetic_session(
+            Agent::Claude,
+            &format!("{resumed_session}/{agent_id}"),
+            &[("session_id", resumed_session), ("agent_id", agent_id)],
+            vec![shared_claude_path.clone()],
+        );
+        // Two Codex threads share `codex_shared_path`, which cannot be disambiguated by path.
+        let (first_ambiguous_id, first_ambiguous_sess) = synthetic_session(
+            Agent::Codex,
+            "019c9611-9b8f-7583-aef3-0000000000c1",
+            &[("thread_id", "019c9611-9b8f-7583-aef3-0000000000c1")],
+            vec![codex_shared_path.clone()],
+        );
+        let (second_ambiguous_id, second_ambiguous_sess) = synthetic_session(
+            Agent::Codex,
+            "019c9611-9b8f-7583-aef3-0000000000c2",
+            &[("thread_id", "019c9611-9b8f-7583-aef3-0000000000c2")],
+            vec![codex_shared_path.clone()],
+        );
+        let (unique_id, unique_sess) = synthetic_session(
+            Agent::Codex,
+            "019c9611-9b8f-7583-aef3-0000000000c3",
+            &[("thread_id", "019c9611-9b8f-7583-aef3-0000000000c3")],
+            vec![codex_unique_path.clone()],
+        );
+
+        let mut index = SessionIndex::default();
+        for (id, sess) in [
+            (orig_id, orig_sess),
+            (resumed_id.clone(), resumed_sess),
+            (first_ambiguous_id, first_ambiguous_sess),
+            (second_ambiguous_id, second_ambiguous_sess),
+            (unique_id.clone(), unique_sess),
+        ] {
+            index.sessions.insert(id, sess);
+        }
+
+        // 1. Claude `by_path_only` disambiguation via `SelectorLookup` (`sessions.len() > 1`).
+        assert_eq!(index.resolve(shared_claude_path.as_os_str()).expect("resolve"), resumed_id);
+        let disambiguated = index
+            .select(&SelectionQuery {
+                sessions: vec![
+                    shared_claude_path.clone().into_os_string(),
+                    codex_unique_path.clone().into_os_string(),
+                ],
+                scope: Some(Scope::SelfOnly),
+                ..SelectionQuery::default()
+            })
+            .expect("multi-session select disambiguates Claude path");
+        assert_eq!(disambiguated, BTreeSet::from([resumed_id, unique_id]));
+
+        // 2. `UnknownSelector` parity via `SelectorLookup` (`sessions.len() > 1`).
+        let missing = OsString::from("does-not-exist-selector");
+        assert!(matches!(
+            index.resolve(&missing),
+            Err(SelectionError::UnknownSelector(ref s)) if s == "does-not-exist-selector"
+        ));
+        let err = index
+            .select(&SelectionQuery {
+                sessions: vec![codex_unique_path.clone().into_os_string(), missing],
+                scope: Some(Scope::SelfOnly),
+                ..SelectionQuery::default()
+            })
+            .expect_err("unknown selector errors");
+        assert!(matches!(
+            err,
+            SelectionError::UnknownSelector(ref s) if s == "does-not-exist-selector"
+        ));
+
+        // 3. `AmbiguousSelector` parity via `SelectorLookup` (`sessions.len() > 1`).
+        assert!(matches!(
+            index.resolve(codex_shared_path.as_os_str()),
+            Err(SelectionError::AmbiguousSelector { count: 2, .. })
+        ));
+        let err = index
+            .select(&SelectionQuery {
+                sessions: vec![
+                    codex_unique_path.into_os_string(),
+                    codex_shared_path.into_os_string(),
+                ],
+                scope: Some(Scope::SelfOnly),
+                ..SelectionQuery::default()
+            })
+            .expect_err("ambiguous selector errors");
+        assert!(matches!(err, SelectionError::AmbiguousSelector { count: 2, .. }));
     }
 }
