@@ -1487,3 +1487,139 @@ fn ux_polish_scaled_tokens_exact_ordering_bars_and_enriched_sessions_work_end_to
         "{full_diag_out}"
     );
 }
+
+#[test]
+fn project_filter_works_across_commands_and_matches_worktrees_and_subagents() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+
+    // Claude: `squares` main + `squares/packing` subagent + unrelated `other`.
+    let claude_root = sandbox.path().join("claude");
+    let sq_sub = claude_root.join("projects/-Users-dev-wrk-squares/sess-sq/subagents");
+    let oth_dir = claude_root.join("projects/-Users-dev-wrk-other");
+    std::fs::create_dir_all(&sq_sub).expect("claude sq dirs");
+    std::fs::create_dir_all(&oth_dir).expect("claude oth dir");
+    std::fs::write(
+        claude_root.join("projects/-Users-dev-wrk-squares/sess-sq.jsonl"),
+        r#"{"type":"assistant","uuid":"u1","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"cache_read_input_tokens":50,"output_tokens":25}}}
+"#,
+    )
+    .expect("write claude sq");
+    std::fs::write(
+        sq_sub.join("agent-sub1.jsonl"),
+        r#"{"type":"assistant","uuid":"u2","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares/packing","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":40,"cache_read_input_tokens":10,"output_tokens":15}}}
+"#,
+    )
+    .expect("write claude sub");
+    std::fs::write(
+        oth_dir.join("sess-oth.jsonl"),
+        r#"{"type":"assistant","uuid":"u3","sessionId":"sess-oth","cwd":"/Users/dev/wrk/other","timestamp":"2026-10-23T10:02:00Z","message":{"id":"m3","model":"claude-opus-5-5","usage":{"input_tokens":900,"output_tokens":100}}}
+"#,
+    )
+    .expect("write claude oth");
+
+    // Empty `--project` is a usage error (exit 2).
+    let empty_err = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--project",
+            "  ",
+            "--source",
+            claude_root.to_str().unwrap(),
+            "--no-default-sources",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(empty_err.status.code(), Some(2));
+
+    // `urollup report --project squares` (without `--all`) defaults to `--all`, includes the
+    // `squares/packing` subagent (175 + 65 = 240 tokens), and excludes `other` (1000 tokens).
+    let report_json = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            claude_root.to_str().unwrap(),
+            "--no-default-sources",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(
+        report_json.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&report_json.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&report_json.stdout).unwrap();
+    assert_eq!(doc["query"]["projects"], serde_json::json!(["squares"]));
+    assert_eq!(doc["totals"]["requests"]["owned"], 2);
+    assert_eq!(doc["totals"]["tokens"]["total"], 240);
+
+    // Human & Markdown headers show `Projects squares`.
+    let report_text = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "text",
+            "--color",
+            "never",
+            "--timezone",
+            "UTC",
+            "--source",
+            claude_root.to_str().unwrap(),
+            "--no-default-sources",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(report_text.status.code(), Some(0));
+    let text_out = String::from_utf8(report_text.stdout).unwrap();
+    assert!(text_out.contains("Projects squares"), "{text_out}");
+
+    // Comma-delimited union works on `sessions` and `daily`.
+    let sessions_json = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "sessions",
+            "--project",
+            "squares,other",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            claude_root.to_str().unwrap(),
+            "--no-default-sources",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(sessions_json.status.code(), Some(0));
+    let sessions_doc: serde_json::Value = serde_json::from_slice(&sessions_json.stdout).unwrap();
+    assert_eq!(sessions_doc["query"]["projects"], serde_json::json!(["other", "squares"]));
+    assert_eq!(sessions_doc["rows"].as_array().unwrap().len(), 3);
+
+    let daily_json = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "daily",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            claude_root.to_str().unwrap(),
+            "--no-default-sources",
+        ])
+        .output()
+        .expect("urollup runs");
+    assert_eq!(daily_json.status.code(), Some(0));
+    let daily_doc: serde_json::Value = serde_json::from_slice(&daily_json.stdout).unwrap();
+    assert_eq!(daily_doc["query"]["projects"], serde_json::json!(["squares"]));
+    assert_eq!(daily_doc["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(daily_doc["rows"][0]["tokens"]["total"], 240);
+}

@@ -2969,6 +2969,19 @@ pub fn line_session(line: &[u8]) -> Option<String> {
     LineHead::read(line, false, false, true).ok()?.session.map(Cow::into_owned)
 }
 
+/// The working directory a Claude transcript line names: its `cwd` string, read by the
+/// rule decoding applies to every line, without building a JSON document.
+///
+/// A line that is not a valid JSON document, or whose `cwd` is missing, empty, or not a
+/// string, names none, and a repeated key keeps its last value.
+pub fn line_cwd(line: &[u8]) -> Option<String> {
+    LineHead::read(line, false, true, false)
+        .ok()?
+        .cwd
+        .filter(|cwd| !cwd.is_empty())
+        .map(Cow::into_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;

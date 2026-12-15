@@ -66,8 +66,9 @@ urollup daily --all --last 14
 # Per-session inventory (top 20 by token volume)
 urollup sessions --all --top 20
 
-# Filter by agent, local date window, and timezone
+# Filter by agent, project, local date window, and timezone
 urollup report --all --full --agent claude,codex --since 2026-12-01 --until 2026-12-31 --timezone UTC
+urollup report --project my-repo --full --format text
 
 # Machine-readable structured outputs for scripts or analysis
 urollup report --all --full --format json
@@ -85,8 +86,8 @@ Run `urollup --help` or `urollup <command> --help` for the complete flag referen
 
 | Surface | Options |
 | --- | --- |
-| Commands | `report` (default `--current`, or `--all` with `--source`), `daily` (default `--all`), `sessions` (default `--all`), `skill` (`--install`, `--user`, `--agent-base <DIR>`) |
-| Selection | `--current`, `--session <SELECTOR>` (repeatable), `--all`, `--scope self\|descendants`, `--agent claude\|codex\|antigravity` (repeatable/comma), `--since <DATE_OR_INSTANT>`, `--until <DATE_OR_INSTANT>`, `--timezone <IANA>` |
+| Commands | `report` (default `--current`, or `--all` with `--source` or `--project`), `daily` (default `--all`), `sessions` (default `--all`), `skill` (`--install`, `--user`, `--agent-base <DIR>`) |
+| Selection | `--current`, `--session <SELECTOR>` (repeatable), `--all`, `--scope self\|descendants`, `--agent claude\|codex\|antigravity` (repeatable/comma), `--project <PROJECT>` (repeatable/comma; `unknown` matches unattributed threads), `--since <DATE_OR_INSTANT>`, `--until <DATE_OR_INSTANT>`, `--timezone <IANA>` |
 | Views (`report`) | `--full` (shorthand for `--view full`), `--view summary,breakdowns,daily,agents,sessions,full`, `--group-by agent,project,account,model,effort` |
 | Row Bounds | `--last <N\|all>` (`daily`, or `report` with `daily`/`agents`/`full`; `--full` defaults to trailing 14 active days unless `--last` or `--since`/`--until` is set), `--top <N>` (`report` and `sessions`; rolls remaining rows into an `other` row in human/Markdown output while keeping JSON/JSONL/YAML complete) |
 | Formats | `--format table\|text\|markdown\|md\|json\|jsonl\|yaml`, `--bar-size <N>` (default `10` for `text`, `0` for `table`; `0` hides bars; 8-step fractional Unicode bars, peak-scaled on `daily`), `--exact` (exact comma-separated token integers in human/Markdown output instead of scaled `K`/`M`/`B`/`T` units), `--compact`, `--no-cost`, `--color auto\|always\|never`, `--no-progress` |

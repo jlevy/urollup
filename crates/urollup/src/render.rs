@@ -1367,6 +1367,9 @@ fn write_query(output: &mut String, query: &urollup_core::query::QueryMetadata) 
     if !query.agents.is_empty() {
         let _ = write!(output, "  Agents {}", query.agents.join(","));
     }
+    if !query.projects.is_empty() {
+        let _ = write!(output, "  Projects {}", query.projects.join(","));
+    }
     if let Some(since) = &query.since {
         let _ = write!(output, "  Since {since}");
     }
@@ -1377,7 +1380,11 @@ fn write_query(output: &mut String, query: &urollup_core::query::QueryMetadata) 
 }
 
 fn write_empty_hint(output: &mut String, query: &urollup_core::query::QueryMetadata) {
-    if query.since.is_some() || query.until.is_some() || !query.agents.is_empty() {
+    if query.since.is_some()
+        || query.until.is_some()
+        || !query.agents.is_empty()
+        || !query.projects.is_empty()
+    {
         let _ =
             writeln!(output, "No matching sessions or requests found for the requested filter.");
     } else if query.selection != "all" {
@@ -2434,6 +2441,9 @@ fn write_markdown_query_header(
     );
     if !query.agents.is_empty() {
         let _ = write!(output, " · **Agents:** `{}`", query.agents.join(","));
+    }
+    if !query.projects.is_empty() {
+        let _ = write!(output, " · **Projects:** `{}`", query.projects.join(","));
     }
     if let Some(since) = &query.since {
         let _ = write!(output, " · **Since:** `{since}`");
@@ -4187,5 +4197,25 @@ mod tests {
         let mut scaled_colored = String::new();
         scaled_and_multi.write_to(&mut scaled_colored, true);
         assert_eq!(strip_ansi(&scaled_colored), out_scaled);
+    }
+
+    #[test]
+    fn query_header_and_empty_hint_render_projects_in_human_and_markdown() {
+        let utc = ResolvedTimeZone::resolve(Some("UTC")).expect("UTC");
+        let query = QueryMetadata::new("report", "all", Scope::SelfOnly, &utc)
+            .with_agents(vec!["codex".to_owned()])
+            .with_projects(vec!["fdu".to_owned(), "squares".to_owned()]);
+        let mut human = String::new();
+        super::write_query(&mut human, &query);
+        super::write_empty_hint(&mut human, &query);
+        assert!(human.contains("Agents codex  Projects fdu,squares"), "{human}");
+        assert!(
+            human.contains("No matching sessions or requests found for the requested filter."),
+            "{human}"
+        );
+
+        let mut md = String::new();
+        super::write_markdown_query_header(&mut md, "# urollup report", &query);
+        assert!(md.contains("· **Agents:** `codex` · **Projects:** `fdu,squares`"), "{md}");
     }
 }

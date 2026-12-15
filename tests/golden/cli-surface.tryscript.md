@@ -35,7 +35,7 @@ Trustworthy token, cost and usage rollups from Claude Code, Codex and Antigravit
 Usage: urollup [OPTIONS] <COMMAND>
 
 Commands:
-  report    Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
+  report    Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source or --project)
   daily     Calendar rollup by day (default: --all)
   sessions  One row per session (default: --all)
   skill     Print or install the urollup agent skill
@@ -135,7 +135,7 @@ own; it never combines dimensions.
 
 ```console
 $ urollup report -h
-Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
+Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source or --project)
 
 Usage: urollup report [OPTIONS]
 
@@ -154,9 +154,10 @@ Options:
       --exact                    Show exact comma-separated token integers instead of scaled K/M/B/T units in human output
       --timezone <ZONE>          IANA timezone for calendar grouping; defaults to the system timezone
       --agent <AGENT>            Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
+      --project <PROJECT>        Restrict selection to one or more projects (use `unknown` for unattributed threads); repeatable and comma-delimited
       --since <DATE_OR_INSTANT>  Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
-      --until <DATE_OR_INSTANT>  Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
       --group-by <DIMENSION>     One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: agent, project, account, model, effort]
+      --until <DATE_OR_INSTANT>  Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
       --source <PATH>            Add a source root or JSONL artifact; repeatable
       --no-default-sources       Read only paths named by --source
       --max-ram <SIZE>           Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
@@ -214,7 +215,7 @@ $ urollup
 ! Usage: urollup [OPTIONS] <COMMAND>
 !
 ! Commands:
-!   report    Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
+!   report    Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source or --project)
 !   daily     Calendar rollup by day (default: --all)
 !   sessions  One row per session (default: --all)
 !   skill     Print or install the urollup agent skill

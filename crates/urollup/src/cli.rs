@@ -153,7 +153,7 @@ enum ColorWhen {
 
 #[derive(Clone, Debug, Subcommand)]
 enum Command {
-    /// Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source)
+    /// Session report: totals, cost, cache, coverage, request sizes and separate breakdowns (default: --current, or --all with --source or --project)
     Report(ReportArgs),
     /// Calendar rollup by day (default: --all)
     Daily(DailyArgs),
@@ -250,6 +250,10 @@ struct SelectionArgs {
     /// Restrict selection to one or more agents; repeatable and comma-delimited
     #[arg(long = "agent", value_enum, value_delimiter = ',', value_name = "AGENT")]
     agents: Vec<AgentArg>,
+
+    /// Restrict selection to one or more projects (use `unknown` for unattributed threads); repeatable and comma-delimited
+    #[arg(long = "project", value_delimiter = ',', value_name = "PROJECT")]
+    projects: Vec<String>,
 
     /// Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
     #[arg(long, value_name = "DATE_OR_INSTANT")]
@@ -789,6 +793,16 @@ impl Corpus {
             query,
             &admission,
         )?;
+        if !query.projects.is_empty() {
+            narrow_discoveries_by_project(
+                &mut claude_discovery,
+                &mut codex_discovery,
+                &mut antigravity_discovery,
+                &antigravity_roots,
+                &query.projects,
+                &admission,
+            );
+        }
         stats.phase("discovery", started);
         let total_sources = u64::try_from(
             codex_discovery
@@ -1257,6 +1271,280 @@ fn narrow_discoveries(
         antigravity.sources.clear();
     }
     Ok(true)
+}
+
+/// Sound pre-decode project narrowing: keeps every source family that might contain a
+/// thread matching `projects` (including any source whose header or metadata is unreadable,
+/// missing `cwd`, or ambiguous) and drops only families whose headers conclusively report
+/// non-matching projects.
+fn narrow_discoveries_by_project(
+    claude: &mut Discovery,
+    codex: &mut Discovery,
+    antigravity: &mut Discovery,
+    antigravity_roots: &[PathBuf],
+    projects: &BTreeSet<String>,
+    admission: &MemoryAdmission,
+) {
+    let wants_unknown = projects.contains("unknown");
+    narrow_claude_by_project(claude, projects, wants_unknown, admission);
+    narrow_codex_by_project(codex, projects, wants_unknown, admission);
+    narrow_antigravity_by_project(antigravity, antigravity_roots, projects, wants_unknown);
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PeekedProject {
+    /// Conclusive project name derived from the first `cwd` in the header window.
+    Named(String),
+    /// Header reached EOF (or complete `session_meta`) without a `cwd`, so project is `unknown`.
+    Missing,
+    /// Header could not be read or exhausted the peek window before proving a project.
+    Unknown,
+}
+
+impl PeekedProject {
+    fn may_match(&self, projects: &BTreeSet<String>, wants_unknown: bool) -> bool {
+        match self {
+            Self::Named(name) => projects.contains(name),
+            Self::Missing => wants_unknown,
+            Self::Unknown => true,
+        }
+    }
+}
+
+fn narrow_antigravity_by_project(
+    discovery: &mut Discovery,
+    app_data_roots: &[PathBuf],
+    projects: &BTreeSet<String>,
+    wants_unknown: bool,
+) {
+    if discovery.sources.is_empty() {
+        return;
+    }
+    let Some(summary_projects) = antigravity::summary_projects(app_data_roots, discovery) else {
+        return;
+    };
+    discovery.sources.retain(|source| {
+        let conv_id = antigravity::conversation_id_for_source(source);
+        match summary_projects.get(&conv_id).and_then(Option::as_deref) {
+            Some(project) => projects.contains(project),
+            None => wants_unknown,
+        }
+    });
+}
+
+fn narrow_claude_by_project(
+    discovery: &mut Discovery,
+    projects: &BTreeSet<String>,
+    wants_unknown: bool,
+    admission: &MemoryAdmission,
+) {
+    if discovery.sources.is_empty() {
+        return;
+    }
+    let mut families_per_source: Vec<(Vec<SourceFamily>, bool)> =
+        Vec::with_capacity(discovery.sources.len());
+    let mut matching_families: BTreeSet<SourceFamily> = BTreeSet::new();
+
+    for source in &discovery.sources {
+        let (families, peeked) = claude_project_peek(source, admission);
+        let matches = peeked.may_match(projects, wants_unknown);
+        if matches {
+            matching_families.extend(families.iter().cloned());
+        }
+        families_per_source.push((families, matches));
+    }
+
+    discovery.sources = std::mem::take(&mut discovery.sources)
+        .into_iter()
+        .zip(families_per_source)
+        .filter_map(|(source, (families, matches))| {
+            (matches || families.iter().any(|family| matching_families.contains(family)))
+                .then_some(source)
+        })
+        .collect();
+}
+
+fn claude_project_peek(
+    source: &DiscoveredSource,
+    admission: &MemoryAdmission,
+) -> (Vec<SourceFamily>, PeekedProject) {
+    let locator = PathBuf::from(&source.locator);
+    let components: Vec<_> = locator.components().collect();
+    let subagents =
+        components.iter().position(|component| component.as_os_str() == OsStr::new("subagents"));
+    let (mut families, located_session) = match subagents {
+        Some(index) if index > 0 => {
+            let family = components[..index].iter().fold(PathBuf::new(), |mut path, component| {
+                path.push(component.as_os_str());
+                path
+            });
+            let located = components[index.saturating_sub(1)].as_os_str().to_string_lossy();
+            (vec![family], Some(located.into_owned()))
+        }
+        _ => (vec![locator.with_extension("")], None),
+    };
+    let need_session = located_session.is_some();
+    let peek = reader::peek(&source.files, admission, |lines| {
+        lines.set_window(MAX_CATALOG_HEADER_BYTES);
+        let mut session: Option<String> = None;
+        let mut project: Option<Option<String>> = None;
+        loop {
+            match lines.next_line(MAX_CATALOG_LINE).ok()? {
+                PeekLine::Complete(line) => {
+                    if need_session && session.is_none() {
+                        session = claude_project::line_session(line);
+                    }
+                    if project.is_none()
+                        && let Some(cwd) = claude_project::line_cwd(line)
+                    {
+                        project = Some(adapters::project_name_from_cwd(&cwd).map(str::to_owned));
+                    }
+                    if project.is_some() && (!need_session || session.is_some()) {
+                        let peeked = match project.flatten() {
+                            Some(name) => PeekedProject::Named(name),
+                            None => PeekedProject::Missing,
+                        };
+                        return Some((session, peeked));
+                    }
+                }
+                PeekLine::End | PeekLine::Pending(_) | PeekLine::Oversized => {
+                    let exhausted = lines.window() == 0;
+                    let peeked = match project {
+                        Some(Some(name)) => PeekedProject::Named(name),
+                        None if exhausted => PeekedProject::Unknown,
+                        Some(None) | None => PeekedProject::Missing,
+                    };
+                    return Some((session, peeked));
+                }
+            }
+        }
+    });
+    let (named_session, peeked) = match peek {
+        Some(result) => result,
+        None => (None, PeekedProject::Unknown),
+    };
+    if let (Some(named), Some(located)) = (named_session, located_session)
+        && named != located
+        && let Some(first) = families.first().cloned()
+    {
+        families.push(first.with_file_name(named));
+    }
+    let families =
+        families.into_iter().map(|family| SourceFamily::Claude(source.root.join(family))).collect();
+    (families, peeked)
+}
+
+fn narrow_codex_by_project(
+    discovery: &mut Discovery,
+    projects: &BTreeSet<String>,
+    wants_unknown: bool,
+    admission: &MemoryAdmission,
+) {
+    if discovery.sources.is_empty() {
+        return;
+    }
+    let mut headers: Vec<(String, PeekedProject)> = Vec::with_capacity(discovery.sources.len());
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for source in &discovery.sources {
+        let thread = codex_thread_from_locator(&source.locator);
+        adjacency.entry(thread.clone()).or_default();
+        let (links, peeked) = read_codex_project_header(source, &thread, admission);
+        for linked in links {
+            adjacency.entry(thread.clone()).or_default().insert(linked.clone());
+            adjacency.entry(linked).or_default().insert(thread.clone());
+        }
+        headers.push((thread, peeked));
+    }
+
+    let mut component_by_thread = BTreeMap::new();
+    let mut remaining: BTreeSet<_> = adjacency.keys().cloned().collect();
+    while let Some(start) = remaining.first().cloned() {
+        let mut members = BTreeSet::new();
+        let mut queue = VecDeque::from([start]);
+        while let Some(thread) = queue.pop_front() {
+            if !members.insert(thread.clone()) {
+                continue;
+            }
+            remaining.remove(&thread);
+            queue.extend(adjacency.get(&thread).into_iter().flatten().cloned());
+        }
+        let family = members.first().expect("a component has its starting thread").clone();
+        component_by_thread.extend(members.into_iter().map(|thread| (thread, family.clone())));
+    }
+
+    let mut matching_families: BTreeSet<String> = BTreeSet::new();
+    for (thread, peeked) in &headers {
+        if peeked.may_match(projects, wants_unknown)
+            && let Some(family) = component_by_thread.get(thread)
+        {
+            matching_families.insert(family.clone());
+        }
+    }
+
+    discovery.sources = std::mem::take(&mut discovery.sources)
+        .into_iter()
+        .zip(headers)
+        .filter_map(|(source, (thread, peeked))| {
+            let keep = peeked.may_match(projects, wants_unknown)
+                || component_by_thread
+                    .get(&thread)
+                    .is_some_and(|family| matching_families.contains(family));
+            keep.then_some(source)
+        })
+        .collect();
+}
+
+fn read_codex_project_header(
+    source: &DiscoveredSource,
+    file_thread: &str,
+    admission: &MemoryAdmission,
+) -> (BTreeSet<String>, PeekedProject) {
+    reader::peek(&source.files, admission, |lines| {
+        lines.set_window(MAX_CATALOG_HEADER_BYTES.saturating_add(1));
+        let PeekLine::Complete(line) = lines.next_line(MAX_CATALOG_LINE).ok()? else {
+            return None;
+        };
+        Some(codex_header_links_and_project(line, file_thread))
+    })
+    .unwrap_or_else(|| (BTreeSet::new(), PeekedProject::Unknown))
+}
+
+fn codex_header_links_and_project(
+    line: &[u8],
+    file_thread: &str,
+) -> (BTreeSet<String>, PeekedProject) {
+    const PATHS: [&[&str]; 7] = [
+        &["type"],
+        &["payload", "id"],
+        &["payload", "cwd"],
+        &["payload", "session_id"],
+        &["payload", "parent_thread_id"],
+        &["payload", "forked_from_id"],
+        &["payload", "source", "subagent", "thread_spawn", "parent_thread_id"],
+    ];
+    let Ok(strings) = strings_at(line, &PATHS) else {
+        return (BTreeSet::new(), PeekedProject::Unknown);
+    };
+    let mut strings = strings.into_iter();
+    if strings.next().flatten().as_deref() != Some("session_meta") {
+        // Line 1 is not `session_meta`; the rollout's own `session_meta` may appear later.
+        return (BTreeSet::new(), PeekedProject::Unknown);
+    }
+    let id = strings.next().flatten();
+    let cwd = strings.next().flatten();
+    let links: BTreeSet<String> = strings.flatten().collect();
+    let is_own = id.as_deref() == Some(file_thread);
+    let peeked = if !is_own {
+        PeekedProject::Unknown
+    } else if let Some(cwd) = cwd.as_deref() {
+        match adapters::project_name_from_cwd(cwd) {
+            Some(project) => PeekedProject::Named(project.to_owned()),
+            None => PeekedProject::Missing,
+        }
+    } else {
+        PeekedProject::Missing
+    };
+    (links, peeked)
 }
 
 fn retain_catalog_families(
@@ -1893,11 +2181,19 @@ fn execute(
     let window = TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), &timezone)
         .map_err(|error| Failure::usage(error.to_string()))?;
     let allowed_agents: BTreeSet<Agent> = args.agents.iter().copied().map(Agent::from).collect();
+    let mut allowed_projects = BTreeSet::new();
+    for raw in &args.projects {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Failure::usage("--project requires a non-empty project name"));
+        }
+        allowed_projects.insert(trimmed.to_owned());
+    }
     let explicit_selection = args.current || !args.sessions.is_empty() || args.all;
-    let wants_current = args.current
-        || (!explicit_selection && args.sources.is_empty() && !command.defaults_to_all());
-    let wants_all = args.all
-        || (!explicit_selection && (command.defaults_to_all() || !args.sources.is_empty()));
+    let defaults_to_all =
+        command.defaults_to_all() || !args.sources.is_empty() || !allowed_projects.is_empty();
+    let wants_current = args.current || (!explicit_selection && !defaults_to_all);
+    let wants_all = args.all || (!explicit_selection && defaults_to_all);
     let current = if wants_current {
         let env = CurrentEnvironment::from_process();
         match env.detect(&allowed_agents) {
@@ -1939,6 +2235,7 @@ fn execute(
         current,
         sessions: args.sessions.clone(),
         all: wants_all,
+        projects: allowed_projects.clone(),
         scope: Some(scope),
         ..SelectionQuery::default()
     };
@@ -1946,12 +2243,17 @@ fn execute(
     let corpus = Corpus::discover(args, &query, &allowed_agents, stats, progress)?;
     let started = Instant::now();
     let selected = corpus.index.select(&query).map_err(|error| Failure::selection(&error))?;
-    let all = query.all && query.current.is_none() && query.sessions.is_empty();
+    let all = query.all
+        && query.current.is_none()
+        && query.sessions.is_empty()
+        && query.projects.is_empty();
     let sources = corpus.sources();
     let agent_tokens: Vec<String> =
         allowed_agents.iter().map(|agent| agent.token().to_owned()).collect();
+    let project_tokens: Vec<String> = allowed_projects.into_iter().collect();
     let metadata = QueryMetadata::new(command.name(), selection_name, scope, &timezone)
         .with_agents(agent_tokens)
+        .with_projects(project_tokens)
         .with_time_window(args.since.clone(), args.until.clone(), window);
 
     let (mut output, pricing) = match command {
@@ -3975,5 +4277,113 @@ mod tests {
             assert_eq!(after_claude, orig_claude);
             assert_eq!(after_ag, orig_ag);
         }
+    }
+
+    #[test]
+    fn project_narrowing_preserves_claude_subagents_codex_worktrees_and_antigravity_worktrees() {
+        use std::collections::BTreeSet;
+
+        use urollup_core::adapters::antigravity;
+        use urollup_core::sources::roots;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+
+        // Claude: main in `squares`, subagent in `squares/packing` (must stay!), unrelated `other`.
+        let claude_root = sandbox.path().join("claude/projects");
+        let sq_sub = claude_root.join("-Users-dev-wrk-squares/sess-sq/subagents");
+        let oth_dir = claude_root.join("-Users-dev-wrk-other");
+        fs::create_dir_all(&sq_sub).expect("claude sq dirs");
+        fs::create_dir_all(&oth_dir).expect("claude oth dir");
+        fs::write(
+            claude_root.join("-Users-dev-wrk-squares/sess-sq.jsonl"),
+            r#"{"type":"assistant","uuid":"u1","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":50}}}
+"#,
+        )
+        .expect("write claude sq main");
+        fs::write(
+            sq_sub.join("agent-sub1.jsonl"),
+            r#"{"type":"assistant","uuid":"u2","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares/packing","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":20}}}
+"#,
+        )
+        .expect("write claude sq sub");
+        fs::write(
+            oth_dir.join("sess-oth.jsonl"),
+            r#"{"type":"assistant","uuid":"u3","sessionId":"sess-oth","cwd":"/Users/dev/wrk/other","timestamp":"2026-10-23T10:02:00Z","message":{"id":"m3","model":"claude-opus-5-5","usage":{"input_tokens":999,"output_tokens":999}}}
+"#,
+        )
+        .expect("write claude oth");
+
+        // Codex: worktree rollout for `squares` + unrelated `other` rollout.
+        let codex_root = sandbox.path().join("codex/sessions/2026/10/23");
+        fs::create_dir_all(&codex_root).expect("codex dir");
+        let sq_id = "019c9611-9b8f-7583-aef3-000000000001";
+        let oth_id = "019c9611-9b8f-7583-aef3-000000000002";
+        fs::write(
+            codex_root.join(format!("rollout-2026-10-23T10-00-00-{sq_id}.jsonl")),
+            format!(
+                r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{sq_id}","cwd":"/Users/dev/.codex/worktrees/ab12/squares"}}}}
+"#
+            ),
+        )
+        .expect("write codex sq");
+        fs::write(
+            codex_root.join(format!("rollout-2026-10-23T10-01-00-{oth_id}.jsonl")),
+            format!(
+                r#"{{"type":"session_meta","timestamp":"2026-10-23T10:01:00Z","payload":{{"id":"{oth_id}","cwd":"/Users/dev/wrk/other"}}}}
+"#
+            ),
+        )
+        .expect("write codex oth");
+
+        // Antigravity: without conversation_summaries.db, projects resolve to `unknown`.
+        let ag_root = sandbox.path().join("antigravity");
+        let ag_unk = "11111111-1111-4111-8111-000000000101";
+        let ag_dir = ag_root.join("brain").join(ag_unk).join(".system_generated/logs");
+        fs::create_dir_all(&ag_dir).expect("ag dir");
+        fs::write(
+            ag_dir.join("transcript.jsonl"),
+            r#"{"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-12-09T10:00:00Z","model":"gemini-4-neon-high","input_tokens":50,"cache_read_tokens":100,"output_tokens":25}
+"#,
+        )
+        .expect("write ag");
+
+        let mut claude_disc = roots::discover(&[claude_root]);
+        let mut codex_disc = roots::discover(&[sandbox.path().join("codex")]);
+        let mut ag_disc = antigravity::discover_roots(std::slice::from_ref(&ag_root));
+        assert_eq!(claude_disc.sources.len(), 3);
+        assert_eq!(codex_disc.sources.len(), 2);
+        assert_eq!(ag_disc.sources.len(), 1);
+
+        super::narrow_discoveries_by_project(
+            &mut claude_disc,
+            &mut codex_disc,
+            &mut ag_disc,
+            std::slice::from_ref(&ag_root),
+            &BTreeSet::from(["squares".to_owned()]),
+            &unlimited(),
+        );
+        assert_eq!(claude_disc.sources.len(), 2, "keeps squares main + squares/packing subagent");
+        assert_eq!(codex_disc.sources.len(), 1, "keeps only squares worktree rollout");
+        assert_eq!(
+            ag_disc.sources.len(),
+            0,
+            "drops unattributed Antigravity when unknown not requested"
+        );
+
+        let mut ag_unk_disc = antigravity::discover_roots(std::slice::from_ref(&ag_root));
+        super::narrow_discoveries_by_project(
+            &mut roots::Discovery::default(),
+            &mut roots::Discovery::default(),
+            &mut ag_unk_disc,
+            std::slice::from_ref(&ag_root),
+            &BTreeSet::from(["unknown".to_owned()]),
+            &unlimited(),
+        );
+        assert_eq!(
+            ag_unk_disc.sources.len(),
+            1,
+            "keeps unattributed Antigravity when unknown requested"
+        );
+    }
     }
 }

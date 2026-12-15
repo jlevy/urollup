@@ -186,7 +186,7 @@ pub(crate) fn project_name_from_cwd_segments<'a>(segments: &[&'a str]) -> Option
 
 /// Derives a logical project name from a recorded working directory path without touching
 /// the local filesystem (`uro-f5ss`).
-pub(crate) fn project_name_from_cwd(cwd: &str) -> Option<&str> {
+pub fn project_name_from_cwd(cwd: &str) -> Option<&str> {
     let segments = normalized_path_segments(cwd);
     project_name_from_cwd_segments(&segments)
 }

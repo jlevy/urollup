@@ -270,6 +270,15 @@ impl SessionIndex {
                     .collect(),
             );
         }
+        if !query.projects.is_empty() {
+            clauses.push(
+                self.sessions
+                    .iter()
+                    .filter(|(_, session)| session_matches_projects(session, &query.projects))
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            );
+        }
         let Some(mut selected) = clauses.pop() else {
             return Err(SelectionError::NoSelector);
         };
@@ -290,6 +299,13 @@ impl SessionIndex {
         if !query.agents.is_empty() {
             selected.retain(|id| {
                 self.sessions.get(id).is_some_and(|session| query.agents.contains(&session.agent))
+            });
+        }
+        if !query.projects.is_empty() {
+            selected.retain(|id| {
+                self.sessions
+                    .get(id)
+                    .is_some_and(|session| session_matches_projects(session, &query.projects))
             });
         }
         Ok(selected)
@@ -455,6 +471,11 @@ impl<'a> SelectorLookup<'a> {
 
         finish_resolve(self.sessions, selector, path, candidates, by_path_only)
     }
+}
+
+fn session_matches_projects(session: &IndexedSession, projects: &BTreeSet<String>) -> bool {
+    let project = session.thread.project.value().map_or("unknown", String::as_str);
+    projects.contains(project)
 }
 
 /// The native thread ID whose rollouts a Codex thread owns: a Codex source locator starts
@@ -627,6 +648,9 @@ pub struct SelectionQuery {
     pub all: bool,
     /// Agent filters; repeated agents form a union and intersect other flags.
     pub agents: BTreeSet<Agent>,
+    /// Project filters; repeated projects form a union and intersect other flags.
+    /// `"unknown"` matches threads whose project is [`crate::ledger::entities::Basis::Unknown`].
+    pub projects: BTreeSet<String>,
     /// Explicit hierarchy scope, or the design default when omitted.
     pub scope: Option<Scope>,
 }
@@ -1210,5 +1234,88 @@ mod tests {
             })
             .expect_err("ambiguous selector errors");
         assert!(matches!(err, SelectionError::AmbiguousSelector { count: 2, .. }));
+    }
+
+    #[test]
+    fn project_filter_matches_named_and_unknown_projects_and_intersects_agent() {
+        use std::collections::BTreeMap;
+
+        use super::{IndexedSession, Thread, agent_thread_identity};
+        use crate::ledger::entities::Basis;
+        use crate::ledger::scope::IdentityBasis;
+
+        let make_session = |agent: Agent, native: &str, project: Basis<String>| {
+            let identity = agent_thread_identity(agent, native).expect("identity");
+            let id = identity.id.clone();
+            let mut native_key = BTreeMap::new();
+            native_key.insert(
+                match agent {
+                    Agent::Claude => "session_id",
+                    Agent::Codex | Agent::Pi => "thread_id",
+                    Agent::Antigravity => "conversation_id",
+                }
+                .to_owned(),
+                native.to_owned(),
+            );
+            let thread = Thread {
+                identity,
+                basis: IdentityBasis::Native,
+                aliases: Vec::new(),
+                native_key,
+                source: Basis::Observed("test".to_owned()),
+                initiator: Basis::Unknown,
+                purpose: Basis::Unknown,
+                execution_environment: Basis::Observed("local".to_owned()),
+                project,
+                account: Basis::Unknown,
+                evidence: Vec::new(),
+            };
+            (id, IndexedSession { thread, agent, source_paths: Vec::new() })
+        };
+
+        let mut index = SessionIndex::default();
+        let (sq_codex, s1) =
+            make_session(Agent::Codex, "c1", Basis::Observed("squares".to_owned()));
+        let (sq_claude, s2) =
+            make_session(Agent::Claude, "cl1", Basis::Observed("squares".to_owned()));
+        let (fdu_ag, s3) =
+            make_session(Agent::Antigravity, "ag1", Basis::Observed("fdu".to_owned()));
+        let (unk_ag, s4) = make_session(Agent::Antigravity, "ag2", Basis::Unknown);
+        for (id, sess) in [
+            (sq_codex.clone(), s1),
+            (sq_claude.clone(), s2),
+            (fdu_ag.clone(), s3),
+            (unk_ag.clone(), s4),
+        ] {
+            index.sessions.insert(id, sess);
+        }
+
+        let sq_only = index
+            .select(&SelectionQuery {
+                all: true,
+                projects: BTreeSet::from(["squares".to_owned()]),
+                ..SelectionQuery::default()
+            })
+            .expect("select squares");
+        assert_eq!(sq_only, BTreeSet::from([sq_codex.clone(), sq_claude]));
+
+        let sq_codex_only = index
+            .select(&SelectionQuery {
+                all: true,
+                agents: BTreeSet::from([Agent::Codex]),
+                projects: BTreeSet::from(["squares".to_owned()]),
+                ..SelectionQuery::default()
+            })
+            .expect("select codex squares");
+        assert_eq!(sq_codex_only, BTreeSet::from([sq_codex]));
+
+        let unk_and_fdu = index
+            .select(&SelectionQuery {
+                all: true,
+                projects: BTreeSet::from(["unknown".to_owned(), "fdu".to_owned()]),
+                ..SelectionQuery::default()
+            })
+            .expect("select unknown + fdu");
+        assert_eq!(unk_and_fdu, BTreeSet::from([fdu_ag, unk_ag]));
     }
 }
