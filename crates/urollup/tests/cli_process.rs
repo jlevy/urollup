@@ -2084,3 +2084,277 @@ fn project_filter_codex_keeps_legacy_foreign_session_meta_parent_for_prefix_dedu
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(sq_doc["totals"]["tokens"]["total"], 500);
 }
+
+#[test]
+fn project_filter_codex_scans_header_window_past_line_one_and_multi_hop_forks() {
+    // (a) `turn_context` on line 1 + legacy counter-only fork: 500 tokens, zero `thread-orphan`.
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let codex_root = sandbox.path().join("codex");
+        let day_dir = codex_root.join("sessions/2026/10/23");
+        std::fs::create_dir_all(&day_dir).expect("codex dir");
+
+        let parent_id = "019c9611-9b8f-7583-aef3-000000000601";
+        let child_id = "019c9611-9b8f-7583-aef3-000000000602";
+
+        std::fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-00-00-{parent_id}.jsonl")),
+            format!(
+                concat!(
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{parent}","cwd":"/Users/dev/wrk/other"}}}}"#,
+                    "\n",
+                    r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}},"last_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}}}}}}}}"#,
+                    "\n",
+                ),
+                parent = parent_id,
+            ),
+        )
+        .expect("write parent");
+        std::fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-01-00-{child_id}.jsonl")),
+            format!(
+                concat!(
+                    r#"{{"type":"turn_context","timestamp":"2026-10-23T10:00:00Z","payload":{{"cwd":"/Users/dev/wrk/other","model":"gpt-5.4"}}}}"#,
+                    "\n",
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{parent}","cwd":"/Users/dev/wrk/other"}}}}"#,
+                    "\n",
+                    r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:00Z","payload":{{"type":"thread_settings_applied","model":"gpt-5.4"}}}}"#,
+                    "\n",
+                    r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}},"last_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}}}}}}}}"#,
+                    "\n",
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:01:00Z","payload":{{"id":"{child}","forked_from_id":"{parent}","cwd":"/Users/dev/wrk/squares"}}}}"#,
+                    "\n",
+                    r#"{{"type":"event_msg","timestamp":"2026-10-23T10:01:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":1200,"cached_input_tokens":0,"output_tokens":300,"reasoning_output_tokens":0,"total_tokens":1500}},"last_token_usage":{{"input_tokens":400,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":500}}}}}}}}"#,
+                    "\n",
+                ),
+                parent = parent_id,
+                child = child_id,
+            ),
+        )
+        .expect("write child");
+
+        let src = codex_root.to_str().unwrap();
+        let (code, all_doc, err) = run_json(&[
+            "report",
+            "--all",
+            "--group-by",
+            "project",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        let sq_all = all_doc["breakdowns"]["project"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["value"] == "squares")
+            .expect("squares in --all")["tokens"]["total"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(sq_all, 500);
+        let has_diag = |doc: &serde_json::Value, code: &str| {
+            doc["diagnostics"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["code"] == code))
+        };
+        assert!(!has_diag(&all_doc, "thread-orphan"));
+
+        let (code, sq_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(sq_doc["totals"]["tokens"]["total"], 500);
+        assert!(
+            !has_diag(&sq_doc, "thread-orphan"),
+            "turn_context on line 1 must not drop legacy fork parent or emit thread-orphan: {:?}",
+            sq_doc["diagnostics"]
+        );
+        assert_eq!(sq_doc["diagnostics"], all_doc["diagnostics"]);
+    }
+
+    // (b) `turn_context` on line 1 + non-legacy parent (`token_usage_record`): zero `thread-orphan`.
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let codex_root = sandbox.path().join("codex");
+        let day_dir = codex_root.join("sessions/2026/10/23");
+        std::fs::create_dir_all(&day_dir).expect("codex dir");
+
+        let parent_id = "019c9611-9b8f-7583-aef3-000000000611";
+        let child_id = "019c9611-9b8f-7583-aef3-000000000612";
+
+        std::fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-00-00-{parent_id}.jsonl")),
+            format!(
+                concat!(
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{parent}","cwd":"/Users/dev/wrk/other"}}}}"#,
+                    "\n",
+                    r#"{{"type":"token_usage_record","timestamp":"2026-10-23T10:00:01Z","payload":{{"response_id":"resp-p1","thread_id":"{parent}","model":"gpt-5.4","usage":{{"input_tokens":300,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":400}}}}}}"#,
+                    "\n",
+                ),
+                parent = parent_id,
+            ),
+        )
+        .expect("write non-legacy parent");
+        std::fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-01-00-{child_id}.jsonl")),
+            format!(
+                concat!(
+                    r#"{{"type":"turn_context","timestamp":"2026-10-23T10:01:00Z","payload":{{"cwd":"/Users/dev/wrk/squares","model":"gpt-5.4"}}}}"#,
+                    "\n",
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:01:00Z","payload":{{"id":"{child}","parent_thread_id":"{parent}","cwd":"/Users/dev/wrk/squares"}}}}"#,
+                    "\n",
+                    r#"{{"type":"token_usage_record","timestamp":"2026-10-23T10:01:01Z","payload":{{"response_id":"resp-c1","thread_id":"{child}","model":"gpt-5.4","usage":{{"input_tokens":200,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0,"total_tokens":250}}}}}}"#,
+                    "\n",
+                ),
+                parent = parent_id,
+                child = child_id,
+            ),
+        )
+        .expect("write non-legacy child");
+
+        let src = codex_root.to_str().unwrap();
+        let (code, sq_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(sq_doc["totals"]["tokens"]["total"], 250);
+        assert_eq!(
+            sq_doc["diagnostics"],
+            serde_json::json!([]),
+            "turn_context on line 1 + non-legacy parent must not emit thread-orphan"
+        );
+    }
+
+    // (c) 2-hop legacy fork (`grandparent` line 1 -> `parent` line 2 -> `child` line 5):
+    // 500 tokens, zero `thread-orphan`.
+    {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let codex_root = sandbox.path().join("codex");
+        let day_dir = codex_root.join("sessions/2026/10/23");
+        std::fs::create_dir_all(&day_dir).expect("codex dir");
+
+        let gp_id = "019c9611-9b8f-7583-aef3-000000000621";
+        let parent_id = "019c9611-9b8f-7583-aef3-000000000622";
+        let child_id = "019c9611-9b8f-7583-aef3-000000000623";
+
+        std::fs::write(
+            day_dir.join(format!("rollout-2026-10-23T09-59-00-{gp_id}.jsonl")),
+            format!(
+                r#"{{"type":"session_meta","timestamp":"2026-10-23T09:59:00Z","payload":{{"id":"{gp_id}","cwd":"/Users/dev/wrk/other"}}}}
+"#
+            ),
+        )
+        .expect("write grandparent");
+        std::fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-00-00-{parent_id}.jsonl")),
+            format!(
+                concat!(
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{parent}","cwd":"/Users/dev/wrk/other"}}}}"#,
+                    "\n",
+                    r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}},"last_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}}}}}}}}"#,
+                    "\n",
+                ),
+                parent = parent_id,
+            ),
+        )
+        .expect("write parent");
+        std::fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-01-00-{child_id}.jsonl")),
+            format!(
+                concat!(
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T09:59:00Z","payload":{{"id":"{gp}","cwd":"/Users/dev/wrk/other"}}}}"#,
+                    "\n",
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{parent}","cwd":"/Users/dev/wrk/other"}}}}"#,
+                    "\n",
+                    r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:00Z","payload":{{"type":"thread_settings_applied","model":"gpt-5.4"}}}}"#,
+                    "\n",
+                    r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}},"last_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}}}}}}}}"#,
+                    "\n",
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:01:00Z","payload":{{"id":"{child}","forked_from_id":"{parent}","cwd":"/Users/dev/wrk/squares"}}}}"#,
+                    "\n",
+                    r#"{{"type":"event_msg","timestamp":"2026-10-23T10:01:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":1200,"cached_input_tokens":0,"output_tokens":300,"reasoning_output_tokens":0,"total_tokens":1500}},"last_token_usage":{{"input_tokens":400,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":500}}}}}}}}"#,
+                    "\n",
+                ),
+                gp = gp_id,
+                parent = parent_id,
+                child = child_id,
+            ),
+        )
+        .expect("write 2-hop child");
+
+        let src = codex_root.to_str().unwrap();
+        let (code, all_doc, err) = run_json(&[
+            "report",
+            "--all",
+            "--group-by",
+            "project",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        let sq_all = all_doc["breakdowns"]["project"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["value"] == "squares")
+            .expect("squares in --all")["tokens"]["total"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(sq_all, 500);
+        let has_diag = |doc: &serde_json::Value, code: &str| {
+            doc["diagnostics"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["code"] == code))
+        };
+        assert!(!has_diag(&all_doc, "thread-orphan"));
+
+        let (code, sq_doc, err) = run_json(&[
+            "report",
+            "--project",
+            "squares",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+        ]);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(sq_doc["totals"]["tokens"]["total"], 500);
+        assert!(
+            !has_diag(&sq_doc, "thread-orphan"),
+            "2-hop foreign line-1 session_meta must keep parent for prefix dedup: {:?}",
+            sq_doc["diagnostics"]
+        );
+        assert_eq!(sq_doc["diagnostics"], all_doc["diagnostics"]);
+    }
+}

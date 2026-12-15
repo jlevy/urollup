@@ -1512,6 +1512,22 @@ fn narrow_codex_by_project(
     wants_unknown: bool,
     admission: &MemoryAdmission,
 ) {
+    narrow_codex_by_project_with_window(
+        discovery,
+        projects,
+        wants_unknown,
+        admission,
+        MAX_CATALOG_HEADER_BYTES.saturating_add(1),
+    );
+}
+
+fn narrow_codex_by_project_with_window(
+    discovery: &mut Discovery,
+    projects: &BTreeSet<String>,
+    wants_unknown: bool,
+    admission: &MemoryAdmission,
+    window: u64,
+) {
     if discovery.sources.is_empty() {
         return;
     }
@@ -1520,7 +1536,13 @@ fn narrow_codex_by_project(
     for source in &discovery.sources {
         let thread = codex_thread_from_locator(&source.locator);
         adjacency.entry(thread.clone()).or_default();
-        let (links, peeked) = read_codex_project_header(source, &thread, admission);
+        let (links, peeked) = read_codex_project_header(source, &thread, admission, window);
+        if peeked == PeekedProject::Unknown {
+            // An unreadable, oversized, malformed, or window-exhausted rollout may link to
+            // a parent or fork origin in another project whose `session_meta` was not
+            // reached; bail out without dropping any Codex sources so lineage stays exact.
+            return;
+        }
         for linked in links {
             adjacency.entry(thread.clone()).or_default().insert(linked.clone());
             adjacency.entry(linked).or_default().insert(thread.clone());
@@ -1552,17 +1574,46 @@ fn narrow_codex_by_project(
         .collect();
 }
 
+enum CodexHeaderLine {
+    Own(PeekedProject),
+    Continue,
+    Malformed,
+}
+
 fn read_codex_project_header(
     source: &DiscoveredSource,
     file_thread: &str,
     admission: &MemoryAdmission,
+    window: u64,
 ) -> (BTreeSet<String>, PeekedProject) {
     reader::peek(&source.files, admission, |lines| {
-        lines.set_window(MAX_CATALOG_HEADER_BYTES.saturating_add(1));
-        let PeekLine::Complete(line) = lines.next_line(MAX_CATALOG_LINE).ok()? else {
-            return None;
-        };
-        Some(codex_header_links_and_project(line, file_thread))
+        lines.set_window(window);
+        let mut links = BTreeSet::new();
+        loop {
+            let next = lines.next_line(MAX_CATALOG_LINE).ok()?;
+            match next {
+                PeekLine::Complete(line) => {
+                    match codex_header_links_and_project(line, file_thread, &mut links) {
+                        CodexHeaderLine::Own(peeked) => return Some((links, peeked)),
+                        CodexHeaderLine::Continue => {}
+                        CodexHeaderLine::Malformed => {
+                            return Some((links, PeekedProject::Unknown));
+                        }
+                    }
+                }
+                PeekLine::End => {
+                    let peeked = if lines.window() == 0 {
+                        PeekedProject::Unknown
+                    } else {
+                        PeekedProject::Missing
+                    };
+                    return Some((links, peeked));
+                }
+                PeekLine::Pending(_) | PeekLine::Oversized => {
+                    return Some((links, PeekedProject::Unknown));
+                }
+            }
+        }
     })
     .unwrap_or_else(|| (BTreeSet::new(), PeekedProject::Unknown))
 }
@@ -1570,7 +1621,8 @@ fn read_codex_project_header(
 fn codex_header_links_and_project(
     line: &[u8],
     file_thread: &str,
-) -> (BTreeSet<String>, PeekedProject) {
+    links: &mut BTreeSet<String>,
+) -> CodexHeaderLine {
     const PATHS: [&[&str]; 7] = [
         &["type"],
         &["payload", "id"],
@@ -1581,34 +1633,32 @@ fn codex_header_links_and_project(
         &["payload", "source", "subagent", "thread_spawn", "parent_thread_id"],
     ];
     let Ok(strings) = strings_at(line, &PATHS) else {
-        return (BTreeSet::new(), PeekedProject::Unknown);
+        return CodexHeaderLine::Malformed;
     };
     let mut strings = strings.into_iter();
     if strings.next().flatten().as_deref() != Some("session_meta") {
-        // Line 1 is not `session_meta`; the rollout's own `session_meta` may appear later.
-        return (BTreeSet::new(), PeekedProject::Unknown);
+        return CodexHeaderLine::Continue;
     }
     let id = strings.next().flatten();
     let cwd = strings.next().flatten();
-    let mut links: BTreeSet<String> = strings.flatten().collect();
-    let is_own = id.as_deref() == Some(file_thread);
-    if !is_own
-        && let Some(foreign_id) = id
+    for linked in strings.flatten() {
+        if !linked.is_empty() && linked != file_thread {
+            links.insert(linked);
+        }
+    }
+    if id.as_deref() == Some(file_thread) {
+        let peeked = cwd
+            .as_deref()
+            .and_then(adapters::project_name_from_cwd)
+            .map_or(PeekedProject::Missing, |project| PeekedProject::Named(project.to_owned()));
+        return CodexHeaderLine::Own(peeked);
+    }
+    if let Some(foreign_id) = id
         && !foreign_id.is_empty()
     {
         links.insert(foreign_id);
     }
-    let peeked = if !is_own {
-        PeekedProject::Unknown
-    } else if let Some(cwd) = cwd.as_deref() {
-        match adapters::project_name_from_cwd(cwd) {
-            Some(project) => PeekedProject::Named(project.to_owned()),
-            None => PeekedProject::Missing,
-        }
-    } else {
-        PeekedProject::Missing
-    };
-    (links, peeked)
+    CodexHeaderLine::Continue
 }
 
 fn retain_catalog_families(
@@ -4498,6 +4548,89 @@ mod tests {
             disc.sources.len(),
             2,
             "cross-root copied subagent must remain grouped with its main session"
+        );
+    }
+
+    #[test]
+    fn codex_project_narrowing_bails_out_when_any_source_header_is_unknown() {
+        use std::collections::BTreeSet;
+        use urollup_core::sources::roots;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let day_dir = sandbox.path().join("codex/sessions/2026/10/23");
+        fs::create_dir_all(&day_dir).expect("codex dir");
+
+        let parent_id = "019c9611-9b8f-7583-aef3-000000000701";
+        let child_id = "019c9611-9b8f-7583-aef3-000000000702";
+        fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-00-00-{parent_id}.jsonl")),
+            format!(
+                r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{parent_id}","cwd":"/Users/dev/wrk/other"}}}}
+"#
+            ),
+        )
+        .expect("write parent");
+
+        // Case 1: Window exhausts before child's own `session_meta`.
+        let padding = "x".repeat(220);
+        fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-01-00-{child_id}.jsonl")),
+            format!(
+                concat!(
+                    r#"{{"type":"turn_context","timestamp":"2026-10-23T10:00:00Z","payload":{{"note":"{pad}"}}}}"#,
+                    "\n",
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:01:00Z","payload":{{"id":"{child}","parent_thread_id":"{parent}","cwd":"/Users/dev/wrk/squares"}}}}"#,
+                    "\n",
+                ),
+                pad = padding,
+                child = child_id,
+                parent = parent_id,
+            ),
+        )
+        .expect("write padded child");
+
+        let mut disc = roots::discover(&[sandbox.path().join("codex")]);
+        assert_eq!(disc.sources.len(), 2);
+        super::narrow_codex_by_project_with_window(
+            &mut disc,
+            &BTreeSet::from(["squares".to_owned()]),
+            false,
+            &unlimited(),
+            200,
+        );
+        assert_eq!(
+            disc.sources.len(),
+            2,
+            "window exhaustion on any Codex source must bail out and retain parent in other project"
+        );
+
+        // Case 2: Malformed JSON line before child's own `session_meta`.
+        fs::write(
+            day_dir.join(format!("rollout-2026-10-23T10-01-00-{child_id}.jsonl")),
+            format!(
+                concat!(
+                    "{{not-json\n",
+                    r#"{{"type":"session_meta","timestamp":"2026-10-23T10:01:00Z","payload":{{"id":"{child}","parent_thread_id":"{parent}","cwd":"/Users/dev/wrk/squares"}}}}"#,
+                    "\n",
+                ),
+                child = child_id,
+                parent = parent_id,
+            ),
+        )
+        .expect("write malformed child");
+
+        let mut disc = roots::discover(&[sandbox.path().join("codex")]);
+        assert_eq!(disc.sources.len(), 2);
+        super::narrow_codex_by_project(
+            &mut disc,
+            &BTreeSet::from(["squares".to_owned()]),
+            false,
+            &unlimited(),
+        );
+        assert_eq!(
+            disc.sources.len(),
+            2,
+            "malformed header on any Codex source must bail out and retain all Codex sources"
         );
     }
 }
