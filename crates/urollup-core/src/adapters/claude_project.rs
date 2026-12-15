@@ -218,13 +218,16 @@ mod charges {
 
     /// Per native thread, what `thread_graph` builds beside its row's heap: its entries in
     /// the native-thread set, the sorted thread list with its sort's scratch, the evidence,
-    /// project and ID maps and the thread map, its slot in the reconciliation input and its
-    /// evidence vector's base; and its session's entry in the session index. The row's heap
-    /// is charged apart, twice: the row and the index's copy.
+    /// project, cwd, parent-link, and ID maps, the inherited-project list and the thread
+    /// map, its slot in the reconciliation input and its evidence vector's base; and its
+    /// session's entry in the session index. The row's heap is charged apart, twice: the
+    /// row and the index's copy.
     pub(super) const THREAD_ENTRIES: u64 = hash_entry(size::<NativeThread>())
         + 2 * size::<NativeThread>()
         + hash_entry(size::<(NativeThread, Vec<EvidenceRef>)>())
-        + hash_entry(size::<(NativeThread, Sym)>())
+        + 2 * hash_entry(size::<(NativeThread, Sym)>())
+        + hash_entry(size::<(NativeThread, NativeThread)>())
+        + 3 * size::<(NativeThread, Sym)>()
         + hash_entry(size::<(NativeThread, AnalyticalId)>())
         + btree_entry(sizes::ID, sizes::THREAD)
         + allocation(sizes::THREAD)
@@ -269,6 +272,9 @@ mod charges {
             + 4 * hash_base(size::<NativeThread>())
             + 2 * hash_base(size::<(NativeThread, Vec<EvidenceRef>)>())
             + 3 * hash_base(size::<(NativeThread, AnalyticalId)>())
+            + hash_base(size::<(NativeThread, Sym)>())
+            + hash_base(size::<(NativeThread, NativeThread)>())
+            + grown_vec_base(size::<(NativeThread, Sym)>())
             + grown_vec_base(size::<(RelationshipKind, NativeThread, NativeThread, EvidenceRef)>())
             + grown_vec_base(size::<Relationship>())
             + 3 * grown_vec_base(size::<usize>())
@@ -803,6 +809,11 @@ struct DecodedSource {
     /// records' evidence and fork relationships, and the rows of the threads it names
     /// ([`transcript_rows`]), which construction holds.
     rows: u64,
+    /// Distinct child threads (subagents and inline sidechains) named in this transcript,
+    /// used at construction to upper-bound inherited `Thread::project` string growth.
+    child_threads: u64,
+    /// Per-thread `Thread::project` allocation already charged in `rows`.
+    project_cost: u64,
 }
 
 /// Reads one transcript and its subagent sidecar, independently of every other source,
@@ -878,7 +889,7 @@ fn decode_scoped(
     }
     decoding.charge_source_rows(&entry, facts.version.as_deref(), &path)?;
     let threads = transcript_rows(&facts, &records, &strings, subagent_meta.as_ref(), &entry)?;
-    decoding.charge(Component::Sources, threads, &path)?;
+    decoding.charge(Component::Sources, threads.bytes, &path)?;
     Ok(DecodedSource {
         entry,
         facts,
@@ -887,8 +898,17 @@ fn decode_scoped(
         records,
         tool_uses,
         strings,
-        rows: rows + threads,
+        rows: rows + threads.bytes,
+        child_threads: threads.child_threads,
+        project_cost: threads.project_cost,
     })
+}
+
+/// Summary of the thread and row charges one transcript contributes.
+struct TranscriptRows {
+    bytes: u64,
+    child_threads: u64,
+    project_cost: u64,
 }
 
 /// The rows one transcript adds to normalization and every later phase through the
@@ -915,7 +935,7 @@ fn transcript_rows(
     strings: &Strings,
     meta: Option<&SubagentMeta>,
     entry: &ManifestEntry,
-) -> Result<u64, AdapterError> {
+) -> Result<TranscriptRows, AdapterError> {
     use model::{allocation, btree_entry, diagnostic, grown_vec, sizes};
     let key = |thread: &NativeThread| {
         (
@@ -945,8 +965,10 @@ fn transcript_rows(
         .chain(records.iter().map(|record| record.project))
         .flatten()
         .max_by_key(|project| strings.resolve(*project).len());
+    let project_cost = project.map_or(0, |sym| allocation(count(strings.resolve(sym).len())));
     let mut rows = 0;
     let mut subagent_threads: u64 = 0;
+    let mut child_threads: u64 = 0;
     for native in threads {
         let purpose =
             meta.filter(|meta| meta.child == native).and_then(|meta| meta.agent_type.as_deref());
@@ -959,6 +981,9 @@ fn transcript_rows(
             Vec::new(),
         );
         rows += charges::THREAD_ENTRIES + 2 * row.heap() + 2 * paths;
+        if native.is_child() {
+            child_threads += 1;
+        }
         if native.agent.is_some() && native.inline_digest.is_none() {
             subagent_threads += 1;
         }
@@ -982,7 +1007,7 @@ fn transcript_rows(
         } else {
             0
         };
-    Ok(rows)
+    Ok(TranscriptRows { bytes: rows, child_threads, project_cost })
 }
 
 /// The detail `snapshot_losses` writes, beside the loss kinds it lists: at most its
@@ -1151,7 +1176,7 @@ impl SourceDecoder {
         let Ok(head) = LineHead::read(
             raw.bytes,
             facts.version.is_none(),
-            facts.project.is_none() || facts.cwd.is_none(),
+            facts.project.is_none(),
             subagent && !self.session_named,
         ) else {
             return RecordDisposition::Malformed;
@@ -1165,14 +1190,12 @@ impl SourceDecoder {
         if facts.version.is_none() {
             facts.version = head.version.as_deref().map(str::to_owned);
         }
-        if facts.cwd.is_none()
-            && let Some(cwd) = head.cwd.as_deref().filter(|cwd| !cwd.is_empty())
+        if facts.project.is_none()
+            && let Some((cwd, name)) =
+                head.cwd.as_deref().and_then(|cwd| project_name(cwd).map(|name| (cwd, name)))
         {
             facts.cwd = Some(self.strings.intern(cwd));
-        }
-        if facts.project.is_none() {
-            facts.project =
-                head.cwd.as_deref().and_then(project_name).map(|name| self.strings.intern(&name));
+            facts.project = Some(self.strings.intern(&name));
         }
         let record_thread = if self.thread.is_child() || !head.sidechain {
             facts.active_inline = None;
@@ -1571,6 +1594,8 @@ impl Corpus {
                 strings,
                 rows: _,
                 sidecar_unreadable: _,
+                child_threads: _,
+                project_cost: _,
             } = source;
             let remap = corpus.strings.absorb(strings);
             facts.remap(&remap);
@@ -1685,9 +1710,13 @@ fn construction_estimate(decoded: &[DecodedSource]) -> u64 {
         + model::sized_vec(sources, model::sizes::MANIFEST_ENTRY)
         + charges::CONSTRUCTION_BASES
         + model::KEY_DERIVATION;
+    let max_project_cost = decoded.iter().map(|source| source.project_cost).max().unwrap_or(0);
     let mut largest_remap = 0;
     for source in decoded {
-        held += source.rows + source.entry.heap();
+        let inherited_project_extra = source
+            .child_threads
+            .saturating_mul(max_project_cost.saturating_sub(source.project_cost));
+        held += source.rows + source.entry.heap() + 2 * inherited_project_extra;
         largest_remap = largest_remap.max(model::sized_vec(count(source.strings.strings.len()), 4));
         counts.decoded_records += count(source.records.len());
         let mut payload = source.strings.heap()
@@ -2375,10 +2404,10 @@ fn thread_graph(corpus: &Corpus, sources: &SourceTable) -> Result<ThreadGraph, A
         .copied()
         .filter(|native| native.is_child())
         .filter_map(|child| {
-            let own_project = project_by_thread.get(&child).copied();
-            let child_cwd = cwd_by_thread.get(&child).map(|sym| strings.resolve(*sym));
-            let mut visited = HashSet::new();
-            visited.insert(child);
+            let mut effective_project = project_by_thread.get(&child).copied();
+            let mut effective_cwd = cwd_by_thread.get(&child).map(|sym| strings.resolve(*sym));
+            let mut visited = [child; super::MAX_PROJECT_INHERITANCE_DEPTH + 1];
+            let mut visited_len = 1;
             let mut current = child;
             let mut inherited = None;
             for _ in 0..super::MAX_PROJECT_INHERITANCE_DEPTH {
@@ -2387,18 +2416,26 @@ fn thread_graph(corpus: &Corpus, sources: &SourceTable) -> Result<ThreadGraph, A
                     (main != current).then_some(main)
                 });
                 let Some(parent) = parent else { break };
-                if !visited.insert(parent) {
+                if visited.get(..visited_len).is_none_or(|seen| seen.contains(&parent)) {
+                    break;
+                }
+                if let Some(slot) = visited.get_mut(visited_len) {
+                    *slot = parent;
+                    visited_len += 1;
+                } else {
                     break;
                 }
                 if let Some(&ancestor_project) = project_by_thread.get(&parent) {
-                    if own_project.is_none() {
+                    if effective_project.is_none() {
+                        effective_project = Some(ancestor_project);
+                        effective_cwd = cwd_by_thread.get(&parent).map(|sym| strings.resolve(*sym));
                         inherited = Some(ancestor_project);
-                        break;
-                    }
-                    if let (Some(child_cwd), Some(&ancestor_cwd)) =
-                        (child_cwd, cwd_by_thread.get(&parent))
+                    } else if let (Some(child_cwd), Some(&ancestor_cwd)) =
+                        (effective_cwd, cwd_by_thread.get(&parent))
                         && super::path_is_descendant(child_cwd, strings.resolve(ancestor_cwd))
                     {
+                        effective_project = Some(ancestor_project);
+                        effective_cwd = Some(strings.resolve(ancestor_cwd));
                         inherited = Some(ancestor_project);
                     }
                 }
@@ -2410,6 +2447,8 @@ fn thread_graph(corpus: &Corpus, sources: &SourceTable) -> Result<ThreadGraph, A
     for (child, project) in inherited_projects {
         project_by_thread.insert(child, project);
     }
+    drop(cwd_by_thread);
+    drop(parent_by_child);
     for evidence in thread_evidence.values_mut() {
         evidence.sort();
         evidence.dedup();
@@ -3429,6 +3468,92 @@ mod tests {
         assert_eq!(
             project_of("sess-home", Some("hsub")),
             Some(Basis::Observed("squares".to_owned()))
+        );
+    }
+
+    #[test]
+    fn multi_hop_subagent_inheritance_and_root_cwd_skip_resolve_ancestor_project() {
+        use crate::ledger::entities::Basis;
+        let root = tempfile::tempdir().expect("tempdir");
+        let project_dir = root.path().join("-Users-dev-wrk-squares");
+        let subagents_dir = project_dir.join("sess-multi").join("subagents");
+        std::fs::create_dir_all(&subagents_dir).expect("dirs");
+
+        // Main session has an earlier root-only cwd ("/") on line 1 followed by the real repo
+        // cwd on line 2; line 1 must not poison `SourceFacts.cwd` (A6).
+        std::fs::write(
+            project_dir.join("sess-multi.jsonl"),
+            concat!(
+                r#"{"type":"user","uuid":"u-init","sessionId":"sess-multi","cwd":"/","timestamp":"2026-10-23T09:59:59Z"}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"u-main","sessionId":"sess-multi","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:00:00Z","message":{"id":"msg-main","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+                "\n"
+            ),
+        )
+        .expect("write main");
+
+        // Child subagent runs in a subdirectory and spawns a cwd-less grandchild via tool_use.
+        std::fs::write(
+            subagents_dir.join("agent-sub1.jsonl"),
+            r#"{"type":"assistant","uuid":"u-sub1","sessionId":"sess-multi","cwd":"/Users/dev/wrk/squares/packing","timestamp":"2026-10-23T10:01:00Z","message":{"id":"msg-sub1","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_sub1_spawn"}],"usage":{"input_tokens":10,"output_tokens":5}}}
+"#,
+        )
+        .expect("write sub1");
+        std::fs::write(
+            subagents_dir.join("agent-sub2.jsonl"),
+            r#"{"type":"assistant","uuid":"u-sub2","sessionId":"sess-multi","timestamp":"2026-10-23T10:02:00Z","message":{"id":"msg-sub2","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":5}}}
+"#,
+        )
+        .expect("write sub2");
+        std::fs::write(
+            subagents_dir.join("agent-sub2.meta.json"),
+            r#"{"agentType":"worker","toolUseId":"toolu_sub1_spawn"}"#,
+        )
+        .expect("write sub2 sidecar");
+
+        // Sibling-repo child spawns a cwd-less grandchild -> grandchild inherits sibling `fdu`,
+        // not outer `squares`.
+        std::fs::write(
+            subagents_dir.join("agent-sub-fdu.jsonl"),
+            r#"{"type":"assistant","uuid":"u-sub-fdu","sessionId":"sess-multi","cwd":"/Users/dev/wrk/fdu","timestamp":"2026-10-23T10:03:00Z","message":{"id":"msg-sub-fdu","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_fdu_spawn"}],"usage":{"input_tokens":10,"output_tokens":5}}}
+"#,
+        )
+        .expect("write sub-fdu");
+        std::fs::write(
+            subagents_dir.join("agent-sub-fdu-child.jsonl"),
+            r#"{"type":"assistant","uuid":"u-sub-fdu-child","sessionId":"sess-multi","timestamp":"2026-10-23T10:04:00Z","message":{"id":"msg-sub-fdu-child","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":5}}}
+"#,
+        )
+        .expect("write sub-fdu-child");
+        std::fs::write(
+            subagents_dir.join("agent-sub-fdu-child.meta.json"),
+            r#"{"agentType":"worker","toolUseId":"toolu_fdu_spawn"}"#,
+        )
+        .expect("write sub-fdu-child sidecar");
+
+        let ingested = super::ingest_root(root.path()).expect("ingests");
+        let project_of = |agent: Option<&str>| {
+            ingested
+                .threads
+                .values()
+                .find(|thread| {
+                    thread.native_key.get("session_id").map(String::as_str) == Some("sess-multi")
+                        && thread.native_key.get("agent_id").map(String::as_str) == agent
+                })
+                .map(|thread| thread.project.clone())
+        };
+        assert_eq!(project_of(None), Some(Basis::Observed("squares".to_owned())));
+        assert_eq!(project_of(Some("sub1")), Some(Basis::Observed("squares".to_owned())));
+        assert_eq!(
+            project_of(Some("sub2")),
+            Some(Basis::Observed("squares".to_owned())),
+            "cwd-less grandchild of subdir subagent must inherit outer resolved project `squares`, not `packing`"
+        );
+        assert_eq!(project_of(Some("sub-fdu")), Some(Basis::Observed("fdu".to_owned())));
+        assert_eq!(
+            project_of(Some("sub-fdu-child")),
+            Some(Basis::Observed("fdu".to_owned())),
+            "cwd-less grandchild of sibling-repo subagent must keep `fdu`"
         );
     }
 }

@@ -1263,35 +1263,19 @@ fn workspace_from_uri(uri: &str) -> Option<WorkspaceProject> {
         .or_else(|| without_query.strip_prefix("file://"))
         .unwrap_or(without_query);
     let decoded = percent_decode(path_str);
-    if let Some(worktree) = classify_antigravity_worktree(&decoded) {
-        return Some(worktree);
-    }
-    super::project_name_from_cwd(&decoded).map(|name| WorkspaceProject::Project(name.to_owned()))
-}
-
-/// Classifies Antigravity worktree paths (`.../.gemini/antigravity/worktrees/<owner>/<leaf>`):
-/// - Isolated subagent worktrees (`<owner>` is a conversation UUID or `<leaf>` starts with
-///   `subagent-`) return `SubagentWorktree` so the subagent inherits its parent's project
-///   instead of using the ephemeral worktree name or raw UUID.
-/// - Repository branch worktrees (`worktrees/<repo>/<branch>`) return `Project(<repo>)`.
-fn classify_antigravity_worktree(path: &str) -> Option<WorkspaceProject> {
-    let segments = super::normalized_path_segments(path);
-    for index in 0..segments.len() {
-        if segments[index].eq_ignore_ascii_case("antigravity")
-            && segments.get(index + 1).is_some_and(|next| next.eq_ignore_ascii_case("worktrees"))
-            && let (Some(&owner), Some(&leaf)) = (segments.get(index + 2), segments.get(index + 3))
-        {
-            if super::is_antigravity_subagent_worktree(owner, leaf) {
-                return Some(WorkspaceProject::SubagentWorktree {
-                    parent_conversation_id: owner.to_owned(),
-                });
+    let segments = super::normalized_path_segments(&decoded);
+    if let Some(worktree) = super::classify_antigravity_worktree_segments(&segments) {
+        return Some(match worktree {
+            super::AntigravityWorktree::Repo(repo) => WorkspaceProject::Project(repo.to_owned()),
+            super::AntigravityWorktree::Subagent { parent_conversation_id } => {
+                WorkspaceProject::SubagentWorktree {
+                    parent_conversation_id: parent_conversation_id.to_owned(),
+                }
             }
-            if !super::is_windows_drive(owner) {
-                return Some(WorkspaceProject::Project(owner.to_owned()));
-            }
-        }
+        });
     }
-    None
+    super::project_name_from_cwd_segments(&segments)
+        .map(|name| WorkspaceProject::Project(name.to_owned()))
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1854,9 +1838,11 @@ mod tests {
         let parent = "11111111-1111-4111-8111-000000000401";
         let child = "11111111-1111-4111-8111-000000000402";
         let orphan = "11111111-1111-4111-8111-000000000403";
+        let truncated_orphan = "11111111-1111-4111-8111-000000000404";
+        let subagent_branch = "11111111-1111-4111-8111-000000000405";
         let missing_parent = "11111111-1111-4111-8111-000000000499";
 
-        for conv in [parent, child, orphan] {
+        for conv in [parent, child, orphan, truncated_orphan, subagent_branch] {
             write_transcript(
                 root.path(),
                 conv,
@@ -1903,6 +1889,25 @@ mod tests {
             (orphan, "", orphan_uri, "self"),
         )
         .expect("insert orphan");
+        // Truncated UUID worktree (no leaf segment) must also stay Unknown rather than leaking UUID.
+        let truncated_uri =
+            format!(r#"["file:///Users/example/.gemini/antigravity/worktrees/{missing_parent}"]"#);
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (truncated_orphan, "", truncated_uri, "self"),
+        )
+        .expect("insert truncated orphan");
+        // Repo branch whose name happens to start with `subagent-` still attributes to `<repo>`.
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                subagent_branch,
+                "",
+                r#"["file:///Users/example/.gemini/antigravity/worktrees/urollup/subagent-fix"]"#,
+                "",
+            ),
+        )
+        .expect("insert subagent branch");
         drop(db);
 
         let ingested = ingest_root(root.path()).expect("ingests");
@@ -1919,6 +1924,16 @@ mod tests {
             by_conv.get(orphan),
             Some(&&Basis::Unknown),
             "UUID worktree owner without a known ancestor must never become a project name"
+        );
+        assert_eq!(
+            by_conv.get(truncated_orphan),
+            Some(&&Basis::Unknown),
+            "truncated UUID worktree without a leaf segment must never leak the raw UUID"
+        );
+        assert_eq!(
+            by_conv.get(subagent_branch),
+            Some(&&Basis::Observed("urollup".to_owned())),
+            "repo branch named subagent-* must still attribute to the repository"
         );
     }
 }
