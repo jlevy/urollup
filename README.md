@@ -76,11 +76,13 @@ urollup daily --all --last 14
 urollup report --all --group-by project,model
 ```
 
-Filter by agent or date window, select one exact session and its descendants, emit
-machine-readable JSON, YAML, JSONL or Markdown, or read only explicitly named inputs:
+Filter by agent, project or date window, select one exact session and its descendants,
+emit machine-readable JSON, YAML, JSONL or Markdown, or read only explicitly named
+inputs:
 
 ```bash
 urollup report --all --full --agent claude,codex --since 2026-12-01 --until 2026-12-31
+urollup report --project my-repo --full --format text
 urollup report --session <session-id-or-log-path> --scope descendants
 urollup report --all --full --format yaml --timezone UTC
 urollup daily --all --timezone UTC --format json
@@ -100,8 +102,8 @@ agent and date filters, multi-view sections (`--full` / `--view`), analytical br
 
 Version 0.1 includes offline API list-price estimates (`urollup-2026.12`, with
 `--require-priced` and `--no-cost`), cache-read and cache-write metrics (splitting
-recorded cache-write lifetimes in structured output), `--agent` and `--since`/`--until`
-filtering, `--last` / `--top` bounds, and compact tables.
+recorded cache-write lifetimes in structured output), `--agent`, `--project` and
+`--since`/`--until` filtering, `--last` / `--top` bounds, and compact tables.
 Weekly or monthly commands, combined multi-dimension grouping, reusable cached
 snapshots, tool counts, usage durations and status-line/block views remain planned.
 Each command rereads the logs, and multiple `report --group-by` dimensions produce

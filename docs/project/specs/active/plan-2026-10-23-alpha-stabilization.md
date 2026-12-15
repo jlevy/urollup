@@ -67,7 +67,7 @@ These keep their existing owners and do not gate the alpha:
 | Scope | Owners |
 | --- | --- |
 | Weekly, monthly, requests, tools, tree and sources commands; JSONL, CSV and Markdown output; query files and `--strict` | `uro-5qbb`, `uro-81ku`, `uro-9cvc` |
-| Selection flags other than `--agent`: `--hook-input`, `--sessions-from`, `--latest`, `--project`, `--cwd`, `--whole-sessions` | `uro-feyo`, `uro-le2e` |
+| Selection flags other than `--agent` and `--project`: `--hook-input`, `--sessions-from`, `--latest`, `--cwd`, `--whole-sessions` (`--project` moved into 0.1 via `uro-itcv`) | `uro-feyo`, `uro-le2e` |
 | Report presentation candidates beyond aligned tables: `--compact`, `--no-cost`, `--last`, pooled cache share | `uro-00fc` |
 | User price overrides and `prices.yaml` | `uro-640p`, unless the pricing question below adds it |
 | Summaries, bundles, export and merge | `uro-v858` and its children |

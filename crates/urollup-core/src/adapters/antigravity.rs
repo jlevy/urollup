@@ -845,6 +845,54 @@ pub fn summary_parent_links(
         .collect()
 }
 
+/// Resolved projects and parent links loaded in a single pass over
+/// `conversation_summaries.db` for pre-decode project narrowing.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SummaryProjectIndex {
+    /// `conversation_id -> resolved_project` (`None` when unattributed).
+    pub projects: BTreeMap<String, Option<String>>,
+    /// `child_conversation_id -> parent_conversation_id` links for discovered conversations
+    /// and any resolved ancestors.
+    pub parent_links: BTreeMap<String, String>,
+}
+
+/// Returns resolved projects and parent links from any readable
+/// `conversation_summaries.db` directly under `app_data_roots` in a single SQLite pass,
+/// resolving multi-hop ancestor inheritance and worktree URIs identically to full ingestion.
+///
+/// Returns `None` if any `conversation_summaries.db` failed to open or query so callers
+/// fall back to full ingestion (which still counts transcripts and emits the incomplete
+/// metadata diagnostic).
+pub fn summary_project_index(
+    app_data_roots: &[PathBuf],
+    discovery: &Discovery,
+) -> Option<SummaryProjectIndex> {
+    if discovery.sources.is_empty() {
+        return Some(SummaryProjectIndex::default());
+    }
+    let wanted: BTreeSet<String> =
+        discovery.sources.iter().map(conversation_id_for_source).collect();
+    let Ok(loaded) = load_summary_metadata(app_data_roots, &wanted, true, None) else {
+        return None;
+    };
+    if !loaded.gaps.is_empty() {
+        return None;
+    }
+    let projects = wanted
+        .into_iter()
+        .map(|conv_id| {
+            let project = resolve_summary_project(&loaded.summaries, &conv_id).map(str::to_owned);
+            (conv_id, project)
+        })
+        .collect();
+    let parent_links = loaded
+        .summaries
+        .into_iter()
+        .filter_map(|(conv_id, meta)| meta.parent_conversation_id.map(|parent| (conv_id, parent)))
+        .collect();
+    Some(SummaryProjectIndex { projects, parent_links })
+}
+
 /// Maximum rows scanned from one `conversation_summaries.db` table to guard against
 /// pathological/untrusted databases.
 const MAX_SUMMARY_DB_ROWS: usize = 1_000_000;
@@ -1935,5 +1983,18 @@ mod tests {
             Some(&&Basis::Observed("urollup".to_owned())),
             "repo branch named subagent-* must still attribute to the repository"
         );
+
+        let discovery = discover_roots(&[root.path().to_path_buf()]);
+        let summary_index = super::summary_project_index(&[root.path().to_path_buf()], &discovery)
+            .expect("db readable");
+        assert_eq!(summary_index.projects.get(parent).and_then(Option::as_deref), Some("squares"));
+        assert_eq!(summary_index.projects.get(child).and_then(Option::as_deref), Some("squares"));
+        assert_eq!(summary_index.projects.get(orphan).and_then(Option::as_deref), None);
+        assert_eq!(summary_index.projects.get(truncated_orphan).and_then(Option::as_deref), None);
+        assert_eq!(
+            summary_index.projects.get(subagent_branch).and_then(Option::as_deref),
+            Some("urollup")
+        );
+        assert_eq!(summary_index.parent_links.get(child).map(String::as_str), Some(parent));
     }
 }
