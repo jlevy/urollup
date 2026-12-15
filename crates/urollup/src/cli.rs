@@ -325,9 +325,9 @@ struct ReportArgs {
 
     /// One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension
     // Help lists options by display order, then by long name. Clap numbers the flattened
-    // selection from 0, so 13 is `--source`'s slot: `--group-by` follows `--timezone`,
-    // `--agent`, `--since`, and `--until` and precedes `--source`.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 13)]
+    // selection from 0, so 14 is `--source`'s slot: `--group-by` follows `--timezone`,
+    // `--agent`, `--project`, `--since`, and `--until` and precedes `--source`.
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 14)]
     group_by: Vec<GroupByArg>,
 
     /// Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents)
@@ -793,7 +793,7 @@ impl Corpus {
             query,
             &admission,
         )?;
-        if !query.projects.is_empty() {
+        if !query.projects.is_empty() && query.current.is_none() && query.sessions.is_empty() {
             narrow_discoveries_by_project(
                 &mut claude_discovery,
                 &mut codex_discovery,
@@ -1311,6 +1311,29 @@ impl PeekedProject {
     }
 }
 
+fn connected_components(
+    adjacency: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, String> {
+    let mut component_by_node = BTreeMap::new();
+    let mut remaining: BTreeSet<String> = adjacency.keys().cloned().collect();
+    while let Some(start) = remaining.first().cloned() {
+        let mut members = BTreeSet::new();
+        let mut queue = VecDeque::from([start]);
+        while let Some(node) = queue.pop_front() {
+            if !members.insert(node.clone()) {
+                continue;
+            }
+            remaining.remove(&node);
+            queue.extend(adjacency.get(&node).into_iter().flatten().cloned());
+        }
+        let Some(family) = members.first().cloned() else {
+            continue;
+        };
+        component_by_node.extend(members.into_iter().map(|node| (node, family.clone())));
+    }
+    component_by_node
+}
+
 fn narrow_antigravity_by_project(
     discovery: &mut Discovery,
     app_data_roots: &[PathBuf],
@@ -1320,16 +1343,42 @@ fn narrow_antigravity_by_project(
     if discovery.sources.is_empty() {
         return;
     }
-    let Some(summary_projects) = antigravity::summary_projects(app_data_roots, discovery) else {
+    let Some(summary) = antigravity::summary_project_index(app_data_roots, discovery) else {
         return;
     };
-    discovery.sources.retain(|source| {
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (child, parent) in &summary.parent_links {
+        adjacency.entry(child.clone()).or_default().insert(parent.clone());
+        adjacency.entry(parent.clone()).or_default().insert(child.clone());
+    }
+    let mut source_convs: Vec<(String, bool)> = Vec::with_capacity(discovery.sources.len());
+    for source in &discovery.sources {
         let conv_id = antigravity::conversation_id_for_source(source);
-        match summary_projects.get(&conv_id).and_then(Option::as_deref) {
+        adjacency.entry(conv_id.clone()).or_default();
+        let matches = match summary.projects.get(&conv_id).and_then(Option::as_deref) {
             Some(project) => projects.contains(project),
             None => wants_unknown,
+        };
+        source_convs.push((conv_id, matches));
+    }
+    let component_by_conv = connected_components(&adjacency);
+    let mut matching_families: BTreeSet<String> = BTreeSet::new();
+    for (conv_id, matches) in &source_convs {
+        if *matches && let Some(family) = component_by_conv.get(conv_id) {
+            matching_families.insert(family.clone());
         }
-    });
+    }
+    discovery.sources = std::mem::take(&mut discovery.sources)
+        .into_iter()
+        .zip(source_convs)
+        .filter_map(|(source, (conv_id, matches))| {
+            let keep = matches
+                || component_by_conv
+                    .get(&conv_id)
+                    .is_some_and(|family| matching_families.contains(family));
+            keep.then_some(source)
+        })
+        .collect();
 }
 
 fn narrow_claude_by_project(
@@ -1338,28 +1387,47 @@ fn narrow_claude_by_project(
     wants_unknown: bool,
     admission: &MemoryAdmission,
 ) {
-    if discovery.sources.is_empty() {
+    // When `unknown` is requested, keep all Claude sources so a retained fork transcript's
+    // foreign-session replay never materializes a dropped fork origin as a phantom
+    // `unknown`-project thread.
+    if discovery.sources.is_empty() || wants_unknown {
         return;
     }
-    let mut families_per_source: Vec<(Vec<SourceFamily>, bool)> =
+    let mut peeked_sources: Vec<(String, PeekedProject)> =
         Vec::with_capacity(discovery.sources.len());
-    let mut matching_families: BTreeSet<SourceFamily> = BTreeSet::new();
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for source in &discovery.sources {
-        let (families, peeked) = claude_project_peek(source, admission);
-        let matches = peeked.may_match(projects, wants_unknown);
-        if matches {
-            matching_families.extend(families.iter().cloned());
+        let (located_session, named_session, peeked) = claude_project_peek(source, admission);
+        adjacency.entry(located_session.clone()).or_default();
+        if let Some(named) = named_session
+            && named != located_session
+        {
+            adjacency.entry(located_session.clone()).or_default().insert(named.clone());
+            adjacency.entry(named).or_default().insert(located_session.clone());
         }
-        families_per_source.push((families, matches));
+        peeked_sources.push((located_session, peeked));
+    }
+
+    let component_by_session = connected_components(&adjacency);
+    let mut matching_families: BTreeSet<String> = BTreeSet::new();
+    for (session, peeked) in &peeked_sources {
+        if peeked.may_match(projects, wants_unknown)
+            && let Some(family) = component_by_session.get(session)
+        {
+            matching_families.insert(family.clone());
+        }
     }
 
     discovery.sources = std::mem::take(&mut discovery.sources)
         .into_iter()
-        .zip(families_per_source)
-        .filter_map(|(source, (families, matches))| {
-            (matches || families.iter().any(|family| matching_families.contains(family)))
-                .then_some(source)
+        .zip(peeked_sources)
+        .filter_map(|(source, (session, peeked))| {
+            let keep = peeked.may_match(projects, wants_unknown)
+                || component_by_session
+                    .get(&session)
+                    .is_some_and(|family| matching_families.contains(family));
+            keep.then_some(source)
         })
         .collect();
 }
@@ -1367,52 +1435,64 @@ fn narrow_claude_by_project(
 fn claude_project_peek(
     source: &DiscoveredSource,
     admission: &MemoryAdmission,
-) -> (Vec<SourceFamily>, PeekedProject) {
+) -> (String, Option<String>, PeekedProject) {
+    claude_project_peek_with_window(source, admission, MAX_CATALOG_HEADER_BYTES)
+}
+
+fn claude_project_peek_with_window(
+    source: &DiscoveredSource,
+    admission: &MemoryAdmission,
+    window: u64,
+) -> (String, Option<String>, PeekedProject) {
     let locator = PathBuf::from(&source.locator);
     let components: Vec<_> = locator.components().collect();
     let subagents =
-        components.iter().position(|component| component.as_os_str() == OsStr::new("subagents"));
-    let (mut families, located_session) = match subagents {
+        components.iter().rposition(|component| component.as_os_str() == OsStr::new("subagents"));
+    let (located_session, need_session) = match subagents {
         Some(index) if index > 0 => {
-            let family = components[..index].iter().fold(PathBuf::new(), |mut path, component| {
-                path.push(component.as_os_str());
-                path
-            });
-            let located = components[index.saturating_sub(1)].as_os_str().to_string_lossy();
-            (vec![family], Some(located.into_owned()))
+            (components[index.saturating_sub(1)].as_os_str().to_string_lossy().into_owned(), true)
         }
-        _ => (vec![locator.with_extension("")], None),
+        _ => (
+            locator
+                .file_stem()
+                .map_or_else(|| source.locator.clone(), |stem| stem.to_string_lossy().into_owned()),
+            false,
+        ),
     };
-    let need_session = located_session.is_some();
     let peek = reader::peek(&source.files, admission, |lines| {
-        lines.set_window(MAX_CATALOG_HEADER_BYTES);
+        lines.set_window(window);
         let mut session: Option<String> = None;
-        let mut project: Option<Option<String>> = None;
+        let mut project: Option<String> = None;
         loop {
-            match lines.next_line(MAX_CATALOG_LINE).ok()? {
+            let next = lines.next_line(MAX_CATALOG_LINE).ok()?;
+            match next {
                 PeekLine::Complete(line) => {
                     if need_session && session.is_none() {
                         session = claude_project::line_session(line);
                     }
                     if project.is_none()
                         && let Some(cwd) = claude_project::line_cwd(line)
+                        && let Some(name) = adapters::project_name_from_cwd(&cwd)
                     {
-                        project = Some(adapters::project_name_from_cwd(&cwd).map(str::to_owned));
+                        project = Some(name.to_owned());
                     }
-                    if project.is_some() && (!need_session || session.is_some()) {
-                        let peeked = match project.flatten() {
-                            Some(name) => PeekedProject::Named(name),
-                            None => PeekedProject::Missing,
-                        };
-                        return Some((session, peeked));
+                    if let Some(name) = &project
+                        && (!need_session || session.is_some())
+                    {
+                        return Some((session, PeekedProject::Named(name.clone())));
                     }
                 }
                 PeekLine::End | PeekLine::Pending(_) | PeekLine::Oversized => {
-                    let exhausted = lines.window() == 0;
-                    let peeked = match project {
-                        Some(Some(name)) => PeekedProject::Named(name),
-                        None if exhausted => PeekedProject::Unknown,
-                        Some(None) | None => PeekedProject::Missing,
+                    let oversized = matches!(next, PeekLine::Oversized);
+                    let exhausted = oversized || lines.window() == 0;
+                    let peeked = if exhausted
+                        && (project.is_none() || (need_session && session.is_none()))
+                    {
+                        PeekedProject::Unknown
+                    } else if let Some(name) = project {
+                        PeekedProject::Named(name)
+                    } else {
+                        PeekedProject::Missing
                     };
                     return Some((session, peeked));
                 }
@@ -1423,15 +1503,7 @@ fn claude_project_peek(
         Some(result) => result,
         None => (None, PeekedProject::Unknown),
     };
-    if let (Some(named), Some(located)) = (named_session, located_session)
-        && named != located
-        && let Some(first) = families.first().cloned()
-    {
-        families.push(first.with_file_name(named));
-    }
-    let families =
-        families.into_iter().map(|family| SourceFamily::Claude(source.root.join(family))).collect();
-    (families, peeked)
+    (located_session, named_session, peeked)
 }
 
 fn narrow_codex_by_project(
@@ -1456,21 +1528,7 @@ fn narrow_codex_by_project(
         headers.push((thread, peeked));
     }
 
-    let mut component_by_thread = BTreeMap::new();
-    let mut remaining: BTreeSet<_> = adjacency.keys().cloned().collect();
-    while let Some(start) = remaining.first().cloned() {
-        let mut members = BTreeSet::new();
-        let mut queue = VecDeque::from([start]);
-        while let Some(thread) = queue.pop_front() {
-            if !members.insert(thread.clone()) {
-                continue;
-            }
-            remaining.remove(&thread);
-            queue.extend(adjacency.get(&thread).into_iter().flatten().cloned());
-        }
-        let family = members.first().expect("a component has its starting thread").clone();
-        component_by_thread.extend(members.into_iter().map(|thread| (thread, family.clone())));
-    }
+    let component_by_thread = connected_components(&adjacency);
 
     let mut matching_families: BTreeSet<String> = BTreeSet::new();
     for (thread, peeked) in &headers {
@@ -1532,8 +1590,14 @@ fn codex_header_links_and_project(
     }
     let id = strings.next().flatten();
     let cwd = strings.next().flatten();
-    let links: BTreeSet<String> = strings.flatten().collect();
+    let mut links: BTreeSet<String> = strings.flatten().collect();
     let is_own = id.as_deref() == Some(file_thread);
+    if !is_own
+        && let Some(foreign_id) = id
+        && !foreign_id.is_empty()
+    {
+        links.insert(foreign_id);
+    }
     let peeked = if !is_own {
         PeekedProject::Unknown
     } else if let Some(cwd) = cwd.as_deref() {
@@ -1703,21 +1767,7 @@ fn codex_catalog_sources(
         headers.push((thread, source, links.is_none()));
     }
 
-    let mut component_by_thread = BTreeMap::new();
-    let mut remaining: BTreeSet<_> = adjacency.keys().cloned().collect();
-    while let Some(start) = remaining.first().cloned() {
-        let mut members = BTreeSet::new();
-        let mut queue = VecDeque::from([start]);
-        while let Some(thread) = queue.pop_front() {
-            if !members.insert(thread.clone()) {
-                continue;
-            }
-            remaining.remove(&thread);
-            queue.extend(adjacency.get(&thread).into_iter().flatten().cloned());
-        }
-        let family = members.first().expect("a component has its starting thread").clone();
-        component_by_thread.extend(members.into_iter().map(|thread| (thread, family.clone())));
-    }
+    let component_by_thread = connected_components(&adjacency);
 
     headers
         .into_iter()
@@ -1757,21 +1807,7 @@ fn antigravity_catalog_sources(
         conv_ids.push((conv_id, source));
     }
 
-    let mut component_by_conv = BTreeMap::new();
-    let mut remaining: BTreeSet<_> = adjacency.keys().cloned().collect();
-    while let Some(start) = remaining.first().cloned() {
-        let mut members = BTreeSet::new();
-        let mut queue = VecDeque::from([start]);
-        while let Some(conv) = queue.pop_front() {
-            if !members.insert(conv.clone()) {
-                continue;
-            }
-            remaining.remove(&conv);
-            queue.extend(adjacency.get(&conv).into_iter().flatten().cloned());
-        }
-        let family = members.first().expect("a component has its starting conversation").clone();
-        component_by_conv.extend(members.into_iter().map(|conv| (conv, family.clone())));
-    }
+    let component_by_conv = connected_components(&adjacency);
 
     conv_ids
         .into_iter()
@@ -4385,5 +4421,83 @@ mod tests {
             "keeps unattributed Antigravity when unknown requested"
         );
     }
+
+    #[test]
+    fn claude_project_peek_returns_unknown_when_window_exhausts_before_subagent_session_id() {
+        use urollup_core::sources::roots;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let claude_root = sandbox.path().join("claude/projects");
+        let sub_dir = claude_root.join("-Users-dev-wrk-other/sess-oth/subagents");
+        fs::create_dir_all(&sub_dir).expect("subagents dir");
+        // Line 1 sets a valid project `cwd` (`packing`) without `sessionId`; line 2 (past the
+        // small test peek window) names the true parent session `sess-sq`.
+        let padding = "x".repeat(200);
+        fs::write(
+            sub_dir.join("agent-sub1.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"type":"user","uuid":"u1","cwd":"/Users/dev/wrk/squares/packing","content":"{pad}"}}"#,
+                    "\n",
+                    r#"{{"type":"assistant","uuid":"u2","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares/packing"}}"#,
+                    "\n",
+                ),
+                pad = padding,
+            ),
+        )
+        .expect("write subagent");
+
+        let disc = roots::discover(&[claude_root]);
+        assert_eq!(disc.sources.len(), 1);
+        let (located, named, peeked) =
+            super::claude_project_peek_with_window(&disc.sources[0], &unlimited(), 256);
+        assert_eq!(located, "sess-oth");
+        assert_eq!(named, None);
+        assert_eq!(
+            peeked,
+            super::PeekedProject::Unknown,
+            "exhausting the peek window before reading subagent sessionId must stay Unknown"
+        );
+    }
+
+    #[test]
+    fn claude_project_narrowing_groups_copied_subagents_across_roots_and_encoded_dirs() {
+        use std::collections::BTreeSet;
+        use urollup_core::sources::roots;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let root_a = sandbox.path().join("root-a/projects");
+        let root_b = sandbox.path().join("root-b/projects");
+        let sq_dir = root_a.join("-Users-dev-wrk-squares");
+        let sub_dir = root_b.join("-Users-dev-wrk-other/sess-oth/subagents");
+        fs::create_dir_all(&sq_dir).expect("root a");
+        fs::create_dir_all(&sub_dir).expect("root b");
+
+        fs::write(
+            sq_dir.join("sess-sq.jsonl"),
+            r#"{"type":"assistant","uuid":"u1","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares"}
+"#,
+        )
+        .expect("write main");
+        fs::write(
+            sub_dir.join("agent-sub1.jsonl"),
+            r#"{"type":"assistant","uuid":"u2","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares/packing"}
+"#,
+        )
+        .expect("write sub");
+
+        let mut disc = roots::discover(&[root_a, root_b]);
+        assert_eq!(disc.sources.len(), 2);
+        super::narrow_claude_by_project(
+            &mut disc,
+            &BTreeSet::from(["squares".to_owned()]),
+            false,
+            &unlimited(),
+        );
+        assert_eq!(
+            disc.sources.len(),
+            2,
+            "cross-root copied subagent must remain grouped with its main session"
+        );
     }
 }

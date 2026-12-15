@@ -156,8 +156,8 @@ Options:
       --agent <AGENT>            Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
       --project <PROJECT>        Restrict selection to one or more projects (use `unknown` for unattributed threads); repeatable and comma-delimited
       --since <DATE_OR_INSTANT>  Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
-      --group-by <DIMENSION>     One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: agent, project, account, model, effort]
       --until <DATE_OR_INSTANT>  Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
+      --group-by <DIMENSION>     One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: agent, project, account, model, effort]
       --source <PATH>            Add a source root or JSONL artifact; repeatable
       --no-default-sources       Read only paths named by --source
       --max-ram <SIZE>           Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted

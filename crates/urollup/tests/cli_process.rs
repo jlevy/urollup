@@ -1623,3 +1623,464 @@ fn project_filter_works_across_commands_and_matches_worktrees_and_subagents() {
     assert_eq!(daily_doc["rows"].as_array().unwrap().len(), 1);
     assert_eq!(daily_doc["rows"][0]["tokens"]["total"], 240);
 }
+
+fn run_json(args: &[&str]) -> (Option<i32>, serde_json::Value, String) {
+    let out =
+        Command::new(env!("CARGO_BIN_EXE_urollup")).args(args).output().expect("urollup runs");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let json = if out.status.success() {
+        serde_json::from_slice(&out.stdout).expect("valid json stdout")
+    } else {
+        serde_json::Value::Null
+    };
+    (out.status.code(), json, stderr)
+}
+
+#[test]
+fn project_filter_claude_narrowing_matches_unnarrowed_across_cwd_copies_and_forks() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let claude_root = sandbox.path().join("claude");
+    let sq_dir = claude_root.join("projects/-Users-dev-wrk-squares");
+    let oth_dir = claude_root.join("projects/-Users-dev-wrk-other");
+    let oth_copied_sub = oth_dir.join("sess-oth/subagents");
+    std::fs::create_dir_all(&sq_dir).expect("sq dir");
+    std::fs::create_dir_all(&oth_copied_sub).expect("oth sub dir");
+
+    // A1.1: Non-project `cwd` (`"/"` and `"C:\\"`) on early lines must NOT abort project peek.
+    std::fs::write(
+        sq_dir.join("sess-root-cwd.jsonl"),
+        concat!(
+            r#"{"type":"user","uuid":"u0","sessionId":"sess-root-cwd","cwd":"/","timestamp":"2026-10-23T09:58:00Z"}"#,
+            "\n",
+            r#"{"type":"user","uuid":"u0b","sessionId":"sess-root-cwd","cwd":"C:\\","timestamp":"2026-10-23T09:59:00Z"}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u1","sessionId":"sess-root-cwd","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            "\n",
+        ),
+    )
+    .expect("write root cwd transcript");
+
+    // A1.2: Main session in `-Users-dev-wrk-squares` + copied subagent under another encoded
+    // project directory (`-Users-dev-wrk-other/sess-oth/subagents/`) whose `sessionId` names
+    // `sess-sq` and whose `cwd` is a subdirectory `/Users/dev/wrk/squares/packing`.
+    std::fs::write(
+        sq_dir.join("sess-sq.jsonl"),
+        r#"{"type":"assistant","uuid":"u2","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":125,"output_tokens":50}}}
+"#,
+    )
+    .expect("write sq main");
+    std::fs::write(
+        oth_copied_sub.join("agent-sub1.jsonl"),
+        r#"{"type":"assistant","uuid":"u3","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares/packing","timestamp":"2026-10-23T10:02:00Z","message":{"id":"m3","model":"claude-opus-5-5","usage":{"input_tokens":45,"output_tokens":20}}}
+"#,
+    )
+    .expect("write copied subagent");
+
+    // A6: Forked main transcript in `squares` containing a copied foreign-session record from
+    // `sess-orig` (whose own transcript belongs to `other`).
+    std::fs::write(
+        oth_dir.join("sess-orig.jsonl"),
+        r#"{"type":"assistant","uuid":"u4","sessionId":"sess-orig","cwd":"/Users/dev/wrk/other","timestamp":"2026-10-23T10:03:00Z","message":{"id":"m4","model":"claude-opus-5-5","usage":{"input_tokens":300,"output_tokens":100}}}
+"#,
+    )
+    .expect("write fork origin");
+    std::fs::write(
+        sq_dir.join("sess-fork.jsonl"),
+        concat!(
+            r#"{"type":"user","uuid":"u4a","sessionId":"sess-fork","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:03:30Z"}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u4","sessionId":"sess-orig","cwd":"/Users/dev/wrk/other","timestamp":"2026-10-23T10:03:00Z","message":{"id":"m4","model":"claude-opus-5-5","usage":{"input_tokens":300,"output_tokens":100}}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u5","sessionId":"sess-fork","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:04:00Z","message":{"id":"m5","model":"claude-opus-5-5","usage":{"input_tokens":60,"output_tokens":40}}}"#,
+            "\n",
+        ),
+    )
+    .expect("write fork");
+
+    let src = claude_root.to_str().unwrap();
+
+    // `squares` total must be 150 (sess-root-cwd) + 175 (sess-sq) + 65 (copied subagent) + 100 (sess-fork) = 490.
+    let (code, sq_doc, err) = run_json(&[
+        "report",
+        "--project",
+        "squares",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(sq_doc["totals"]["tokens"]["total"], 490);
+
+    // `packing` must be 0 because `agent-sub1` inherits `squares` from `sess-sq`.
+    let (code, pack_doc, err) = run_json(&[
+        "report",
+        "--project",
+        "packing",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(pack_doc["totals"]["tokens"]["total"].as_u64().unwrap_or(0), 0);
+    assert_eq!(pack_doc["totals"]["requests"]["owned"], 0);
+
+    // A6: `--project squares,unknown` must NOT materialize `sess-orig` (which is in `other`) as
+    // a phantom `unknown`-project thread.
+    let (code, sq_unk_sessions, err) = run_json(&[
+        "sessions",
+        "--project",
+        "squares,unknown",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    let rows = sq_unk_sessions["rows"].as_array().unwrap();
+    assert!(
+        rows.iter().all(|row| row["project"].as_str() != Some("unknown")),
+        "dropped fork origin must never appear as a phantom unknown-project thread: {rows:?}"
+    );
+    assert_eq!(rows.len(), 4, "expected only the 4 squares threads: {rows:?}");
+
+    // A6 (solo `unknown`): `--project unknown` must also yield 0 rows (no phantom fork origin).
+    let (code, unk_sessions, err) = run_json(&[
+        "sessions",
+        "--project",
+        "unknown",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(unk_sessions["rows"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn project_filter_intersects_explicit_session_selectors_without_unknown_selector_error() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let claude_root = sandbox.path().join("claude");
+    let sq_dir = claude_root.join("projects/-Users-dev-wrk-squares");
+    let oth_dir = claude_root.join("projects/-Users-dev-wrk-other");
+    std::fs::create_dir_all(&sq_dir).expect("sq dir");
+    std::fs::create_dir_all(&oth_dir).expect("oth dir");
+    std::fs::write(
+        sq_dir.join("sess-sq.jsonl"),
+        r#"{"type":"assistant","uuid":"u1","sessionId":"sess-sq","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-23T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":50}}}
+"#,
+    )
+    .expect("write sq");
+    std::fs::write(
+        oth_dir.join("sess-oth.jsonl"),
+        r#"{"type":"assistant","uuid":"u2","sessionId":"sess-oth","cwd":"/Users/dev/wrk/other","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":100}}}
+"#,
+    )
+    .expect("write oth");
+
+    let src = claude_root.to_str().unwrap();
+
+    // A2: Single non-matching `--session` + `--project` must exit 0 with empty intersection.
+    let (code, empty_doc, err) = run_json(&[
+        "report",
+        "--session",
+        "sess-oth",
+        "--project",
+        "squares",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "valid session in another project must exit 0: {err}");
+    assert_eq!(empty_doc["totals"]["tokens"]["total"].as_u64().unwrap_or(0), 0);
+    assert_eq!(empty_doc["totals"]["requests"]["owned"], 0);
+
+    // A2: Mixed `--session` (one other, one matching) + `--project` must exit 0 with `sess-sq`.
+    let (code, mixed_doc, err) = run_json(&[
+        "report",
+        "--session",
+        "sess-oth",
+        "--session",
+        "sess-sq",
+        "--project",
+        "squares",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(mixed_doc["totals"]["tokens"]["total"], 150);
+    assert_eq!(mixed_doc["totals"]["requests"]["owned"], 1);
+}
+
+#[test]
+fn project_filter_antigravity_preserves_parent_families_without_thread_orphan_diagnostics() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let ag_root = sandbox.path().join("antigravity");
+    let parent_id = "11111111-1111-4111-8111-000000000201";
+    let child_id = "11111111-1111-4111-8111-000000000202";
+    for (id, tokens) in [(parent_id, 300), (child_id, 120)] {
+        let dir = ag_root.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&dir).expect("ag brain dir");
+        std::fs::write(
+            dir.join("transcript.jsonl"),
+            format!(
+                r#"{{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-09T10:00:00Z","model":"gemini-4-neon-high","input_tokens":{tokens},"cache_read_tokens":0,"output_tokens":30}}
+"#
+            ),
+        )
+        .expect("write ag transcript");
+    }
+
+    let db = rusqlite::Connection::open(ag_root.join("conversation_summaries.db")).expect("db");
+    db.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT
+        )",
+        [],
+    )
+    .expect("create table");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+        (parent_id, "", r#"["file:///Users/dev/wrk/other"]"#, ""),
+    )
+    .expect("insert parent");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+        (child_id, parent_id, r#"["file:///Users/dev/wrk/squares"]"#, "subagent"),
+    )
+    .expect("insert child");
+    drop(db);
+
+    let src = ag_root.to_str().unwrap();
+    let (code, doc, err) = run_json(&[
+        "report",
+        "--project",
+        "squares",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(doc["totals"]["tokens"]["total"], 150);
+    assert_eq!(
+        doc["diagnostics"],
+        serde_json::json!([]),
+        "retaining connected parent family must prevent spurious thread-orphan diagnostics"
+    );
+}
+
+#[test]
+fn project_filter_with_time_window_omits_out_of_window_zero_token_sessions() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let claude_root = sandbox.path().join("claude");
+    let sq_dir = claude_root.join("projects/-Users-dev-wrk-squares");
+    std::fs::create_dir_all(&sq_dir).expect("sq dir");
+    std::fs::write(
+        sq_dir.join("sess-old.jsonl"),
+        r#"{"type":"assistant","uuid":"u1","sessionId":"sess-old","cwd":"/Users/dev/wrk/squares","timestamp":"2026-10-01T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":50}}}
+"#,
+    )
+    .expect("write old");
+    std::fs::write(
+        sq_dir.join("sess-new.jsonl"),
+        r#"{"type":"assistant","uuid":"u2","sessionId":"sess-new","cwd":"/Users/dev/wrk/squares","timestamp":"2026-12-10T10:00:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":50}}}
+"#,
+    )
+    .expect("write new");
+
+    let src = claude_root.to_str().unwrap();
+
+    // A4: `sessions --project squares --since 2026-12-01` omits `sess-old`.
+    let (code, sessions_doc, err) = run_json(&[
+        "sessions",
+        "--project",
+        "squares",
+        "--since",
+        "2026-12-01",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    let rows = sessions_doc["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "out-of-window 0-token sessions must be omitted: {rows:?}");
+    assert_eq!(rows[0]["session"], "sess-new");
+    assert_eq!(rows[0]["tokens"]["total"], 250);
+
+    // A4: `report --project squares --view full,sessions --since 2026-12-01` also omits `sess-old`.
+    let (code, report_doc, err) = run_json(&[
+        "report",
+        "--project",
+        "squares",
+        "--view",
+        "full,sessions",
+        "--since",
+        "2026-12-01",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    let rep_rows = report_doc["sessions"]["rows"].as_array().unwrap();
+    assert_eq!(
+        rep_rows.len(),
+        1,
+        "report sessions view must omit out-of-window rows: {rep_rows:?}"
+    );
+    assert_eq!(rep_rows[0]["session"], "sess-new");
+    assert_eq!(rep_rows[0]["tokens"]["total"], 250);
+
+    // Explicit `--session` + `--project` + `--since` keeps the named out-of-window session
+    // with 0 tokens (matching `sessions --session <id> --since <date>` without `--project`).
+    let (code, explicit_doc, err) = run_json(&[
+        "sessions",
+        "--session",
+        "sess-old",
+        "--project",
+        "squares",
+        "--since",
+        "2026-12-01",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    let exp_rows = explicit_doc["rows"].as_array().unwrap();
+    assert_eq!(exp_rows.len(), 1, "explicit --session keeps 0-token row: {exp_rows:?}");
+    assert_eq!(exp_rows[0]["session"], "sess-old");
+}
+
+#[test]
+fn project_filter_codex_keeps_legacy_foreign_session_meta_parent_for_prefix_dedup() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let codex_root = sandbox.path().join("codex");
+    let day_dir = codex_root.join("sessions/2026/10/23");
+    std::fs::create_dir_all(&day_dir).expect("codex dir");
+
+    let parent_id = "019c9611-9b8f-7583-aef3-000000000501";
+    let child_id = "019c9611-9b8f-7583-aef3-000000000502";
+
+    // Parent root rollout in `other` with 1000 cumulative tokens.
+    std::fs::write(
+        day_dir.join(format!("rollout-2026-10-23T10-00-00-{parent_id}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{parent}","cwd":"/Users/dev/wrk/other"}}}}"#,
+                "\n",
+                r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}},"last_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}}}}}}}}"#,
+                "\n",
+            ),
+            parent = parent_id,
+        ),
+    )
+    .expect("write codex parent");
+
+    // A5: Legacy counter-only child rollout beginning with foreign `session_meta` (no
+    // `parent_thread_id`/`forked_from_id` on line 1), an unnamed `thread_settings_applied`,
+    // the copied parent counter (1000), then its own `session_meta` in `squares` + 500 own tokens.
+    std::fs::write(
+        day_dir.join(format!("rollout-2026-10-23T10-01-00-{child_id}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"type":"session_meta","timestamp":"2026-10-23T10:00:00Z","payload":{{"id":"{parent}","cwd":"/Users/dev/wrk/other"}}}}"#,
+                "\n",
+                r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:00Z","payload":{{"type":"thread_settings_applied","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"type":"event_msg","timestamp":"2026-10-23T10:00:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}},"last_token_usage":{{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":1000}}}}}}}}"#,
+                "\n",
+                r#"{{"type":"session_meta","timestamp":"2026-10-23T10:01:00Z","payload":{{"id":"{child}","cwd":"/Users/dev/wrk/squares"}}}}"#,
+                "\n",
+                r#"{{"type":"event_msg","timestamp":"2026-10-23T10:01:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":1200,"cached_input_tokens":0,"output_tokens":300,"reasoning_output_tokens":0,"total_tokens":1500}},"last_token_usage":{{"input_tokens":400,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":500}}}}}}}}"#,
+                "\n",
+            ),
+            parent = parent_id,
+            child = child_id,
+        ),
+    )
+    .expect("write codex child");
+
+    let src = codex_root.to_str().unwrap();
+
+    // Unnarrowed baseline (`--all`) attributes 1000 to `other` and 500 to `squares`.
+    let (code, all_doc, err) = run_json(&[
+        "report",
+        "--all",
+        "--group-by",
+        "project",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    let sq_from_all = all_doc["breakdowns"]["project"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["value"] == "squares")
+        .expect("squares row in --all")["tokens"]["total"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(sq_from_all, 500);
+
+    // Narrowed `--project squares` must report the exact same 500 tokens (never 1500).
+    let (code, sq_doc, err) = run_json(&[
+        "report",
+        "--project",
+        "squares",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(sq_doc["totals"]["tokens"]["total"], 500);
+}
