@@ -239,6 +239,7 @@ impl SessionIndex {
 
     /// Applies session selectors, agent filters and hierarchy scope.
     pub fn select(&self, query: &SelectionQuery) -> Result<BTreeSet<AnalyticalId>, SelectionError> {
+        let has_explicit_session = query.current.is_some() || !query.sessions.is_empty();
         let mut clauses = Vec::new();
         if let Some(current) = &query.current {
             clauses
@@ -270,7 +271,13 @@ impl SessionIndex {
                     .collect(),
             );
         }
-        if !query.projects.is_empty() {
+        // Without explicit `--session`/`--current` selectors, `--project` seeds the selection
+        // before optional `--scope descendants` expansion (so `--project P --scope descendants`
+        // keeps cross-project descendants spawned by `P` threads). With an explicit session
+        // selector, apply `--project` after `with_descendants` so
+        // `--session <parent> --scope descendants --project <child_project>` selects matching
+        // descendants within the parent's subtree.
+        if !has_explicit_session && !query.projects.is_empty() {
             clauses.push(
                 self.sessions
                     .iter()
@@ -286,12 +293,10 @@ impl SessionIndex {
             selected = selected.intersection(&clause).cloned().collect();
         }
 
-        let scope = query.scope.unwrap_or_else(|| {
-            if query.current.is_some() || !query.sessions.is_empty() {
-                Scope::Descendants
-            } else {
-                Scope::SelfOnly
-            }
+        let scope = query.scope.unwrap_or(if has_explicit_session {
+            Scope::Descendants
+        } else {
+            Scope::SelfOnly
         });
         if scope == Scope::Descendants {
             selected = self.with_descendants(selected);
@@ -301,7 +306,7 @@ impl SessionIndex {
                 self.sessions.get(id).is_some_and(|session| query.agents.contains(&session.agent))
             });
         }
-        if !query.projects.is_empty() {
+        if has_explicit_session && !query.projects.is_empty() {
             selected.retain(|id| {
                 self.sessions
                     .get(id)
@@ -1317,5 +1322,123 @@ mod tests {
             })
             .expect("select unknown + fdu");
         assert_eq!(unk_and_fdu, BTreeSet::from([fdu_ag, unk_ag]));
+    }
+
+    #[test]
+    fn project_filter_orders_descendants_scope_for_explicit_session_and_filter_queries() {
+        use std::collections::BTreeMap;
+
+        use super::{IndexedSession, Thread, agent_thread_identity};
+        use crate::ledger::entities::{Basis, Confidence, Relationship, RelationshipKind};
+        use crate::ledger::scope::IdentityBasis;
+
+        let make_session = |agent: Agent, native: &str, project: Basis<String>| {
+            let identity = agent_thread_identity(agent, native).expect("identity");
+            let id = identity.id.clone();
+            let mut native_key = BTreeMap::new();
+            native_key.insert("conversation_id".to_owned(), native.to_owned());
+            let thread = Thread {
+                identity,
+                basis: IdentityBasis::Native,
+                aliases: Vec::new(),
+                native_key,
+                source: Basis::Observed("test".to_owned()),
+                initiator: Basis::Unknown,
+                purpose: Basis::Unknown,
+                execution_environment: Basis::Observed("local".to_owned()),
+                project,
+                account: Basis::Unknown,
+                evidence: Vec::new(),
+            };
+            (id, IndexedSession { thread, agent, source_paths: Vec::new() })
+        };
+
+        // Cross-project parent/child/grandchild tree:
+        // parent (`other`) -> child (`squares`) -> grandchild (`fdu`), plus unrelated `other2`.
+        let mut index = SessionIndex::default();
+        let (parent, s_parent) =
+            make_session(Agent::Antigravity, "conv-parent", Basis::Observed("other".to_owned()));
+        let (child, s_child) =
+            make_session(Agent::Antigravity, "conv-child", Basis::Observed("squares".to_owned()));
+        let (grandchild, s_grandchild) =
+            make_session(Agent::Antigravity, "conv-grand", Basis::Observed("fdu".to_owned()));
+        let (unrelated, s_unrelated) =
+            make_session(Agent::Antigravity, "conv-other2", Basis::Observed("squares".to_owned()));
+        for (id, sess) in [
+            (parent.clone(), s_parent),
+            (child.clone(), s_child),
+            (grandchild.clone(), s_grandchild),
+            (unrelated.clone(), s_unrelated),
+        ] {
+            index.sessions.insert(id, sess);
+        }
+        index.relationships.push(Relationship {
+            kind: RelationshipKind::Spawn,
+            from: parent.clone(),
+            to: child.clone(),
+            confidence: Confidence::Proven,
+            evidence: Vec::new(),
+        });
+        index.relationships.push(Relationship {
+            kind: RelationshipKind::Spawn,
+            from: child.clone(),
+            to: grandchild.clone(),
+            confidence: Confidence::Proven,
+            evidence: Vec::new(),
+        });
+
+        // 1. Explicit `--session <parent> --project squares` (default scope = Descendants)
+        // expands parent's subtree first, then filters to `squares` -> `{child}` (not `unrelated`).
+        let explicit_default = index
+            .select(&SelectionQuery {
+                sessions: vec![OsString::from("conv-parent")],
+                projects: BTreeSet::from(["squares".to_owned()]),
+                ..SelectionQuery::default()
+            })
+            .expect("explicit default scope");
+        assert_eq!(explicit_default, BTreeSet::from([child.clone()]));
+
+        // 2. Explicit `--session <parent> --scope descendants --project squares` -> `{child}`.
+        let explicit_desc = index
+            .select(&SelectionQuery {
+                sessions: vec![OsString::from("conv-parent")],
+                scope: Some(Scope::Descendants),
+                projects: BTreeSet::from(["squares".to_owned()]),
+                ..SelectionQuery::default()
+            })
+            .expect("explicit descendants scope");
+        assert_eq!(explicit_desc, BTreeSet::from([child.clone()]));
+
+        // 3. Explicit `--session <parent> --scope self --project squares` -> empty (parent is `other`).
+        let explicit_self = index
+            .select(&SelectionQuery {
+                sessions: vec![OsString::from("conv-parent")],
+                scope: Some(Scope::SelfOnly),
+                projects: BTreeSet::from(["squares".to_owned()]),
+                ..SelectionQuery::default()
+            })
+            .expect("explicit self scope");
+        assert!(explicit_self.is_empty());
+
+        // 4. Filter-only `--project other` (default scope = SelfOnly) -> `{parent}`.
+        let filter_default = index
+            .select(&SelectionQuery {
+                projects: BTreeSet::from(["other".to_owned()]),
+                ..SelectionQuery::default()
+            })
+            .expect("filter default scope");
+        assert_eq!(filter_default, BTreeSet::from([parent.clone()]));
+
+        // 5. Filter-only `--project other --scope descendants` -> includes cross-project
+        // descendants `{parent, child, grandchild}` (but not `unrelated`).
+        let filter_desc = index
+            .select(&SelectionQuery {
+                projects: BTreeSet::from(["other".to_owned()]),
+                scope: Some(Scope::Descendants),
+                ..SelectionQuery::default()
+            })
+            .expect("filter descendants scope");
+        assert_eq!(filter_desc, BTreeSet::from([parent, child, grandchild]));
+        assert!(!filter_desc.contains(&unrelated));
     }
 }

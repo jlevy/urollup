@@ -2672,3 +2672,147 @@ fn project_filter_claude_matches_unnarrowed_across_progress_subagents_sidecars_a
         );
     }
 }
+
+#[test]
+fn project_filter_scope_descendants_handles_cross_project_parent_child_trees() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let ag_root = sandbox.path().join("antigravity");
+    let parent_id = "11111111-1111-4111-8111-000000000301";
+    let child_id = "11111111-1111-4111-8111-000000000302";
+    let unrelated_id = "11111111-1111-4111-8111-000000000303";
+    for (id, tokens) in [(parent_id, 300), (child_id, 120), (unrelated_id, 500)] {
+        let dir = ag_root.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&dir).expect("ag brain dir");
+        std::fs::write(
+            dir.join("transcript.jsonl"),
+            format!(
+                r#"{{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-09T10:00:00Z","model":"gemini-4-neon-high","input_tokens":{tokens},"cache_read_tokens":0,"output_tokens":30}}
+"#
+            ),
+        )
+        .expect("write ag transcript");
+    }
+
+    let db = rusqlite::Connection::open(ag_root.join("conversation_summaries.db")).expect("db");
+    db.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT
+        )",
+        [],
+    )
+    .expect("create table");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+        (parent_id, "", r#"["file:///Users/dev/wrk/other"]"#, ""),
+    )
+    .expect("insert parent");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+        (child_id, parent_id, r#"["file:///Users/dev/wrk/squares"]"#, "subagent"),
+    )
+    .expect("insert child");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+        (unrelated_id, "", r#"["file:///Users/dev/wrk/squares"]"#, ""),
+    )
+    .expect("insert unrelated");
+    drop(db);
+
+    let src = ag_root.to_str().unwrap();
+
+    // 1. `--session <parent> --scope descendants --project squares` selects child (150), not unrelated (530).
+    let (code, doc, err) = run_json(&[
+        "report",
+        "--session",
+        parent_id,
+        "--scope",
+        "descendants",
+        "--project",
+        "squares",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(doc["totals"]["tokens"]["total"], 150);
+
+    // 2. `--session <parent> --project squares` (default scope = descendants) also selects child (150).
+    let (code, doc, err) = run_json(&[
+        "report",
+        "--session",
+        parent_id,
+        "--project",
+        "squares",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(doc["totals"]["tokens"]["total"], 150);
+
+    // 3. `--session <parent> --scope self --project squares` is empty (0).
+    let (code, doc, err) = run_json(&[
+        "report",
+        "--session",
+        parent_id,
+        "--scope",
+        "self",
+        "--project",
+        "squares",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(doc["totals"]["tokens"]["total"].as_u64().unwrap_or(0), 0);
+
+    // 4. Filter-only `--project other` (default scope = self) returns only parent (330).
+    let (code, doc, err) = run_json(&[
+        "report",
+        "--project",
+        "other",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(doc["totals"]["tokens"]["total"], 330);
+
+    // 5. Filter-only `--project other --scope descendants` includes cross-project child (330 + 150 = 480).
+    let (code, doc, err) = run_json(&[
+        "report",
+        "--project",
+        "other",
+        "--scope",
+        "descendants",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(doc["totals"]["tokens"]["total"], 480);
+    assert_eq!(doc["diagnostics"], serde_json::json!([]));
+}
