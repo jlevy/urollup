@@ -1,0 +1,16 @@
+---
+type: is
+id: is-01mawxry7pr8atsrags94fkh3z
+title: Expose source_path, source_paths, parent_thread, parent_session, and opt-in --with-meta in sessions output
+kind: feature
+status: open
+priority: 1
+version: 1
+spec_path: docs/project/specs/active/plan-2026-12-27-v0.1-revision-and-bug-fixes.md
+labels: []
+dependencies: []
+parent_id: is-01mawxr3fkbk3vsk048cm50bv3
+created_at: 2026-12-27T23:36:03.572Z
+updated_at: 2026-12-27T23:36:03.572Z
+---
+Layer 8 (Issue #66 §2): expose source_path, source_paths, parent_thread, parent_session on SessionRow, plus strictly opt-in --with-meta (title, first_prompt, cwd) via bounded post-selection peek.
