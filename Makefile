@@ -16,7 +16,9 @@ CARGO_DENY_VERSION := 0.22.0
 NODE_INSTALL_STAMP := node_modules/.package-lock.json
 CCUSAGE_DIR := tests/parity/ccusage
 CCUSAGE_INSTALL_STAMP := $(CCUSAGE_DIR)/node_modules/.package-lock.json
-RELEASE_UROLLUP_BIN := target/release/urollup
+TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
+DEBUG_UROLLUP_BIN := $(TARGET_DIR)/debug/urollup
+RELEASE_UROLLUP_BIN := $(TARGET_DIR)/release/urollup
 
 # Always pass the repository's uv.toml, so user-level uv configuration never changes
 # resolution (AGENTS.md).
@@ -111,18 +113,18 @@ e2e-local: build
 	}
 	$(UV_RUN) python -m unittest discover -s tests/parity -p 'test_local_tools.py'
 	$(UV_RUN) python tests/parity/local_aggregate.py \
-		--urollup target/debug/urollup \
-		--output target/acceptance/local-aggregate.json \
+		--urollup $(DEBUG_UROLLUP_BIN) \
+		--output $(TARGET_DIR)/acceptance/local-aggregate.json \
 		--consent-local-logs
 
 parity: build $(CCUSAGE_INSTALL_STAMP)
 	$(UV_RUN) python -m unittest discover -s tests/parity -p 'test_*.py'
 	$(UV_RUN) python tests/parity/compare.py \
-		--urollup target/debug/urollup \
+		--urollup $(DEBUG_UROLLUP_BIN) \
 		--ccusage-package $(CCUSAGE_DIR) \
 		--cases tests/parity/cases.toml \
 		--ledger tests/parity/ledger.toml \
-		--output-dir target/parity
+		--output-dir $(TARGET_DIR)/parity
 
 parity-local: build $(CCUSAGE_INSTALL_STAMP)
 	@test "$(CONSENT_LOCAL_LOGS)" = "1" || { \
@@ -131,9 +133,9 @@ parity-local: build $(CCUSAGE_INSTALL_STAMP)
 	}
 	$(UV_RUN) python -m unittest discover -s tests/parity -p 'test_*.py'
 	$(UV_RUN) python tests/parity/local_diff.py \
-		--urollup target/debug/urollup \
+		--urollup $(DEBUG_UROLLUP_BIN) \
 		--ccusage-package $(CCUSAGE_DIR) \
-		--output target/parity/local.json \
+		--output $(TARGET_DIR)/parity/local.json \
 		--consent-local-logs
 
 # The scalable-ingestion plan's Phase 2 scale gates (docs/project/qa/scale-measurement.md):
@@ -238,7 +240,7 @@ release-check: $(NODE_INSTALL_STAMP)
 # A local, credential-free rehearsal: this host's archive and wheel and both Cargo packages
 # are built, inspected, installed into empty environments and smoke-tested under
 # RELEASE_DIR. Only CI has every host; `make release-dispatch` runs the full matrix there.
-RELEASE_DIR ?= target/release-rehearsal
+RELEASE_DIR ?= $(TARGET_DIR)/release-rehearsal
 
 release-rehearsal: uv-version release-check
 	$(NODE) scripts/release.mjs rehearse-host --out $(RELEASE_DIR)

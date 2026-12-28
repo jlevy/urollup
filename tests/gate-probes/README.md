@@ -20,9 +20,9 @@ nonzero exit whose output matches the probe’s expected diagnostic.
 - **Coverage** is enforced: every prerequisite of `make check` needs a probe or a reason
   under `unprobed`, and `scripts/prove-gates.test.mjs` checks the committed manifest
   against the Makefile.
-- **Isolation:** probes share `target/gate-proofs` for compiled dependencies and link
-  the installed `node_modules`; they pass `NPM=false` so no probe can reinstall
-  packages.
+- **Isolation:** probes share `<CARGO_TARGET_DIR>/gate-proofs` (default
+  `target/gate-proofs`) for compiled dependencies and link the installed `node_modules`;
+  they pass `NPM=false` so no probe can reinstall packages.
 
 Run one probe while developing with `node scripts/prove-gates.mjs --only <id>`, list
 them with `--list`, and keep a failing probe’s scratch copy with `--keep`.
