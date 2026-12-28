@@ -4760,3 +4760,130 @@ fn directory_source_subsets_do_not_poison_cache_and_deleted_parent_emits_thread_
         .expect("expected thread-orphan diagnostic");
     assert_eq!(orphan_diag["count"], serde_json::json!(3));
 }
+
+#[test]
+fn claude_deleted_parent_subagent_preserves_project_since_witness_and_diagnostics() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+    let claude_home = sandbox.path().join("claude");
+    let proj_dir = claude_home.join("projects/-wrk-proj-a");
+    let sub_dir = proj_dir.join("aaa-parent/subagents");
+    std::fs::create_dir_all(&sub_dir).expect("claude sub dir");
+
+    let parent_path = proj_dir.join("aaa-parent.jsonl");
+    std::fs::write(
+        &parent_path,
+        concat!(
+            r#"{"type":"assistant","uuid":"u-p1","sessionId":"aaa-parent","cwd":"/wrk/proj-a","timestamp":"2026-09-01T10:00:00Z","message":{"id":"msg_p1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"toolu_sub1","name":"Agent","input":{}}],"usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write parent");
+
+    // Subagent lives in a subdirectory of parent's cwd (`/wrk/proj-a/subpkg`): while the
+    // parent exists it inherits `proj-a`; once the parent file is deleted it resolves to
+    // `subpkg`.
+    std::fs::write(
+        sub_dir.join("agent-a1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","isSidechain":true,"agentId":"a1","uuid":"u-a1","sessionId":"aaa-parent","cwd":"/wrk/proj-a/subpkg","timestamp":"2026-09-01T10:01:00Z","message":{"id":"msg_a1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":50,"output_tokens":5}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write subagent");
+    std::fs::write(sub_dir.join("agent-a1.meta.json"), r#"{"toolUseId":"toolu_sub1"}"#)
+        .expect("write meta");
+
+    // Second older `proj-a` session that sorts after `aaa-parent`.
+    std::fs::write(
+        proj_dir.join("zzz-old2.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-o2","sessionId":"zzz-old2","cwd":"/wrk/proj-a","timestamp":"2026-09-01T11:00:00Z","message":{"id":"msg_o2","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":80,"output_tokens":8}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write old2");
+
+    // Newer unrelated `proj-b` session with an interior malformed line (agent-level gap
+    // and subject-less `malformed-line` diagnostic).
+    std::fs::write(
+        proj_dir.join("zzz-bad.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-b1","sessionId":"zzz-bad","cwd":"/wrk/proj-b","timestamp":"2026-09-15T10:00:00Z","message":{"id":"msg_b1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":40,"output_tokens":4}}}"#,
+            "\n",
+            "{not valid json\n",
+            r#"{"type":"assistant","uuid":"u-b2","sessionId":"zzz-bad","cwd":"/wrk/proj-b","timestamp":"2026-09-15T10:01:00Z","message":{"id":"msg_b2","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"bye"}],"usage":{"input_tokens":40,"output_tokens":4}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write bad");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args(["--no-default-sources", "--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // 1. Warm the cache with a full run while `aaa-parent.jsonl` is still present.
+    let warm = run(&["report", "--all", "--source", claude_home.to_str().unwrap()]);
+    assert_eq!(warm.status.code(), Some(0));
+
+    // 2. Delete the parent session file, leaving `agent-a1.jsonl` orphaned.
+    std::fs::remove_file(&parent_path).expect("remove parent");
+
+    // 3. Verify `cached == uncached` for BOTH `--project proj-a` (would have used stale
+    //    `Guaranteed` hint on `agent-a1` and pruned `zzz-old2`) and `--project subpkg`
+    //    (would have used stale `Excluded` hint on `agent-a1` and pruned it).
+    for project in ["proj-a", "subpkg"] {
+        let cached = run(&[
+            "report",
+            "--source",
+            claude_home.to_str().unwrap(),
+            "--project",
+            project,
+            "--since",
+            "2026-09-05",
+        ]);
+        let uncached = run(&[
+            "report",
+            "--source",
+            claude_home.to_str().unwrap(),
+            "--project",
+            project,
+            "--since",
+            "2026-09-05",
+            "--no-cache",
+        ]);
+        assert_eq!(cached.status.code(), Some(0));
+        assert_eq!(uncached.status.code(), Some(0));
+        let cached_doc: serde_json::Value =
+            serde_json::from_slice(&cached.stdout).expect("cached json");
+        let uncached_doc: serde_json::Value =
+            serde_json::from_slice(&uncached.stdout).expect("uncached json");
+        assert_eq!(
+            cached_doc["diagnostics"], uncached_doc["diagnostics"],
+            "diagnostics diverged for --project {project}"
+        );
+        assert_eq!(
+            cached_doc["coverage"], uncached_doc["coverage"],
+            "coverage diverged for --project {project}"
+        );
+        assert_eq!(
+            cached_doc["totals"], uncached_doc["totals"],
+            "totals diverged for --project {project}"
+        );
+        assert!(
+            cached_doc["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "malformed-line"),
+            "expected malformed-line diagnostic for --project {project}: {}",
+            cached_doc["diagnostics"]
+        );
+    }
+}

@@ -2510,8 +2510,10 @@ fn narrow_codex_by_since(
                 Some(last) => last < since_ns,
                 None => !e.has_usage,
             });
-        let hint = match (project_filter, entry.filter(|_| clean).and_then(|e| e.project.as_ref()))
-        {
+        let hint = match (
+            project_filter,
+            entry.filter(|_| clean && !missing_link).and_then(|e| e.project.as_ref()),
+        ) {
             (Some((projects, exclude_projects)), Some(proj)) => {
                 if project_matches_filter(
                     proj.as_deref().unwrap_or("unknown"),
@@ -2541,20 +2543,30 @@ fn narrow_claude_by_since(
         return;
     }
     let mut discovered_nodes: BTreeSet<String> = BTreeSet::new();
-    let mut discovered_main_sessions: BTreeSet<String> = BTreeSet::new();
+    let mut discovered_threads: BTreeSet<String> = BTreeSet::new();
     for source in &discovery.sources {
         let (located_session, agent_opt) = claude_project::source_location_ids(source);
         discovered_nodes.insert(located_session.clone());
-        if agent_opt.is_none() {
-            discovered_main_sessions.insert(located_session);
+        match agent_opt {
+            Some(agent) => {
+                discovered_threads.insert(format!("{located_session}/{agent}"));
+            }
+            None => {
+                discovered_threads.insert(located_session);
+            }
         }
         if let Some(entry) = source.canonical_primary_path().and_then(|p| cached.get(p))
             && entry.timestamps_complete
             && !entry.may_have_external_copies
-            && let Some(native_sess) = &entry.native_session
-            && !native_sess.is_empty()
         {
-            discovered_nodes.insert(native_sess.clone());
+            if let Some(native_sess) = &entry.native_session
+                && !native_sess.is_empty()
+            {
+                discovered_nodes.insert(native_sess.clone());
+            }
+            if !entry.thread_id.is_empty() {
+                discovered_threads.insert(entry.thread_id.clone());
+            }
         }
     }
     let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -2582,12 +2594,20 @@ fn narrow_claude_by_since(
             if let Some(parent) = &entry.parent_thread
                 && !parent.is_empty()
             {
-                if !discovered_main_sessions.contains(parent) {
+                if !discovered_threads.contains(parent) {
                     missing_link = true;
                 }
-                if parent != &located_session {
-                    adjacency.entry(located_session.clone()).or_default().insert(parent.clone());
-                    adjacency.entry(parent.clone()).or_default().insert(located_session.clone());
+                let parent_session =
+                    parent.split_once('/').map_or(parent.as_str(), |(sess, _)| sess);
+                if !parent_session.is_empty() && parent_session != located_session {
+                    adjacency
+                        .entry(located_session.clone())
+                        .or_default()
+                        .insert(parent_session.to_owned());
+                    adjacency
+                        .entry(parent_session.to_owned())
+                        .or_default()
+                        .insert(located_session.clone());
                 }
             }
             for linked in &entry.linked_threads {
@@ -2604,19 +2624,23 @@ fn narrow_claude_by_since(
                     Some(last) => last < since_ns,
                     None => !entry.has_usage,
                 };
-            let hint = match (project_filter, entry.project.as_ref()) {
-                (Some((projects, exclude_projects)), Some(proj)) => {
-                    if project_matches_filter(
-                        proj.as_deref().unwrap_or("unknown"),
-                        projects,
-                        exclude_projects,
-                    ) {
-                        ProjectMatchHint::Guaranteed
-                    } else {
-                        ProjectMatchHint::Excluded
+            let hint = if missing_link {
+                ProjectMatchHint::Unknown
+            } else {
+                match (project_filter, entry.project.as_ref()) {
+                    (Some((projects, exclude_projects)), Some(proj)) => {
+                        if project_matches_filter(
+                            proj.as_deref().unwrap_or("unknown"),
+                            projects,
+                            exclude_projects,
+                        ) {
+                            ProjectMatchHint::Guaranteed
+                        } else {
+                            ProjectMatchHint::Excluded
+                        }
                     }
+                    _ => ProjectMatchHint::Unknown,
                 }
-                _ => ProjectMatchHint::Unknown,
             };
             items.push((located_session, pruneable, hint));
         } else {
@@ -2903,9 +2927,22 @@ fn extract_cache_entries(
             if let Some(fps) = thread_to_fps.get(&rel.to) {
                 for &fp_idx in fps {
                     fp_links[fp_idx].insert(from_k.clone());
-                    if rel.kind.defines_descendants() && fp_parent[fp_idx].is_none() {
-                        fp_parent[fp_idx] = Some(from_k.clone());
-                    }
+                }
+            }
+        }
+        // Record cross-file descendant parentage using full native thread IDs so
+        // same-session Claude subagents (`S -> S/agent-1`, `S/agent-1 -> S/agent-2`)
+        // retain their parent dependency even when `from_k == to_k`.
+        if rel.kind.defines_descendants()
+            && rel.from != rel.to
+            && let Some(parent_native) = thread_native.get(&rel.from)
+            && let Some(to_fps) = thread_to_fps.get(&rel.to)
+        {
+            let from_fps = thread_to_fps.get(&rel.from);
+            for &fp_idx in to_fps {
+                let parent_in_same_file = from_fps.is_some_and(|fps| fps.contains(&fp_idx));
+                if !parent_in_same_file && fp_parent[fp_idx].is_none() {
+                    fp_parent[fp_idx] = Some(parent_native.clone());
                 }
             }
         }
