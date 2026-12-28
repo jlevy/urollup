@@ -6,6 +6,7 @@ use super::money::{Decimal, DecimalError};
 use crate::ledger::tokens::TokenMeasures;
 
 pub mod builtin;
+pub mod overrides;
 pub mod request;
 pub mod table;
 pub mod totals;
@@ -43,7 +44,7 @@ pub fn price_component(
         };
     match table.lookup(key, date, inclusive_input) {
         Ok(row) => Ok(ComponentPrice {
-            currency: Some(row.currency.clone()),
+            currency: Some(row.currency.as_str().to_owned()),
             tokens: price_tokens(usage, &row.rates)?,
             unmatched: None,
             assumed_cache_write_lifetime: row.rates.cache_write_unspecified.is_some()
@@ -241,7 +242,7 @@ mod tests {
             effective_from: date,
             effective_until: None,
             input_over: None,
-            currency: "USD".to_owned(),
+            currency: Name::new("USD"),
             rates: rates(),
         };
         let band = PriceRow { input_over: Some(200_000), ..base.clone() };

@@ -1,10 +1,12 @@
 //! Validated, offline date and context-band matching for explicit model/rate keys.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 
 use jiff::Timestamp;
+use jiff::civil::Date;
 
 use super::TokenRates;
+use super::builtin::{BUILTIN_REVIEWED_DATE, BUILTIN_TABLE_VERSION, STALE_AFTER_DAYS};
 use crate::ledger::names::Name;
 
 /// Every recorded/default-resolved dimension must match exactly.
@@ -35,10 +37,21 @@ pub struct PriceRow {
     pub effective_until: Option<Timestamp>,
     /// This band applies only when inclusive input exceeds the threshold.
     pub input_over: Option<u64>,
-    /// Three-letter uppercase currency; never inferred or converted.
-    pub currency: String,
+    /// Three-letter uppercase ISO currency code; never inferred or converted.
+    pub currency: Name,
     /// Disjoint per-million rates.
     pub rates: TokenRates,
+}
+
+/// Identity and SHA-256 fingerprint of one applied custom list-price override table.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceTableOverride {
+    /// Declared `version` string from the override document.
+    pub version: String,
+    /// Lowercase SHA-256 hex digest of the raw override file bytes.
+    pub sha256: String,
+    /// Optional declared review date (`YYYY-MM-DD`) from the override document.
+    pub reviewed: Option<String>,
 }
 
 /// Malformed or ambiguous table data is rejected before any request is priced.
@@ -83,43 +96,186 @@ impl UnpricedReason {
     }
 }
 
-/// A validated offline index. Lookup allocates no strings or per-request rate rows.
+/// A validated offline index stored as one flat sorted slice. Lookup allocates no strings
+/// or per-request rate rows.
 #[derive(Clone, Debug)]
 pub struct PriceTable {
-    rows: BTreeMap<PriceKey, Vec<PriceRow>>,
+    rows: Box<[PriceRow]>,
+    version: Cow<'static, str>,
+    reviewed: Cow<'static, str>,
+    overrides: Vec<PriceTableOverride>,
 }
 
 impl PriceTable {
     /// Validate all rows and index them by exact dimensions, including explicit aliases.
     pub fn new(rows: Vec<PriceRow>) -> Result<Self, PriceTableError> {
-        let mut indexed: BTreeMap<PriceKey, Vec<PriceRow>> = BTreeMap::new();
-        for row in rows {
-            if row.currency.len() != 3
-                || !row.currency.bytes().all(|byte| byte.is_ascii_uppercase())
-            {
+        Self::with_metadata(
+            rows,
+            Cow::Borrowed(BUILTIN_TABLE_VERSION),
+            Cow::Borrowed(BUILTIN_REVIEWED_DATE),
+            Vec::new(),
+        )
+    }
+
+    /// Validate all rows and attach explicit table metadata and override provenance.
+    pub fn with_metadata(
+        mut rows: Vec<PriceRow>,
+        version: impl Into<Cow<'static, str>>,
+        reviewed: impl Into<Cow<'static, str>>,
+        overrides: Vec<PriceTableOverride>,
+    ) -> Result<Self, PriceTableError> {
+        for row in &rows {
+            let currency = row.currency.as_str();
+            if currency.len() != 3 || !currency.bytes().all(|byte| byte.is_ascii_uppercase()) {
                 return Err(PriceTableError::InvalidCurrency(row.key.model));
             }
             if row.effective_until.is_some_and(|until| until <= row.effective_from) {
                 return Err(PriceTableError::InvalidInterval(row.key.model));
             }
-            indexed.entry(row.key).or_default().push(row);
         }
-        for rows in indexed.values_mut() {
-            rows.sort_by_key(|row| (row.input_over, row.effective_from));
-            for pair in rows.windows(2) {
-                if pair[0].input_over == pair[1].input_over
-                    && pair[0].effective_until.is_none_or(|until| pair[1].effective_from < until)
-                {
-                    return Err(PriceTableError::OverlappingRates(pair[0].key.model));
-                }
+        rows.sort_by_key(|row| (row.key, row.input_over, row.effective_from));
+        for pair in rows.windows(2) {
+            if pair[0].key == pair[1].key
+                && pair[0].input_over == pair[1].input_over
+                && pair[0].effective_until.is_none_or(|until| pair[1].effective_from < until)
+            {
+                return Err(PriceTableError::OverlappingRates(pair[0].key.model));
             }
         }
-        Ok(Self { rows: indexed })
+        Ok(Self {
+            rows: rows.into_boxed_slice(),
+            version: version.into(),
+            reviewed: reviewed.into(),
+            overrides,
+        })
+    }
+
+    /// Identifier for this table revision (including applied override versions, if any).
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// ISO calendar date (`YYYY-MM-DD`) when this table was last reviewed.
+    pub fn reviewed(&self) -> &str {
+        &self.reviewed
+    }
+
+    /// Applied custom override tables in CLI load order; empty for the bundled table alone.
+    pub fn overrides(&self) -> &[PriceTableOverride] {
+        &self.overrides
+    }
+
+    /// Whether a request dated `latest_request` makes this table stale.
+    pub fn is_stale(&self, latest_request: Option<Date>) -> bool {
+        let Some(latest) = latest_request else {
+            return false;
+        };
+        let Ok(reviewed) = self.reviewed.parse::<Date>() else {
+            return false;
+        };
+        latest.since(reviewed).is_ok_and(|span| i64::from(span.get_days()) > STALE_AFTER_DAYS)
+    }
+
+    /// Merge validated override rows on top of this table.
+    ///
+    /// Override rows are validated against each other first (so overlapping override rows
+    /// within or across override files return [`PriceTableError::OverlappingRates`]). For
+    /// any `(key, input_over)` band, override rows take precedence over bundled rows on the
+    /// intervals they cover, trimming or splitting bundled intervals cleanly around them.
+    pub fn merge_overrides(
+        &self,
+        override_rows: Vec<PriceRow>,
+        overrides: Vec<PriceTableOverride>,
+    ) -> Result<Self, PriceTableError> {
+        let validated = Self::new(override_rows)?;
+        let mut merged = Vec::with_capacity(self.rows.len() + validated.rows.len());
+
+        for base_row in &self.rows {
+            // A base-band override (`input_over: None`) supersedes every bundled band for
+            // that key on the dates it covers (so overriding a tiered model with a flat rate
+            // cleanly replaces its bundled long-context band), while a band-specific override
+            // supersedes only that same `input_over` band.
+            let mut covering: Vec<(Timestamp, Option<Timestamp>)> = validated
+                .rows_for_key(base_row.key)
+                .iter()
+                .filter(|ov| ov.input_over == base_row.input_over || ov.input_over.is_none())
+                .map(|ov| (ov.effective_from, ov.effective_until))
+                .collect();
+            covering.sort_by_key(|(from, _)| *from);
+
+            let mut cur_from = base_row.effective_from;
+            let cur_until = base_row.effective_until;
+            let mut exhausted = false;
+
+            for (ov_from, ov_until) in covering {
+                if ov_until.is_some_and(|end| end <= cur_from) {
+                    continue;
+                }
+                if cur_until.is_some_and(|end| ov_from >= end) {
+                    break;
+                }
+                if ov_from > cur_from {
+                    merged.push(PriceRow {
+                        effective_from: cur_from,
+                        effective_until: Some(ov_from),
+                        ..base_row.clone()
+                    });
+                }
+                match ov_until {
+                    None => {
+                        exhausted = true;
+                        break;
+                    }
+                    Some(end_ov) => {
+                        if cur_until.is_some_and(|end| end_ov >= end) {
+                            exhausted = true;
+                            break;
+                        }
+                        cur_from = end_ov;
+                    }
+                }
+            }
+            if !exhausted {
+                merged.push(PriceRow {
+                    effective_from: cur_from,
+                    effective_until: cur_until,
+                    ..base_row.clone()
+                });
+            }
+        }
+        merged.extend(validated.rows.iter().cloned());
+
+        let version = if overrides.is_empty() {
+            self.version.clone()
+        } else {
+            let suffix: Vec<&str> = overrides.iter().map(|o| o.version.as_str()).collect();
+            Cow::Owned(format!("{}+{}", self.version, suffix.join("+")))
+        };
+
+        let mut latest_reviewed = self.reviewed.parse::<Date>().ok();
+        for entry in &overrides {
+            if let Some(date) = entry.reviewed.as_deref().and_then(|d| d.parse::<Date>().ok()) {
+                latest_reviewed = latest_reviewed.max(Some(date));
+            }
+        }
+        let reviewed = latest_reviewed
+            .map_or_else(|| self.reviewed.clone(), |date| Cow::Owned(date.to_string()));
+
+        let mut all_overrides = self.overrides.clone();
+        all_overrides.extend(overrides);
+        Self::with_metadata(merged, version, reviewed, all_overrides)
+    }
+
+    fn rows_for_key(&self, key: PriceKey) -> &[PriceRow] {
+        let start = self.rows.partition_point(|row| row.key < key);
+        let rest = &self.rows[start..];
+        let len = rest.partition_point(|row| row.key == key);
+        &rest[..len]
     }
 
     /// Whether any rate row registered under `key` defines a cache-write rate.
     pub fn key_uses_cache_write(&self, key: PriceKey) -> bool {
-        self.rows.get(&key).is_some_and(|rows| rows.iter().any(|row| row.rates.has_cache_write()))
+        self.rows_for_key(key).iter().any(|row| row.rates.has_cache_write())
     }
 
     /// Match at a request date (or an explicitly chosen counterfactual date).
@@ -131,7 +287,10 @@ impl PriceTable {
         inclusive_input: Option<u64>,
     ) -> Result<&PriceRow, UnpricedReason> {
         let date = date.ok_or(UnpricedReason::MissingDate)?;
-        let rows = self.rows.get(&key).ok_or(UnpricedReason::NoMatchingRate)?;
+        let rows = self.rows_for_key(key);
+        if rows.is_empty() {
+            return Err(UnpricedReason::NoMatchingRate);
+        }
         let active = rows.iter().filter(|row| {
             row.effective_from <= date && row.effective_until.is_none_or(|until| date < until)
         });
@@ -152,7 +311,7 @@ impl PriceTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{PriceKey, PriceRow, PriceTable, UnpricedReason};
+    use super::{PriceKey, PriceRow, PriceTable, PriceTableOverride, UnpricedReason};
     use crate::accounting::pricing::TokenRates;
     use crate::ledger::names::Name;
 
@@ -169,7 +328,7 @@ mod tests {
             effective_from: from.parse().expect("synthetic timestamp"),
             effective_until: until.map(|date| date.parse().expect("synthetic timestamp")),
             input_over: threshold,
-            currency: "USD".to_owned(),
+            currency: Name::new("USD"),
             rates: TokenRates {
                 uncached_input: Some(rate.parse().expect("synthetic rate")),
                 ..TokenRates::default()
@@ -212,7 +371,7 @@ mod tests {
         let base = row("2026-01-01T00:00:00Z", None, None, "2");
         assert!(PriceTable::new(vec![base.clone(), base.clone()]).is_err());
         let mut invalid = base.clone();
-        invalid.currency = "usd".to_owned();
+        invalid.currency = Name::new("usd");
         assert!(PriceTable::new(vec![invalid]).is_err());
         let mut invalid = base;
         invalid.effective_until = Some(invalid.effective_from);
@@ -255,5 +414,43 @@ mod tests {
             table.lookup(key, Some("2025-12-31T23:59:59Z".parse().unwrap()), Some(1)),
             Err(UnpricedReason::NoMatchingRate)
         );
+    }
+
+    #[test]
+    fn merge_overrides_trims_and_splits_bundled_intervals_and_rejects_override_overlaps() {
+        let base = PriceTable::new(vec![row("2026-01-01T00:00:00Z", None, None, "2")]).unwrap();
+        let key = base.rows[0].key;
+        let merged = base
+            .merge_overrides(
+                vec![row("2026-06-01T00:00:00Z", Some("2026-07-01T00:00:00Z"), None, "5")],
+                vec![PriceTableOverride {
+                    version: "custom-june".to_owned(),
+                    sha256: "a".repeat(64),
+                    reviewed: Some("2026-12-27".to_owned()),
+                }],
+            )
+            .unwrap();
+        assert_eq!(merged.version(), "urollup-2026.12+custom-june");
+        assert_eq!(merged.reviewed(), "2026-12-27");
+        assert_eq!(merged.overrides().len(), 1);
+        for (date, expected) in [
+            ("2026-05-31T23:59:59Z", "2"),
+            ("2026-06-01T00:00:00Z", "5"),
+            ("2026-06-30T23:59:59Z", "5"),
+            ("2026-07-01T00:00:00Z", "2"),
+        ] {
+            let matched = merged.lookup(key, Some(date.parse().unwrap()), Some(1)).unwrap();
+            assert_eq!(matched.rates.uncached_input.unwrap().to_string(), expected, "{date}");
+        }
+
+        // Overlapping override rows fail closed even when merging onto a base table.
+        let overlap = base.merge_overrides(
+            vec![
+                row("2026-06-01T00:00:00Z", Some("2026-08-01T00:00:00Z"), None, "5"),
+                row("2026-07-01T00:00:00Z", None, None, "6"),
+            ],
+            Vec::new(),
+        );
+        assert!(overlap.is_err());
     }
 }

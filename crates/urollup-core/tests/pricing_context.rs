@@ -513,7 +513,7 @@ fn claude_advisor_costs_use_each_model_once_and_label_default_assumptions() {
             effective_from: "2026-01-01T00:00:00Z".parse().unwrap(),
             effective_until: None,
             input_over: None,
-            currency: "USD".to_owned(),
+            currency: Name::new("USD"),
             rates: TokenRates {
                 uncached_input: Some(input.parse().unwrap()),
                 output: Some(output.parse().unwrap()),

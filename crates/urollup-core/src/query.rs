@@ -21,7 +21,10 @@ use crate::selection::{Agent, Scope};
 
 mod aggregate;
 
-pub use aggregate::{daily, daily_with_last, report, report_with_options, sessions};
+pub use aggregate::{
+    daily, daily_with_last, daily_with_pricing, report, report_with_options, report_with_pricing,
+    sessions, sessions_with_pricing,
+};
 
 /// Default number of trailing active days shown in an embedded `daily` section for `--full`
 /// when neither `--last` nor `--since`/`--until` is specified.
@@ -593,6 +596,18 @@ pub struct CostSummary {
     pub complete: bool,
 }
 
+/// Identity and SHA-256 fingerprint of one custom `--prices` override table.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PricingOverrideSummary {
+    /// Declared version string of the override file.
+    pub version: String,
+    /// Lowercase SHA-256 hex digest of the raw override file bytes.
+    pub sha256: String,
+    /// Optional declared review date (`YYYY-MM-DD`) of the override file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed: Option<String>,
+}
+
 /// Document-level list-price estimate, pricing basis, staleness, and coverage (`uro-7nhm`,
 /// `uro-unf7`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -603,6 +618,9 @@ pub struct PricingSummary {
     pub reviewed: String,
     /// Whether the latest dated request in this query is more than 90 days newer than `reviewed`.
     pub stale: bool,
+    /// Applied custom override tables, omitted when using only the bundled table.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<PricingOverrideSummary>,
     /// Known list-price totals per uppercase ISO currency code (exact decimal strings).
     pub known_amounts: BTreeMap<String, Decimal>,
     /// Requests fully priced from recorded pricing context without defaults.

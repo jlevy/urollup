@@ -1441,6 +1441,17 @@ fn write_pricing(output: &mut String, pricing: &PricingSummary, options: RenderO
         "Table     {} (reviewed {}{})",
         pricing.table, pricing.reviewed, stale_note
     );
+    if !pricing.overrides.is_empty() {
+        let entries: Vec<String> = pricing
+            .overrides
+            .iter()
+            .map(|entry| {
+                let short = entry.sha256.get(..12).unwrap_or(&entry.sha256);
+                format!("{} (sha256:{short})", entry.version)
+            })
+            .collect();
+        let _ = writeln!(output, "Overrides {}", entries.join(", "));
+    }
     let total_priced = pricing.priced_requests.saturating_add(pricing.default_assumed_requests);
     let token_cov = format_pricing_token_coverage(pricing, options.exact);
     if pricing.default_assumed_requests > 0 {
@@ -2503,6 +2514,17 @@ fn write_markdown_pricing(
             "- **Estimate:** {amounts} (table `{}` reviewed `{}`{})",
             pricing.table, pricing.reviewed, stale_note
         );
+    }
+    if !pricing.overrides.is_empty() {
+        let entries: Vec<String> = pricing
+            .overrides
+            .iter()
+            .map(|entry| {
+                let short = entry.sha256.get(..12).unwrap_or(&entry.sha256);
+                format!("`{}` (`sha256:{short}`)", entry.version)
+            })
+            .collect();
+        let _ = writeln!(output, "- **Overrides:** {}", entries.join(", "));
     }
     let total_priced = pricing.priced_requests.saturating_add(pricing.default_assumed_requests);
     let token_cov = format_pricing_token_coverage(pricing, options.exact);
@@ -3673,6 +3695,7 @@ mod tests {
             table: "urollup-2026.12".to_owned(),
             reviewed: "2026-12-07".to_owned(),
             stale: false,
+            overrides: Vec::new(),
             known_amounts: BTreeMap::from([(
                 "USD".to_owned(),
                 "12000.00".parse::<Decimal>().unwrap(),
