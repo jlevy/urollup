@@ -33,26 +33,70 @@ target/release/urollup daily --all --last 14 --format text --timezone America/Lo
 target/release/urollup sessions --all --top 20 --format markdown --timezone America/Los_Angeles
 ```
 
-Each `sessions` JSON row also has `first_date` and `last_date`, the earliest and latest
-dates in the chosen timezone of its counted requests with timestamps, and
-`undated_requests`, its counted requests without one.
-`daily` buckets requests by the same rule.
+Each `sessions` JSON row also exposes `first_date` and `last_date` (the earliest and
+latest dates in the chosen timezone of its counted requests with timestamps),
+`undated_requests`, `source_path` / `source_paths` (the log file paths establishing the
+thread), and `parent_thread` / `parent_session` (the spawning parent when present).
+Pass `--with-meta` on `sessions` to opt into a bounded post-selection peek that adds a
+`meta` object (`title`, `first_prompt`, `cwd`); `--with-meta` is off by default so
+prompt and directory text never leaks into routine inventories.
+`daily` buckets requests by the same date rule.
 Use `--since` and `--until` (inclusive local `YYYY-MM-DD` dates in the report timezone,
 or half-open RFC 3339 timestamps) to restrict `report`, `daily` and `sessions` to a time
-window, `--agent claude|codex|antigravity` to filter by agent, and `--project <PROJECT>`
-(repeatable or comma-delimited; use `unknown` for unattributed threads) to filter by
-project.
+window, `--agent claude|codex|antigravity` to filter by agent, and `--project <PATTERN>`
+/ `--exclude-project <PATTERN>` (repeatable or comma-delimited `*`/`?` globs; use
+`unknown` for unattributed threads) to filter by project.
 A row with no dated request omits `first_date` and `last_date`. A session with a
 `last_date` before today and no undated requests had no counted owned usage today.
 A request that two sessions both prove they own is ambiguous: it is counted on its
 agent’s unowned row (`thread: null`) and dates neither session, so a whole-history row
 can differ from a `--session` run, which reads only the selected session’s file family.
 
-Default discovery includes the configured Claude roots and Codex’s active and archived
-sessions. Source overrides affect which history is included.
-Use repeated `--source` options with `--no-default-sources` to restrict input
-explicitly. “All” means all sessions discovered from those roots, not every log anywhere
-on disk.
+### Composable Inputs and Per-Selector Time Bounds
+
+Use `--sessions-from <file|->` and `--sources-from <file|->` to drive `report`, `daily`
+or `sessions` from saved lists or shell pipelines (ignoring blank lines and `#`
+comments; `-` reads stdin and may be used at most once per invocation).
+Lines in `--sessions-from` accept either a plain selector or tab-delimited per-selector
+time bounds `<selector>\t<since>[\t<until>]` (empty bounds stay open, intersect with any
+global `--since`/`--until`, propagate to descendants under `--scope descendants`, and
+union when multiple selectors match the same thread):
+
+```bash
+# Slice one coordinator session from a handoff timestamp while keeping worker sessions whole.
+cat <<'EOF' | urollup report --sessions-from - --format json --timezone UTC
+# coordinator from T1 onward
+019f0000-0000-7000-8000-000000000001	2026-12-20T14:00:00Z
+# full worker sessions
+019f0000-0000-7000-8000-000000000002
+EOF
+```
+
+### Default Roots, Caching, and Multi-Host / Remote-VM Rollups
+
+Default discovery includes the configured Claude roots, Codex’s active and archived
+sessions, Antigravity’s app-data directories, and any OS-separated roots listed in
+`UROLLUP_EXTRA_SOURCES`. Source overrides affect which history is included.
+Use repeated `--source` or `--sources-from` options with `--no-default-sources` to
+restrict input explicitly (ignoring both default roots and `UROLLUP_EXTRA_SOURCES`).
+“All” means all sessions discovered from those roots, not every log anywhere on disk.
+A local rebuildable SQLite metadata cache speeds up repeated filtered runs (`--no-cache`
+disables it; `--rebuild-cache` clears and rebuilds it).
+
+To include logs from remote VMs or dev boxes without giving `urollup` network access,
+mirror their log roots locally with `rsync` and point `--source` or
+`UROLLUP_EXTRA_SOURCES` at the synced directories:
+
+```bash
+mkdir -p ~/urollup-remotes/vm1/{claude,codex,antigravity}
+rsync -az vm1:~/.claude/projects/ ~/urollup-remotes/vm1/claude/projects/
+rsync -az vm1:~/.codex/sessions/ ~/urollup-remotes/vm1/codex/sessions/
+rsync -az vm1:~/.codex/archived_sessions/ ~/urollup-remotes/vm1/codex/archived_sessions/
+rsync -az vm1:~/.gemini/antigravity/ ~/urollup-remotes/vm1/antigravity/
+
+export UROLLUP_EXTRA_SOURCES="$HOME/urollup-remotes/vm1/claude:$HOME/urollup-remotes/vm1/codex:$HOME/urollup-remotes/vm1/antigravity"
+urollup report --all --full --format text --top 20
+```
 
 Claude Code deletes project transcripts older than `cleanupPeriodDays` (30 days by
 default) when it starts, whether or not they are compressed

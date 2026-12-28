@@ -193,9 +193,34 @@ impl SessionIndex {
         self.sessions.get(id)
     }
 
+    /// Returns the deterministic canonical spawning parent of `id`, if one exists.
+    ///
+    /// Matches relationships whose kind defines descendants (`Spawn` or `InlineSidechain`),
+    /// ignoring self-loops and preferring a parent present in the index when multiple edges
+    /// exist.
+    pub fn parent_of(&self, id: &AnalyticalId) -> Option<&AnalyticalId> {
+        self.relationships
+            .iter()
+            .filter(|rel| rel.kind.defines_descendants() && rel.to == *id && rel.from != *id)
+            .min_by_key(|rel| (!self.sessions.contains_key(&rel.from), &rel.from))
+            .map(|rel| &rel.from)
+    }
+
     /// Resolves a native ID, analytical `thr-` ID or transcript path.
     pub fn resolve(&self, selector: &OsStr) -> Result<AnalyticalId, SelectionError> {
         self.resolve_filtered(selector, None)
+    }
+
+    /// Resolves a slice of selectors in O(M + N) time, returning resolved IDs in input order.
+    pub fn resolve_all(&self, selectors: &[OsString]) -> Result<Vec<AnalyticalId>, SelectionError> {
+        match selectors {
+            [] => Ok(Vec::new()),
+            [only] => Ok(vec![self.resolve(only)?]),
+            many => {
+                let mut lookup = SelectorLookup::new(&self.sessions);
+                many.iter().map(|selector| lookup.resolve(selector)).collect()
+            }
+        }
     }
 
     /// Resolves a selector for one agent, as exact current-session detection requires.
@@ -337,7 +362,8 @@ impl SessionIndex {
         Ok(selected)
     }
 
-    fn with_descendants(&self, mut selected: BTreeSet<AnalyticalId>) -> BTreeSet<AnalyticalId> {
+    /// Expands `selected` with every thread reached through a descendant-defining edge.
+    pub fn with_descendants(&self, mut selected: BTreeSet<AnalyticalId>) -> BTreeSet<AnalyticalId> {
         let mut children: BTreeMap<&AnalyticalId, Vec<&AnalyticalId>> = BTreeMap::new();
         for relationship in &self.relationships {
             if relationship.kind.defines_descendants()
@@ -1657,5 +1683,87 @@ mod tests {
             })
             .expect("multi-selector lookup resolves qualified subagent selectors");
         assert_eq!(both, BTreeSet::from([id1, id2]));
+    }
+
+    #[test]
+    fn parent_of_returns_canonical_descendant_defining_parent_and_ignores_forks_and_self_loops() {
+        use std::collections::BTreeMap;
+
+        use super::{IndexedSession, Relationship, Thread, agent_thread_identity};
+        use crate::ledger::entities::{Basis, Confidence, RelationshipKind};
+        use crate::ledger::scope::IdentityBasis;
+
+        let make_thread = |native: &str| {
+            let identity = agent_thread_identity(Agent::Codex, native).expect("identity");
+            let id = identity.id.clone();
+            let mut native_key = BTreeMap::new();
+            native_key.insert("thread_id".to_owned(), native.to_owned());
+            let thread = Thread {
+                identity,
+                basis: IdentityBasis::Native,
+                aliases: Vec::new(),
+                native_key,
+                source: Basis::Observed("cli".to_owned()),
+                initiator: Basis::Unknown,
+                purpose: Basis::Unknown,
+                execution_environment: Basis::Observed("local".to_owned()),
+                project: Basis::Observed("proj".to_owned()),
+                account: Basis::Unknown,
+                evidence: Vec::new(),
+            };
+            (id, IndexedSession { thread, agent: Agent::Codex, source_paths: Vec::new() })
+        };
+
+        let mut index = SessionIndex::default();
+        let (parent_id, parent) = make_thread("t-parent");
+        let (child_id, child) = make_thread("t-child");
+        let (fork_id, fork) = make_thread("t-fork");
+        let (unindexed_parent, _) = make_thread("t-missing");
+        index.sessions.insert(parent_id.clone(), parent);
+        index.sessions.insert(child_id.clone(), child);
+        index.sessions.insert(fork_id.clone(), fork);
+
+        index.relationships = vec![
+            Relationship {
+                kind: RelationshipKind::Fork,
+                from: parent_id.clone(),
+                to: fork_id.clone(),
+                confidence: Confidence::Proven,
+                evidence: Vec::new(),
+            },
+            Relationship {
+                kind: RelationshipKind::Spawn,
+                from: child_id.clone(),
+                to: child_id.clone(),
+                confidence: Confidence::Proven,
+                evidence: Vec::new(),
+            },
+            Relationship {
+                kind: RelationshipKind::Spawn,
+                from: unindexed_parent.clone(),
+                to: child_id.clone(),
+                confidence: Confidence::Proven,
+                evidence: Vec::new(),
+            },
+            Relationship {
+                kind: RelationshipKind::Spawn,
+                from: parent_id.clone(),
+                to: child_id.clone(),
+                confidence: Confidence::Proven,
+                evidence: Vec::new(),
+            },
+        ];
+
+        assert_eq!(index.parent_of(&parent_id), None);
+        assert_eq!(index.parent_of(&fork_id), None, "Fork edges do not define descendants");
+        assert_eq!(
+            index.parent_of(&child_id),
+            Some(&parent_id),
+            "prefers indexed parent over unindexed parent and ignores self-loops"
+        );
+        assert_eq!(
+            index.resolve_all(&[OsString::from("t-child"), OsString::from("t-parent")]).unwrap(),
+            vec![child_id, parent_id]
+        );
     }
 }

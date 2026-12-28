@@ -16,15 +16,20 @@ use serde::Serialize;
 use crate::accounting::money::Decimal;
 use crate::accounting::pricing::PricingError;
 use crate::adapters::Ingested;
+use crate::ledger::identity::AnalyticalId;
 use crate::ledger::tokens::{TokenMeasures, TokenOverflow};
 use crate::selection::{Agent, Scope};
 
 mod aggregate;
 
 pub use aggregate::{
-    daily, daily_with_last, daily_with_pricing, report, report_with_options, report_with_pricing,
-    sessions, sessions_with_pricing,
+    daily, daily_with_last, daily_with_pricing, populate_session_meta, report, report_with_options,
+    report_with_pricing, sessions, sessions_with_pricing,
 };
+
+/// Per-thread effective time windows (union of intervals per thread), used for
+/// `--sessions-from` tab-delimited per-selector time bounds.
+pub type ThreadWindowMap = BTreeMap<AnalyticalId, Vec<TimeWindow>>;
 
 /// Default number of trailing active days shown in an embedded `daily` section for `--full`
 /// when neither `--last` nor `--since`/`--until` is specified.
@@ -283,6 +288,26 @@ impl TimeWindow {
         };
         self.since.is_none_or(|since| ts >= since) && self.until.is_none_or(|until| ts < until)
     }
+
+    /// Intersects two half-open time windows `[since, until)`.
+    ///
+    /// Returns `None` when the intersection is empty (`effective_since >= effective_until`).
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let since = match (self.since, other.since) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (left, right) => left.or(right),
+        };
+        let until = match (self.until, other.until) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        };
+        if let (Some(s), Some(u)) = (since, until)
+            && s >= u
+        {
+            return None;
+        }
+        Some(Self { since, until })
+    }
 }
 
 fn parse_time_bound(
@@ -361,6 +386,10 @@ pub struct QueryMetadata {
     /// Active half-open timestamp window `[since, until)`.
     #[serde(skip)]
     pub window: TimeWindow,
+    /// Optional per-thread effective time windows from `--sessions-from` per-selector bounds.
+    /// Empty when no per-selector bounds are active.
+    #[serde(skip)]
+    pub per_thread_windows: ThreadWindowMap,
 }
 
 impl QueryMetadata {
@@ -386,6 +415,7 @@ impl QueryMetadata {
             since: None,
             until: None,
             window: TimeWindow::default(),
+            per_thread_windows: ThreadWindowMap::new(),
         }
     }
 
@@ -421,6 +451,13 @@ impl QueryMetadata {
         self.since = since.map(|value| value.trim().to_owned());
         self.until = until.map(|value| value.trim().to_owned());
         self.window = window;
+        self
+    }
+
+    /// Attaches per-thread effective time windows (from `--sessions-from` bounds).
+    #[must_use]
+    pub fn with_per_thread_windows(mut self, per_thread_windows: ThreadWindowMap) -> Self {
+        self.per_thread_windows = per_thread_windows;
         self
     }
 }
@@ -825,6 +862,28 @@ pub struct DailyRow {
     pub cost: CostSummary,
 }
 
+/// Opt-in privacy-sensitive session metadata extracted via bounded post-selection peek
+/// when `sessions --with-meta` is explicitly requested.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct SessionMetaInfo {
+    /// Session title or summary, normalized and truncated, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// First user prompt text, normalized and truncated, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_prompt: Option<String>,
+    /// Recorded working directory or primary workspace path, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+impl SessionMetaInfo {
+    /// Whether every metadata field is absent.
+    pub const fn is_empty(&self) -> bool {
+        self.title.is_none() && self.first_prompt.is_none() && self.cwd.is_none()
+    }
+}
+
 /// One session row from `sessions`.
 ///
 /// A row is either one thread or one agent's unowned group: the requests that agent's
@@ -852,6 +911,23 @@ pub struct SessionRow {
     /// the row has a recorded model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_model: Option<String>,
+    /// Primary source path whose records establish this session; `None` for unowned rows
+    /// and inline sidechains with no dedicated transcript file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    /// Full sorted list of source paths whose records establish this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_paths: Vec<String>,
+    /// Analytical `thr-` ID of the canonical spawning parent thread, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread: Option<String>,
+    /// Native session ID of the canonical spawning parent thread, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
+    /// Opt-in session metadata (`title`, `first_prompt`, `cwd`), populated only when
+    /// explicitly requested via `--with-meta`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SessionMetaInfo>,
     /// Counted requests by ownership.
     pub requests: RequestCounts,
     /// Counted tokens.

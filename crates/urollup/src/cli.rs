@@ -32,7 +32,8 @@ use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::progress::{Progress, ProgressPhase};
 use urollup_core::query::{
     GroupBy, LastDays, QueryMetadata, QuerySource, ReportOptions, ReportView, ResolvedTimeZone,
-    TimeWindow, daily_with_pricing, report_with_pricing, sessions_with_pricing,
+    ThreadWindowMap, TimeWindow, daily_with_pricing, populate_session_meta, report_with_pricing,
+    sessions_with_pricing,
 };
 use urollup_core::selection::{
     Agent, CurrentEnvironment, Scope, SelectionError, SelectionQuery, SessionIndex,
@@ -65,6 +66,9 @@ const MAX_JOBS: usize = 256;
 const STATS_VARIABLE: &str = "UROLLUP_STATS";
 /// The environment variable that sets the ingest RAM budget when `--max-ram` is omitted.
 const MAX_RAM_VARIABLE: &str = "UROLLUP_MAX_RAM";
+/// The environment variable carrying OS-separated additive source roots (ignored under
+/// `--no-default-sources`).
+const EXTRA_SOURCES_VARIABLE: &str = "UROLLUP_EXTRA_SOURCES";
 const CLI_STYLES: Styles = Styles::styled()
     .header(STYLE_HEADING)
     .usage(STYLE_HEADING)
@@ -241,6 +245,10 @@ struct SelectionArgs {
     #[arg(long = "session", value_name = "SELECTOR")]
     sessions: Vec<OsString>,
 
+    /// Read session selectors from a file (`-` for stdin), one per line (`#` comments and blank lines ignored); optional tab-delimited `<selector>\t<since>[\t<until>]` time bounds; repeatable
+    #[arg(long = "sessions-from", value_name = "PATH")]
+    sessions_from: Vec<PathBuf>,
+
     /// Select every discovered session
     #[arg(long)]
     all: bool,
@@ -281,7 +289,11 @@ struct SelectionArgs {
     #[arg(long = "source", value_name = "PATH")]
     sources: Vec<PathBuf>,
 
-    /// Read only paths named by --source
+    /// Read source paths from a file (`-` for stdin), one per line (`#` comments and blank lines ignored); repeatable
+    #[arg(long = "sources-from", value_name = "PATH")]
+    sources_from: Vec<PathBuf>,
+
+    /// Read only paths named by --source (and --sources-from), ignoring default roots and `UROLLUP_EXTRA_SOURCES`
     #[arg(long)]
     no_default_sources: bool,
 
@@ -357,10 +369,10 @@ struct ReportArgs {
 
     /// One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension
     // Help lists options by display order, then by long name. Clap numbers the flattened
-    // selection from 0, so 15 is `--source`'s slot: `--group-by` follows `--timezone`,
+    // selection from 0, so 16 is `--source`'s slot: `--group-by` follows `--timezone`,
     // `--agent`, `--project`, `--exclude-project`, `--since`, and `--until` and precedes
     // `--source`.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 15)]
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 16)]
     group_by: Vec<GroupByArg>,
 
     /// Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents)
@@ -391,7 +403,7 @@ struct DailyArgs {
     last: Option<LastDaysArg>,
 }
 
-/// `sessions` arguments: the shared selection plus top-N row limiting.
+/// `sessions` arguments: the shared selection plus top-N row limiting and opt-in metadata.
 #[derive(Clone, Debug, Default, Args)]
 struct SessionsArgs {
     #[command(flatten)]
@@ -400,6 +412,10 @@ struct SessionsArgs {
     /// Show only the top N sessions by token usage (rolling remaining rows into an other row); JSON/JSONL/YAML stay complete
     #[arg(long, value_name = "N")]
     top: Option<NonZeroUsize>,
+
+    /// Include opt-in privacy-sensitive session metadata (`title`, `first_prompt`, `cwd`) in structured output via a bounded post-selection peek
+    #[arg(long)]
+    with_meta: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -532,6 +548,41 @@ where
     run_with_context(args, stdout, stderr, TerminalContext::default(), ColorEnvironment::default())
 }
 
+#[cfg(test)]
+fn run_with_stdin<I, T>(
+    args: I,
+    stdin: &mut dyn io::Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Exit
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let terminals = TerminalContext::default();
+    let facts = TerminalFacts::from_stderr_and_env(
+        terminals.stderr_is_terminal,
+        Some(OsString::from("xterm-256color")),
+        None,
+    );
+    let never = Duration::from_secs(60 * 60);
+    let progress_io = ProgressIo {
+        out: Box::new(io::sink()),
+        timing: crate::progress_ticker::Timing { delay: never, tick: never },
+        width: || 80,
+    };
+    run_for_process(
+        args,
+        stdin,
+        stdout,
+        stderr,
+        terminals,
+        &facts,
+        ColorEnvironment::default(),
+        progress_io,
+    )
+}
+
 /// Run with explicit terminal and environment capabilities (non-drawing inert progress
 /// for unit tests that do not test the progress ticker directly).
 #[cfg(test)]
@@ -557,12 +608,24 @@ where
         timing: crate::progress_ticker::Timing { delay: never, tick: never },
         width: || 80,
     };
-    run_for_process(args, stdout, stderr, terminals, &facts, color_environment, progress_io)
+    let mut empty = io::empty();
+    run_for_process(
+        args,
+        &mut empty,
+        stdout,
+        stderr,
+        terminals,
+        &facts,
+        color_environment,
+        progress_io,
+    )
 }
 
-/// Run with explicit terminal facts, color environment, and progress ticker I/O.
+/// Run with explicit stdin, terminal facts, color environment, and progress ticker I/O.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_for_process<I, T>(
     args: I,
+    stdin: &mut dyn io::Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     terminals: TerminalContext,
@@ -576,6 +639,7 @@ where
 {
     run_for_process_with_hook(
         args,
+        stdin,
         stdout,
         stderr,
         ProcessEnvironment { terminals, terminal_facts, color_environment, progress_io },
@@ -592,6 +656,7 @@ struct ProcessEnvironment<'a> {
 
 fn run_for_process_with_hook<I, T>(
     args: I,
+    stdin: &mut dyn io::Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     env: ProcessEnvironment<'_>,
@@ -664,7 +729,7 @@ where
     } else {
         (None, None)
     };
-    let result = execute(report_command, stdout_color, &mut stats, progress_handle.as_ref());
+    let result = execute(report_command, stdin, stdout_color, &mut stats, progress_handle.as_ref());
     let total = started.elapsed();
     if let Some(mut ticker) = ticker.take() {
         before_stop(&ticker);
@@ -718,8 +783,11 @@ struct Corpus {
 }
 
 impl Corpus {
+    #[allow(clippy::too_many_arguments)]
     fn discover(
         args: &SelectionArgs,
+        explicit_sources: &[PathBuf],
+        extra_sources: &[PathBuf],
         query: &SelectionQuery,
         window: TimeWindow,
         allowed_agents: &BTreeSet<Agent>,
@@ -793,7 +861,7 @@ impl Corpus {
             progress.enter(ProgressPhase::Discovering);
         }
         let mut warnings = Vec::new();
-        for source in &args.sources {
+        for source in explicit_sources {
             for explicit in classify_explicit_source(source, &admission)? {
                 match explicit {
                     ExplicitDialect::Claude(root) if include(Agent::Claude) => {
@@ -814,6 +882,37 @@ impl Corpus {
                     ExplicitDialect::Claude(_)
                     | ExplicitDialect::Codex(_)
                     | ExplicitDialect::Antigravity(_) => {}
+                }
+            }
+        }
+        if !args.no_default_sources {
+            for source in extra_sources {
+                let classified =
+                    classify_explicit_source(source, &admission).map_err(|err| Failure {
+                        exit: err.exit,
+                        message: format!("{EXTRA_SOURCES_VARIABLE}: {}", err.message),
+                    })?;
+                for explicit in classified {
+                    match explicit {
+                        ExplicitDialect::Claude(root) if include(Agent::Claude) => {
+                            claude_roots.push(root);
+                        }
+                        ExplicitDialect::Codex(root) if include(Agent::Codex) => {
+                            codex_roots.push(root);
+                        }
+                        ExplicitDialect::Antigravity(root) if include(Agent::Antigravity) => {
+                            antigravity_roots.push(root);
+                        }
+                        ExplicitDialect::UsageFreeLegacy(path) => {
+                            warnings.push(format!(
+                                "{EXTRA_SOURCES_VARIABLE} source {} contains only usage-free or unrecognized files; continuing with no usage counted from it",
+                                path.display()
+                            ));
+                        }
+                        ExplicitDialect::Claude(_)
+                        | ExplicitDialect::Codex(_)
+                        | ExplicitDialect::Antigravity(_) => {}
+                    }
                 }
             }
         }
@@ -3873,13 +3972,131 @@ fn install_skill_from(
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedSessionSelector {
+    selector: OsString,
+    window: Option<TimeWindow>,
+}
+
+fn extra_sources_from_env(value: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(raw) = value.filter(|v| !v.is_empty()) else {
+        return Vec::new();
+    };
+    std::env::split_paths(raw).filter(|path| !path.as_os_str().is_empty()).collect()
+}
+
+fn read_list_input(
+    path: &Path,
+    stdin: &mut dyn io::Read,
+    flag: &str,
+) -> Result<(String, String), Failure> {
+    if path == Path::new("-") {
+        let mut bytes = Vec::new();
+        stdin
+            .read_to_end(&mut bytes)
+            .map_err(|error| Failure::runtime(format!("cannot read {flag} from stdin: {error}")))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| Failure::usage(format!("{flag} stdin input is not valid UTF-8")))?;
+        Ok((text, format!("{flag} -")))
+    } else {
+        let bytes = fs::read(path).map_err(|error| {
+            Failure::runtime(format!("cannot read {flag} file {}: {error}", path.display()))
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            Failure::usage(format!("{flag} file {} is not valid UTF-8", path.display()))
+        })?;
+        Ok((text, path.display().to_string()))
+    }
+}
+
+fn load_sources_from_lists(
+    inline: &[PathBuf],
+    sources_from: &[PathBuf],
+    stdin: &mut dyn io::Read,
+) -> Result<Vec<PathBuf>, Failure> {
+    let mut resolved = inline.to_vec();
+    for path in sources_from {
+        let (content, _origin) = read_list_input(path, stdin, "--sources-from")?;
+        for line in content.lines() {
+            let raw = line.strip_suffix('\r').unwrap_or(line);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            resolved.push(PathBuf::from(trimmed));
+        }
+    }
+    Ok(resolved)
+}
+
+fn load_sessions_from_lists(
+    inline: &[OsString],
+    sessions_from: &[PathBuf],
+    timezone: &ResolvedTimeZone,
+    stdin: &mut dyn io::Read,
+) -> Result<(Vec<ParsedSessionSelector>, usize), Failure> {
+    let mut entries: Vec<ParsedSessionSelector> = inline
+        .iter()
+        .cloned()
+        .map(|selector| ParsedSessionSelector { selector, window: None })
+        .collect();
+    let mut from_list_count = 0_usize;
+    for path in sessions_from {
+        let (content, origin) = read_list_input(path, stdin, "--sessions-from")?;
+        for (idx, line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            let raw = line.strip_suffix('\r').unwrap_or(line);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = raw.split('\t').collect();
+            if parts.len() > 3 {
+                return Err(Failure::usage(format!(
+                    "{origin}:{line_no}: expected at most 3 tab-separated columns (<selector>[\\t<since>[\\t<until>]]), found {}",
+                    parts.len()
+                )));
+            }
+            let selector = parts[0].trim();
+            if selector.is_empty() {
+                return Err(Failure::usage(format!("{origin}:{line_no}: empty session selector")));
+            }
+            let since = parts.get(1).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let until = parts.get(2).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let window = if since.is_some() || until.is_some() {
+                Some(
+                    TimeWindow::parse(since, until, timezone)
+                        .map_err(|error| Failure::usage(format!("{origin}:{line_no}: {error}")))?,
+                )
+            } else {
+                None
+            };
+            entries.push(ParsedSessionSelector { selector: OsString::from(selector), window });
+            from_list_count += 1;
+        }
+    }
+    Ok((entries, from_list_count))
+}
+
 fn execute(
     command: ReportCommand<'_>,
+    stdin: &mut dyn io::Read,
     color: bool,
     stats: &mut Stats,
     progress: Option<&Progress>,
 ) -> Result<CommandOutput, Failure> {
     let args = command.args();
+    let stdin_count = args
+        .sessions_from
+        .iter()
+        .chain(&args.sources_from)
+        .filter(|path| path.as_path() == Path::new("-"))
+        .count();
+    if stdin_count > 1 {
+        return Err(Failure::usage(
+            "stdin ('-') can only be specified once across --sessions-from and --sources-from",
+        ));
+    }
     let bar_size = args.output.bar_size.unwrap_or(if args.output.format == OutputFormat::Text {
         crate::render::DEFAULT_TEXT_BAR_SIZE
     } else {
@@ -3929,6 +4146,24 @@ fn execute(
         .map_err(|error| Failure::usage(error.to_string()))?;
     let window = TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), &timezone)
         .map_err(|error| Failure::usage(error.to_string()))?;
+    let effective_sources = load_sources_from_lists(&args.sources, &args.sources_from, stdin)?;
+    let extra_sources = if args.no_default_sources {
+        Vec::new()
+    } else {
+        extra_sources_from_env(std::env::var_os(EXTRA_SOURCES_VARIABLE).as_deref())
+    };
+    let (selector_entries, from_list_count) =
+        load_sessions_from_lists(&args.sessions, &args.sessions_from, &timezone, stdin)?;
+    if !args.sessions_from.is_empty()
+        && from_list_count == 0
+        && args.sessions.is_empty()
+        && !args.current
+        && !args.all
+    {
+        return Err(Failure::usage("--sessions-from did not contain any session selectors"));
+    }
+    let effective_sessions: Vec<OsString> =
+        selector_entries.iter().map(|entry| entry.selector.clone()).collect();
     let allowed_agents: BTreeSet<Agent> = args.agents.iter().copied().map(Agent::from).collect();
     let mut allowed_projects = BTreeSet::new();
     for raw in &args.projects {
@@ -3946,9 +4181,9 @@ fn execute(
         }
         excluded_projects.insert(trimmed.to_owned());
     }
-    let explicit_selection = args.current || !args.sessions.is_empty() || args.all;
+    let explicit_selection = args.current || !effective_sessions.is_empty() || args.all;
     let defaults_to_all = command.defaults_to_all()
-        || !args.sources.is_empty()
+        || !effective_sources.is_empty()
         || !allowed_projects.is_empty()
         || !excluded_projects.is_empty();
     let wants_current = args.current || (!explicit_selection && !defaults_to_all);
@@ -3982,7 +4217,7 @@ fn execute(
     };
     let scope = args.scope.map_or_else(
         || {
-            if wants_current || !args.sessions.is_empty() {
+            if wants_current || !effective_sessions.is_empty() {
                 Scope::Descendants
             } else {
                 Scope::SelfOnly
@@ -3992,7 +4227,7 @@ fn execute(
     );
     let query = SelectionQuery {
         current,
-        sessions: args.sessions.clone(),
+        sessions: effective_sessions,
         all: wants_all,
         projects: allowed_projects.clone(),
         exclude_projects: excluded_projects.clone(),
@@ -4000,10 +4235,68 @@ fn execute(
         ..SelectionQuery::default()
     };
     let selection_name = selection_name(&query);
-    let (corpus, warnings) =
-        Corpus::discover(args, &query, window, &allowed_agents, stats, progress)?;
+    let (corpus, warnings) = Corpus::discover(
+        args,
+        &effective_sources,
+        &extra_sources,
+        &query,
+        window,
+        &allowed_agents,
+        stats,
+        progress,
+    )?;
     let started = Instant::now();
     let selected = corpus.index.select(&query).map_err(|error| Failure::selection(&error))?;
+    let per_thread_windows = if selector_entries.iter().any(|entry| entry.window.is_some()) {
+        let mut map: ThreadWindowMap =
+            selected.iter().cloned().map(|id| (id, Vec::new())).collect();
+        if let Some(current) = &query.current {
+            let root_id = corpus
+                .index
+                .resolve_for_agent(&current.selector, current.agent)
+                .map_err(|error| Failure::selection(&error))?;
+            let subtree = if scope == Scope::Descendants {
+                corpus.index.with_descendants(BTreeSet::from([root_id]))
+            } else {
+                BTreeSet::from([root_id])
+            };
+            for tid in subtree {
+                if let Some(slot) = map.get_mut(&tid)
+                    && !slot.contains(&window)
+                {
+                    slot.push(window);
+                }
+            }
+        }
+        let resolved_ids = corpus
+            .index
+            .resolve_all(&query.sessions)
+            .map_err(|error| Failure::selection(&error))?;
+        for (root_id, entry) in resolved_ids.into_iter().zip(&selector_entries) {
+            let effective_window = match entry.window {
+                Some(sel_win) => window.intersect(sel_win),
+                None => Some(window),
+            };
+            let Some(effective_window) = effective_window else {
+                continue;
+            };
+            let subtree = if scope == Scope::Descendants {
+                corpus.index.with_descendants(BTreeSet::from([root_id]))
+            } else {
+                BTreeSet::from([root_id])
+            };
+            for tid in subtree {
+                if let Some(slot) = map.get_mut(&tid)
+                    && !slot.contains(&effective_window)
+                {
+                    slot.push(effective_window);
+                }
+            }
+        }
+        map
+    } else {
+        ThreadWindowMap::new()
+    };
     let all = query.all
         && query.current.is_none()
         && query.sessions.is_empty()
@@ -4018,7 +4311,8 @@ fn execute(
         .with_agents(agent_tokens)
         .with_projects(project_tokens)
         .with_exclude_projects(exclude_project_tokens)
-        .with_time_window(args.since.clone(), args.until.clone(), window);
+        .with_time_window(args.since.clone(), args.until.clone(), window)
+        .with_per_thread_windows(per_thread_windows);
 
     let (mut output, pricing) = match command {
         ReportCommand::Report(report_args) => {
@@ -4111,7 +4405,7 @@ fn execute(
             (text, document.pricing)
         }
         ReportCommand::Sessions(sessions_args) => {
-            let document = sessions_with_pricing(
+            let mut document = sessions_with_pricing(
                 &sources,
                 &corpus.index,
                 &selected,
@@ -4121,6 +4415,9 @@ fn execute(
                 price_table,
             )
             .map_err(|error| Failure::runtime(error.to_string()))?;
+            if sessions_args.with_meta {
+                populate_session_meta(&mut document.rows, &corpus.index);
+            }
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::sessions(&document, render_options, sessions_args.top)
@@ -4497,6 +4794,7 @@ mod tests {
         let mut stderr = shared_stderr.clone();
         let exit = run_for_process_with_hook(
             fixture_report_args(&["--format", "json", "--color", "always"]),
+            &mut io::empty(),
             &mut stdout,
             &mut stderr,
             ProcessEnvironment {
@@ -4525,6 +4823,7 @@ mod tests {
         let mut stderr = shared_stderr.clone();
         let exit = run_for_process_with_hook(
             fixture_report_args(&["--progress", "always", "--format", "json", "--color", "always"]),
+            &mut io::empty(),
             &mut stdout,
             &mut stderr,
             ProcessEnvironment {
@@ -4599,6 +4898,7 @@ mod tests {
             let mut stderr = shared_stderr.clone();
             let exit = run_for_process_with_hook(
                 fixture_report_args(extra),
+                &mut io::empty(),
                 &mut stdout,
                 &mut stderr,
                 ProcessEnvironment {
@@ -4631,6 +4931,7 @@ mod tests {
             let mut stderr = shared_stderr.clone();
             let exit = run_for_process_with_hook(
                 fixture_report_args(&["--progress", "always", "--color", "never"]),
+                &mut io::empty(),
                 &mut stdout,
                 &mut stderr,
                 ProcessEnvironment {
@@ -4660,6 +4961,7 @@ mod tests {
         let mut stderr = shared_stderr.clone();
         let exit = run_for_process_with_hook(
             fixture_report_args(&["--color", "never"]),
+            &mut io::empty(),
             &mut stdout,
             &mut stderr,
             ProcessEnvironment {
@@ -4715,6 +5017,7 @@ mod tests {
             let mut stderr = shared_stderr.clone();
             let exit = run_for_process_with_hook(
                 args,
+                &mut io::empty(),
                 &mut stdout,
                 &mut stderr,
                 ProcessEnvironment {
@@ -4756,9 +5059,14 @@ mod tests {
             .expect("fixture args parse");
         let progress = Progress::new();
         let mut stats = Stats::default();
-        let output =
-            execute(cli.command.as_report().expect("report"), false, &mut stats, Some(&progress))
-                .expect("fixture report succeeds");
+        let output = execute(
+            cli.command.as_report().expect("report"),
+            &mut io::empty(),
+            false,
+            &mut stats,
+            Some(&progress),
+        )
+        .expect("fixture report succeeds");
         assert!(output.text.starts_with("urollup report\n"));
 
         let snapshot = progress.snapshot();
@@ -5708,7 +6016,8 @@ mod tests {
     fn a_command_records_every_phase_and_both_agents() {
         let cli = Cli::try_parse_from(fixture_report_args(&["--format", "json"])).unwrap();
         let mut stats = Stats::default();
-        execute(cli.command.as_report().unwrap(), false, &mut stats, None).unwrap();
+        execute(cli.command.as_report().unwrap(), &mut io::empty(), false, &mut stats, None)
+            .unwrap();
 
         assert!(stats.workers.is_some());
         let phases: Vec<_> = stats.phases.iter().map(|(name, _)| *name).collect();
@@ -5785,8 +6094,14 @@ mod tests {
         let cli =
             Cli::try_parse_from(fixture_report_args(&["--max-rows", "1", "--format", "json"]))
                 .unwrap();
-        let error = execute(cli.command.as_report().unwrap(), false, &mut Stats::default(), None)
-            .unwrap_err();
+        let error = execute(
+            cli.command.as_report().unwrap(),
+            &mut io::empty(),
+            false,
+            &mut Stats::default(),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.exit, Exit::Runtime);
         assert!(
             error.message.contains("exceed the reconciliation capacity of 1 compact rows (1 rows)"),
@@ -5870,9 +6185,14 @@ mod tests {
                 "json",
             ])
             .expect("parse args");
-            let output =
-                execute(cli.command.as_report().unwrap(), false, &mut Stats::default(), None)
-                    .expect("direct brain/ or conversation dir ingests cleanly");
+            let output = execute(
+                cli.command.as_report().unwrap(),
+                &mut io::empty(),
+                false,
+                &mut Stats::default(),
+                None,
+            )
+            .expect("direct brain/ or conversation dir ingests cleanly");
             let json: serde_json::Value = serde_json::from_str(&output.text).expect("valid json");
             assert_eq!(json["totals"]["requests"]["owned"], 1, "for {explicit:?}: {}", output.text);
             assert_eq!(json["totals"]["tokens"]["total"], 150, "for {explicit:?}: {}", output.text);
@@ -6284,6 +6604,179 @@ mod tests {
             disc.sources.len(),
             2,
             "malformed header on any Codex source must bail out and retain all Codex sources"
+        );
+    }
+
+    #[test]
+    fn sessions_from_and_sources_from_support_stdin_and_reject_invalid_inputs() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let root = sandbox.path().join("claude/projects/-Users-dev-proj");
+        fs::create_dir_all(&root).expect("dir");
+        fs::write(
+            root.join("s1.jsonl"),
+            concat!(
+                r#"{"type":"assistant","uuid":"u1","sessionId":"s1","requestId":"r1","cwd":"/Users/dev/proj","timestamp":"2026-10-05T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"u2","sessionId":"s1","requestId":"r2","cwd":"/Users/dev/proj","timestamp":"2026-10-05T14:00:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":20}}}"#,
+                "\n"
+            ),
+        )
+        .expect("write s1");
+
+        // `--sources-from -` reads paths from injected stdin, ignoring comments and blanks.
+        let stdin_sources = format!("\n  # remote mirror\n{}\n\n", root.display());
+        let mut cursor = io::Cursor::new(stdin_sources.as_bytes());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "report",
+                "--sources-from",
+                "-",
+                "--no-default-sources",
+                "--no-cache",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Success, "{}", String::from_utf8_lossy(&stderr));
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("json");
+        assert_eq!(doc["totals"]["tokens"]["total"], 330);
+
+        // `--sessions-from -` reads tab-delimited selector bounds from stdin.
+        let stdin_sessions = "# slice s1\ns1\t2026-10-05T12:00:00Z\n";
+        let mut cursor = io::Cursor::new(stdin_sessions.as_bytes());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "report",
+                "--source",
+                root.to_str().unwrap(),
+                "--no-default-sources",
+                "--no-cache",
+                "--sessions-from",
+                "-",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Success, "{}", String::from_utf8_lossy(&stderr));
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("json");
+        assert_eq!(doc["totals"]["tokens"]["total"], 220);
+
+        // Passing `-` twice (across --sessions-from and --sources-from) fails with Exit::Usage (2).
+        let mut cursor = io::Cursor::new(&b""[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "report",
+                "--sources-from",
+                "-",
+                "--sessions-from",
+                "-",
+                "--no-default-sources",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Usage);
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("stdin ('-') can only be specified once"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        // Too many tab-separated columns -> Exit::Usage (2).
+        let mut cursor = io::Cursor::new(&b"s1\t2026-10-05\t2026-10-06\textra\n"[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "report",
+                "--source",
+                root.to_str().unwrap(),
+                "--no-default-sources",
+                "--sessions-from",
+                "-",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Usage);
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("at most 3 tab-separated columns"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        // Invalid timestamp in `--sessions-from` -> Exit::Usage (2).
+        let mut cursor = io::Cursor::new(&b"s1\tnot-a-timestamp\n"[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "report",
+                "--source",
+                root.to_str().unwrap(),
+                "--no-default-sources",
+                "--sessions-from",
+                "-",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Usage);
+
+        // Comment-only `--sessions-from` without another selector -> Exit::Usage (2).
+        let mut cursor = io::Cursor::new(&b"# only comment\n\n"[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "report",
+                "--source",
+                root.to_str().unwrap(),
+                "--no-default-sources",
+                "--sessions-from",
+                "-",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Usage);
+    }
+
+    #[test]
+    fn extra_sources_from_env_parses_os_path_list_and_skips_empty_entries() {
+        assert!(super::extra_sources_from_env(None).is_empty());
+        assert!(super::extra_sources_from_env(Some(OsStr::new(""))).is_empty());
+        let joined = std::env::join_paths([PathBuf::from("/a/claude"), PathBuf::from("/b/codex")])
+            .expect("join_paths");
+        assert_eq!(
+            super::extra_sources_from_env(Some(&joined)),
+            vec![PathBuf::from("/a/claude"), PathBuf::from("/b/codex")]
         );
     }
 }
