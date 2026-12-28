@@ -921,10 +921,13 @@ fn decode_scoped(
     }
     // A forked subagent transcript replays its parent's prefix up to and including its
     // own spawning `tool_use_id`. Claude streams multiple `tool_use` content blocks of
-    // one assistant turn across consecutive lines sharing `message.id` (or `requestId`),
-    // so extend the cutoff to the last record of that spawning turn before dropping
-    // prefix tool uses; otherwise sibling forks can fabricate false spawn edges when the
-    // parent transcript is deleted (`uro-x146`).
+    // one assistant turn across consecutive assistant lines sharing `message.id` (or
+    // `requestId`), so extend the cutoff across contiguous non-`forced_copy` records of
+    // that spawning turn before dropping prefix tool uses; otherwise sibling forks can
+    // fabricate false spawn edges when the parent transcript is deleted (`uro-x146`).
+    // Ignore `forced_copy` (`progress`) records and stop at the first record of a new
+    // turn so a later nested-subagent progress replay of the grandparent's spawning
+    // message never drags the cutoff past this fork's own nested spawns.
     if let Some(own_tool) = subagent_meta.as_ref().and_then(|meta| meta.tool_use)
         && let Some(mut cutoff) =
             tool_uses.iter().filter(|&&(tool, _)| tool == own_tool).map(|&(_, index)| index).max()
@@ -936,15 +939,15 @@ fn decode_scoped(
                 (Some(msg), Some(other)) => other.digest == msg,
                 _ => spawn_request.is_some_and(|req| record.request_id == Some(req)),
             };
-            if let Some(last_in_turn) = records
-                .iter()
-                .enumerate()
-                .skip(cutoff + 1)
-                .filter(|(_, record)| same_turn(record))
-                .map(|(index, _)| index)
-                .next_back()
-            {
-                cutoff = last_in_turn;
+            for (index, record) in records.iter().enumerate().skip(cutoff + 1) {
+                if record.forced_copy {
+                    continue;
+                }
+                if same_turn(record) {
+                    cutoff = index;
+                } else {
+                    break;
+                }
             }
         }
         tool_uses.retain(|&(_, index)| index > cutoff);

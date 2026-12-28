@@ -1812,6 +1812,137 @@ fn claude_fork_sidecars_drop_sibling_tool_uses_streamed_in_same_assistant_messag
     }
 }
 
+/// Review B1 on PR #68: extending the Claude fork prefix cutoff across a streamed
+/// spawning turn must skip `forced_copy` (`type: "progress"`) records and stop at the
+/// first non-progress record of a new turn. Otherwise a later `progress` record in `F1`
+/// echoing the grandparent's spawning `message.id` drags `cutoff` past `F1`'s own
+/// `tool_use`, mis-parenting nested subagent `N1` to `S` and dropping `N1` from
+/// `--scope descendants` reports rooted at `F1`.
+#[test]
+fn claude_fork_cutoff_ignores_later_progress_replay_and_preserves_nested_spawn_and_descendants() {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::num::NonZeroUsize;
+    use urollup_core::adapters::claude_project::ingest_discovery_with_workers;
+    use urollup_core::ledger::entities::RelationshipKind;
+    use urollup_core::query::{QueryMetadata, QuerySource, ResolvedTimeZone, report};
+    use urollup_core::selection::{Agent, Scope, SelectionQuery, agent_thread_identity};
+    use urollup_core::sources::roots::discover;
+
+    let session = "00000000-0000-4000-8000-00000000009b";
+    let root = tempfile::tempdir().unwrap();
+    let project_dir = root.path().join("projects/example");
+    let subagents = project_dir.join(format!("{session}/subagents"));
+    std::fs::create_dir_all(&subagents).unwrap();
+
+    // S spawns forked subagent F1 in `msg_parent` (`tool_f1`).
+    let s_spawns_f1 = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_s1","requestId":"req_parent","timestamp":"2026-09-01T10:00:00.000Z","message":{{"id":"msg_parent","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_f1","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":50}}}}}}"#
+    );
+    // F1 spawns nested forked subagent N1 in its own turn `msg_f1` (`tool_n1`).
+    let f1_spawns_n1 = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_f1","requestId":"req_f1","timestamp":"2026-09-01T10:01:00.000Z","message":{{"id":"msg_f1","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_n1","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":1000,"output_tokens":100}}}}}}"#
+    );
+    // Later `type: "progress"` record in F1 replays the grandparent's spawning `msg_parent`.
+    let f1_progress_replay = format!(
+        r#"{{"type":"progress","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_p1","requestId":"req_parent","timestamp":"2026-09-01T10:01:30.000Z","data":{{"message":{{"type":"assistant","sessionId":"{session}","uuid":"u_s1","requestId":"req_parent","message":{{"id":"msg_parent","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_f1","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":50}}}}}}}}}}"#
+    );
+    // N1's own turn after its replayed prefix (`msg_parent`, `msg_f1`).
+    let n1_own = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_n1","requestId":"req_n1","timestamp":"2026-09-01T10:02:00.000Z","message":{{"id":"msg_n1","model":"claude-sonnet-4-6","usage":{{"input_tokens":2000,"output_tokens":200}}}}}}"#
+    );
+
+    std::fs::write(project_dir.join(format!("{session}.jsonl")), format!("{s_spawns_f1}\n"))
+        .unwrap();
+    std::fs::write(
+        subagents.join("agent-f1.jsonl"),
+        format!("{s_spawns_f1}\n{f1_spawns_n1}\n{f1_progress_replay}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-f1.meta.json"),
+        r#"{"agentType":"worker","toolUseId":"tool_f1"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-n1.jsonl"),
+        format!("{s_spawns_f1}\n{f1_spawns_n1}\n{n1_own}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-n1.meta.json"),
+        r#"{"agentType":"nested","toolUseId":"tool_n1"}"#,
+    )
+    .unwrap();
+
+    let id = |native: &str| agent_thread_identity(Agent::Claude, native).unwrap().id;
+    let s_id = id(session);
+    let f1_id = id(&format!("{session}/f1"));
+    let n1_id = id(&format!("{session}/n1"));
+    let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+
+    for workers in [1, 8] {
+        for reversed in [false, true] {
+            let mut discovery = discover(&[root.path().to_owned()]);
+            if reversed {
+                discovery.sources.reverse();
+            }
+            let ingested =
+                ingest_discovery_with_workers(discovery, true, NonZeroUsize::new(workers).unwrap())
+                    .unwrap();
+            let spawns: Vec<_> = ingested
+                .relationships
+                .iter()
+                .filter(|rel| rel.kind == RelationshipKind::Spawn)
+                .map(|rel| (rel.from.clone(), rel.to.clone()))
+                .collect();
+            assert!(
+                spawns.contains(&(s_id.clone(), f1_id.clone())),
+                "workers={workers} rev={reversed}: F1 must parent to S: {spawns:?}"
+            );
+            assert!(
+                spawns.contains(&(f1_id.clone(), n1_id.clone())),
+                "workers={workers} rev={reversed}: N1 must parent to F1 despite later progress replay: {spawns:?}"
+            );
+            assert!(
+                !spawns.contains(&(s_id.clone(), n1_id.clone())),
+                "workers={workers} rev={reversed}: N1 must not fall back to S: {spawns:?}"
+            );
+
+            let mut index = SessionIndex::default();
+            index.add(Agent::Claude, &ingested).unwrap();
+            let selected = index
+                .select(&SelectionQuery {
+                    sessions: vec![OsString::from(f1_id.to_string())],
+                    scope: Some(Scope::Descendants),
+                    ..SelectionQuery::default()
+                })
+                .unwrap();
+            assert_eq!(
+                selected,
+                BTreeSet::from([f1_id.clone(), n1_id.clone()]),
+                "workers={workers} rev={reversed}: --scope descendants on F1 must include N1"
+            );
+
+            let source = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+            let rep = report(
+                &source,
+                &index,
+                &selected,
+                false,
+                QueryMetadata::new("report", "session", Scope::Descendants, &tz),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(rep.session_count, 2);
+            assert_eq!(rep.totals.requests.total().unwrap(), 2);
+            assert_eq!(rep.totals.tokens.uncached_input, Some(3000));
+            assert_eq!(rep.totals.tokens.output, Some(300));
+            assert_eq!(rep.totals.tokens.total, Some(3300));
+        }
+    }
+}
+
 /// Review A1 on PR #68: a mode-000 compressed twin beside a valid plain primary must
 /// never hard-abort ingest; it counts the primary and records `unreadable-twin`.
 #[cfg(unix)]
