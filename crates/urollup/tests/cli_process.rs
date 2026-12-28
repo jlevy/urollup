@@ -342,7 +342,7 @@ fn gzip_and_zstd_logs_report_exactly_like_plain_logs() {
                                 && let Some(s) = sp.as_str()
                             {
                                 let rel = s
-                                    .strip_prefix(root_str.as_ref())
+                                    .strip_prefix(root_str.as_str())
                                     .expect("source_path under root");
                                 let stripped =
                                     rel.strip_suffix(ext).expect("source_path has expected suffix");
@@ -354,7 +354,7 @@ fn gzip_and_zstd_logs_report_exactly_like_plain_logs() {
                                 for item in arr {
                                     let s = item.as_str().expect("path string");
                                     let rel = s
-                                        .strip_prefix(root_str.as_ref())
+                                        .strip_prefix(root_str.as_str())
                                         .expect("source_paths entry under root");
                                     let stripped = rel
                                         .strip_suffix(ext)
