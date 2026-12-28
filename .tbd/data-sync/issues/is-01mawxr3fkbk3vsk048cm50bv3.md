@@ -5,7 +5,7 @@ title: "Spec: v0.1 revision, field-report enhancements, and bug-fix stack"
 kind: epic
 status: in_progress
 priority: 1
-version: 13
+version: 14
 spec_path: docs/project/specs/active/plan-2026-12-27-v0.1-revision-and-bug-fixes.md
 delegate: antigravity-1a51e3ed@spud10.local
 labels: []
@@ -25,7 +25,11 @@ child_order_hints:
 hold: null
 hold_until: null
 created_at: 2026-12-27T23:35:36.177Z
-updated_at: 2026-12-27T23:36:54.259Z
+updated_at: 2026-12-28T02:41:02.824Z
 started_at: 2026-12-27T23:36:54.259Z
 ---
 Tracks GitHub Issue #66 (v0.1.0 field report) and the open bug-fix round across Layers 4-8 stacked on Stack #65 (PRs #62-#64).
+
+## Notes
+
+Implemented across formal Stack #65 Layers 4-8: PR #67 (feat/pricing-security-and-tooling), PR #68 (fix/core-accounting-and-diagnostics), PR #69 (fix/codex-fork-and-lineage-accounting), PR #70 (feat/discovery-cache-and-filtering), PR #71 (feat/sessions-metadata-and-composable-inputs). Awaiting maintainer merge confirmation (github-merge: confirm-every).
