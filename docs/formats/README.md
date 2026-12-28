@@ -34,9 +34,9 @@ Preserve these distinctions when changing a contract:
 
 Which accounting fixes have merged and which remain open is recorded once, in the
 [release readiness record](../project/specs/active/plan-2026-09-16-first-release-publishing.md#current-readiness-and-critical-path).
-Requests retain their recorded pricing context, but no reviewed rate table, price
-matching or cost report exists yet (`uro-wuby`, `uro-neii`), so nothing here implies CLI
-cost reports.
+Requests retain their recorded pricing context, and 0.1 includes the reviewed offline
+list-price table (`urollup-2026.12`), request-level price matching, custom
+`--prices`/`--pricing-file` JSON overrides, and CLI cost reports.
 
 ## Shared Reader Contract
 
@@ -64,9 +64,9 @@ damaged or truncated compressed stream, an unreadable or mismatched twin, an I/O
 during the scan, or a file that vanished, was replaced, truncated or rewritten) makes
 coverage partial and is counted once in its agent’s `source-incomplete` diagnostic,
 whose detail names each kind of loss; such a file does not stop the report.
-Interior malformed lines and an unterminated tail leave coverage complete.
-The Codex adapter reports them as `malformed-line` and `pending-tail`; the Claude Code
-adapter does not report them yet.
+Interior malformed lines emit `malformed-line` and record a coverage gap (making
+coverage partial); an unterminated trailing line emits `pending-tail` and leaves
+coverage complete across the Claude Code, Codex and Antigravity adapters.
 Unknown native counters remain unknown, not observed zeros.
 
 Thread identity, source identity and request identity are different.

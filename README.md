@@ -118,8 +118,9 @@ urollup report --all --sources-from remote-roots.txt --no-default-sources
 
 The CLI discovers the standard Claude Code, Codex and Gemini Antigravity log locations
 (plus any paths in `UROLLUP_EXTRA_SOURCES`) unless `--no-default-sources` is set.
-A local rebuildable SQLite discovery metadata cache speeds up repeated filtered queries;
-pass `--no-cache` to bypass it or `--rebuild-cache` to clear and rebuild it.
+A local rebuildable SQLite discovery metadata cache speeds up repeated filtered queries
+(override its directory with `UROLLUP_CACHE_DIR`); pass `--no-cache` to bypass it or
+`--rebuild-cache` to clear and rebuild it.
 Whole-history reports have no input-size limit.
 `UROLLUP_JOBS` sets how many threads decode logs, and `UROLLUP_STATS=1` prints phase
 timings, the worker count and row counts to stderr.
@@ -133,11 +134,11 @@ breakdowns (`agent`, `model`, `project`, `effort`, `account`), opt-in `sessions
 `daily`, `--bar-size`), `MODEL` and `CACHE` columns on `sessions`, and output options.
 
 Version 0.1 includes offline API list-price estimates (`urollup-2026.12`, with
-`--require-priced` and `--no-cost`), cache-read and cache-write metrics (splitting
-recorded cache-write lifetimes in structured output), `--agent`,
-`--project`/`--exclude-project` glob filtering, `--since`/`--until` filtering,
-`--sessions-from`/`--sources-from` composable inputs, `--no-cache`/`--rebuild-cache`,
-`--last` / `--top` bounds, and compact tables.
+`--prices`/`--pricing-file` custom JSON overrides, `--require-priced`, and `--no-cost`),
+cache-read and cache-write metrics (splitting recorded cache-write lifetimes in
+structured output), `--agent`, `--project`/`--exclude-project` glob filtering,
+`--since`/`--until` filtering, `--sessions-from`/`--sources-from` composable inputs,
+`--no-cache`/`--rebuild-cache`, `--last` / `--top` bounds, and compact tables.
 Weekly or monthly commands, combined multi-dimension grouping, reusable cached
 snapshots, tool counts, usage durations and status-line/block views remain planned.
 Each command rereads the logs, and multiple `report --group-by` dimensions produce
@@ -190,7 +191,7 @@ The complete analysis workflow is tracked separately as G5 in the
 | Doc | Purpose |
 | --- | --- |
 | [Usage analysis guide](docs/usage-analysis.md) | Current commands, cache accounting, list-price semantics and supported versus planned analysis |
-| [Agent format contracts](docs/formats/README.md) | Supported Codex and Claude Code records, accounting semantics, evidence, regression coverage and known miscount causes |
+| [Agent format contracts](docs/formats/README.md) | Supported Claude Code, Codex and Gemini Antigravity records, accounting semantics, evidence, regression coverage and known miscount causes |
 | [Whole-history workflow plan](docs/project/specs/active/plan-2026-09-20-usage-analysis-workflow.md) | Shared snapshots, joint grouping, cache/pricing evidence, tools/time and G5 acceptance |
 | [Design specification](docs/urollup-design.md) | Goals, layers, interfaces, decisions, glossary and CLI flag index |
 | [Implementation plan](docs/project/specs/active/plan-2026-09-13-urollup-cli-and-web.md) | Product phases, milestones, tests, performance targets and rollout |

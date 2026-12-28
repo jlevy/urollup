@@ -41,12 +41,16 @@ It checks against the authoritative services:
 - **Workflow trust:** every workflow grants only `contents: read` at the top level;
   pull-request jobs grant no write permission, set `persist-credentials: false`, write
   no reusable cache, and run `npm ci --ignore-scripts`.
-- **Scripts:** any shell script under `.agents`, `.claude`, `.codex` or `scripts` that
-  downloads or executes packages is inventoried in the policy; shared tbd hook copies
-  stay identical (except `.claude/scripts/ensure-gh-cli.sh` and
+- **Scripts and hook manifests:** any shell script under `.agents`, `.claude`, `.codex`
+  or `scripts` that downloads or executes packages is inventoried in the policy; shared
+  tbd hook copies stay identical (except `.claude/scripts/ensure-gh-cli.sh` and
   `.codex/ensure-gh-cli.sh`, which `tbd 0.13.0` generates with agent-specific
   `GH_SKILL_AGENT` defaults while keeping both files inventoried with asset SHA-256
-  digests under `bootstrap.githubReleases`).
+  digests under `bootstrap.githubReleases`). Agent hook JSON manifests
+  (`.agents/hooks.json`, `.claude/settings.json`, `.codex/hooks.json`) are parsed
+  strictly (failing closed on malformed JSON) and scanned recursively so no `"command"`
+  or `"commandWindows"` entry can invoke `curl`, `wget`, `npx`, or `uvx` directly
+  (`uro-28fw`).
 
 GitHub API checks use `GITHUB_TOKEN` or `GH_TOKEN` when provided and otherwise reuse the
 local GitHub CLI credential without invoking a shell or printing it.
@@ -364,12 +368,15 @@ Claude/Codex hooks report the cool-off message).
 Machines with `tbd 0.14.0` installed locally use the local-first path and do not invoke
 `npx`.
 
-## Reviewed Versions (2026-12-27 `serde_json` Advisory Fix)
+## Reviewed Versions (2026-12-27 `serde_json` Advisory Fix and Hook Manifest Scan)
 
-Checked on 2026-12-27 for bead `uro-azp4`. `serde_json` `1.0.157` (published
-`2026-12-07`) cleared the 14-day cool-off on `2026-12-21` and resolves
+Checked on 2026-12-27 for beads `uro-azp4` and `uro-28fw`. `serde_json` `1.0.157`
+(published `2026-12-07`) cleared the 14-day cool-off on `2026-12-21` and resolves
 `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`, allowing all three
 temporary advisory ignores in `deny.toml` to be removed (`ignore = []`).
+`scripts/check-supply-chain.mjs` also now validates `.agents/hooks.json`,
+`.claude/settings.json`, and `.codex/hooks.json` against direct
+`curl`/`wget`/`npx`/`uvx` commands (`uro-28fw`).
 
 | Crate | Version | Published | Note |
 | --- | --- | --- | --- |

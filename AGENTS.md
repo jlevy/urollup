@@ -82,9 +82,14 @@ demand.
 
 urollup is in Phase 1, milestone 0.1. The Cargo workspace implements the accounting
 core, Claude Code, Codex and Gemini Antigravity adapters, exact session selection,
-`--agent` and `--since`/`--until` filtering, offline list-price estimates and cache
-metrics (`urollup-2026.12`, `--require-priced`), and uncached `report`, `daily` and
-`sessions` commands in aligned terminal-table and JSON formats.
+`--agent`, `--project`/`--exclude-project` glob filtering, `--since`/`--until`
+filtering, composable `--sessions-from` (with optional per-selector time bounds) and
+`--sources-from` inputs, additive `UROLLUP_EXTRA_SOURCES`, offline list-price estimates
+and cache metrics (`urollup-2026.12`, `--prices`/`--pricing-file` JSON overrides,
+`--require-priced`), a local rebuildable SQLite discovery metadata cache (`--no-cache`,
+`--rebuild-cache`, `UROLLUP_CACHE_DIR`), `sessions` lineage/path fields plus opt-in
+`--with-meta`, and `report`, `daily`, `sessions`, and `skill` commands in aligned
+`table`, `text`, `markdown`/`md`, `json`, `jsonl`, and `yaml` formats.
 Terminal-aware color and interactive stderr progress are implemented, the fixture-backed
 ccusage reconciliation harness runs in CI, and privacy-tested local aggregate tools are
 available behind explicit consent.
@@ -139,10 +144,14 @@ decisions, open questions and the CLI flag index.
 Planning docs live under `docs/project/`:
 
 - `specs/active/`: product, scalable ingestion, first release, the
-  [usage-analysis workflow](docs/project/specs/active/plan-2026-09-20-usage-analysis-workflow.md)
+  [usage-analysis workflow](docs/project/specs/active/plan-2026-09-20-usage-analysis-workflow.md),
+  the
+  [alpha stabilization plan](docs/project/specs/active/plan-2026-10-23-alpha-stabilization.md)
+  (`uro-dl9d`), the
+  [full reports and output formats plan](docs/project/specs/active/plan-2026-12-08-full-reports-and-output-formats.md),
   and the
-  [alpha stabilization plan](docs/project/specs/active/plan-2026-10-23-alpha-stabilization.md),
-  which maps every remaining alpha bead (`uro-dl9d`).
+  [v0.1 revision and bug-fix stack plan](docs/project/specs/active/plan-2026-12-27-v0.1-revision-and-bug-fixes.md)
+  (`uro-9cfh`).
 - `research/`: background research briefs.
 - `reviews/`: governing reviews, including the
   [PR stack and memory audit](docs/project/reviews/review-2026-09-19-pr-stack-and-memory.md).

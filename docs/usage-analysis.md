@@ -81,7 +81,8 @@ Use repeated `--source` or `--sources-from` options with `--no-default-sources` 
 restrict input explicitly (ignoring both default roots and `UROLLUP_EXTRA_SOURCES`).
 “All” means all sessions discovered from those roots, not every log anywhere on disk.
 A local rebuildable SQLite metadata cache speeds up repeated filtered runs (`--no-cache`
-disables it; `--rebuild-cache` clears and rebuilds it).
+disables it; `--rebuild-cache` clears and rebuilds it; `UROLLUP_CACHE_DIR` overrides its
+directory).
 
 To include logs from remote VMs or dev boxes without giving `urollup` network access,
 mirror their log roots locally with `rsync` and point `--source` or
@@ -132,9 +133,10 @@ them as usage errors (exit 2) until joint grouping is implemented.
 
 Every command supports `--format table|text|markdown|json|jsonl|yaml` (`md` aliases
 `markdown`), `--bar-size <N>` (proportional share bars, default `10` for `text` and `0`
-for `table`), `--compact` (narrow terminal columns), `--no-cost` (omits monetary amounts
-while keeping pricing coverage counts), and `--color auto|always|never` (machine and
-Markdown formats stay plain and suppress progress).
+for `table`), `--exact` (exact comma-separated token integers instead of scaled
+`K`/`M`/`B`/`T` units), `--compact` (narrow terminal columns), `--no-cost` (omits
+monetary amounts while keeping pricing coverage counts), and `--color
+auto|always|never` (machine and Markdown formats stay plain and suppress progress).
 
 `sessions` prints one row per session, plus one `unowned` row per agent for requests no
 single session owns, such as a response two sessions both record.
@@ -183,9 +185,9 @@ JSON output uses these token fields and omits a field that no counted request re
 
 Tables show at most one cache-write total: `report` breakdowns fold input categories
 into an `INPUT` column, `daily` breaks out `UNCACHED`, `CACHE READ`, `CACHE WRITE` and
-`OUTPUT`, and `sessions` shows `FIRST`, `LAST`, `REQUESTS`, `TOKENS`, `COST` and
-`STATUS`; the write lifetimes appear only in structured formats (`json`, `jsonl`,
-`yaml`).
+`OUTPUT`, and `sessions` shows `SESSION`, `AGENT`, `PROJECT`, `MODEL`, `FIRST`, `LAST`,
+`REQUESTS`, `TOKENS`, `CACHE`, `COST` and `STATUS`; the write lifetimes appear only in
+structured formats (`json`, `jsonl`, `yaml`).
 
 Claude input counters exclude cache reads and writes.
 Codex input counters are read as including cache reads and cache writes, an inference
