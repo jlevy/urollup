@@ -1301,12 +1301,36 @@ fn gap_summaries(
         .collect()
 }
 
+/// Maximum distinct detail strings joined into one [`DiagnosticSummary::detail`] before
+/// appending `"; and N more"`.
+const MAX_DIAGNOSTIC_SUMMARY_DETAILS: usize = 5;
+
+/// Joins up to [`MAX_DIAGNOSTIC_SUMMARY_DETAILS`] distinct details in canonical sorted
+/// order with `"; "`, appending `"; and N more"` when additional distinct details exist.
+fn join_diagnostic_details(details: &BTreeSet<&str>) -> String {
+    let mut joined = String::new();
+    for (index, detail) in details.iter().take(MAX_DIAGNOSTIC_SUMMARY_DETAILS).enumerate() {
+        if index > 0 {
+            joined.push_str("; ");
+        }
+        joined.push_str(detail);
+    }
+    if let Some(remaining) = details.len().checked_sub(MAX_DIAGNOSTIC_SUMMARY_DETAILS)
+        && remaining > 0
+    {
+        use std::fmt::Write as _;
+        let _ = write!(joined, "; and {remaining} more");
+    }
+    joined
+}
+
 /// One row per diagnostic code over the selected subjects, in code order.
 ///
 /// Diagnostics are filtered by subject first and then aggregated: `count` sums their
-/// occurrences and `detail` joins all distinct detail strings for that code in sorted
-/// order with `"; "`, so neither multi-agent nor multi-cause diagnostics drop details
-/// (`uro-h6m9`).
+/// occurrences and `detail` joins up to [`MAX_DIAGNOSTIC_SUMMARY_DETAILS`] distinct detail
+/// strings for that code in canonical sorted order with `"; "` (followed by
+/// `"; and N more"` when truncated), so multi-agent and multi-cause diagnostics stay visible
+/// without unbounded single-line details (`uro-h6m9`).
 ///
 /// Under an explicit thread selection (`!all`), diagnostics whose subject is a selected
 /// thread OR a request owned/claimed by any selected thread (`uro-1vg5`) are kept, along
@@ -1358,7 +1382,7 @@ fn diagnostic_summaries(
         .map(|(code, (count, details))| DiagnosticSummary {
             code: code.token().to_owned(),
             count,
-            detail: details.into_iter().collect::<Vec<_>>().join("; "),
+            detail: join_diagnostic_details(&details),
         })
         .collect())
 }
@@ -3327,5 +3351,53 @@ mod tests {
             "1 Claude subagent metadata sidecar(s) could not be read: /tmp/a.meta.json; \
              1 Codex session root(s) are dangling or unmounted symlinks and could not be read: /tmp/archived_sessions"
         );
+    }
+
+    #[test]
+    fn diagnostic_summaries_cap_distinct_details_with_deterministic_overflow_suffix() {
+        use crate::ledger::diagnostics::Diagnostic;
+        use crate::ledger::reconcile::ReconcileInput;
+
+        let mut ingested = reconciled(ReconcileInput {
+            requests: vec![observation(0, "t-cap", true)],
+            ..ReconcileInput::default()
+        });
+        // Insert 7 distinct details in non-sorted order plus one duplicate to verify
+        // canonical sorting, deduplication, capping at 5, "; and 2 more" suffix, and
+        // exact summed `count`.
+        for (detail, occurrences) in [
+            ("detail-g", 2),
+            ("detail-b", 3),
+            ("detail-e", 1),
+            ("detail-a", 4),
+            ("detail-f", 5),
+            ("detail-c", 1),
+            ("detail-d", 2),
+            ("detail-b", 10),
+        ] {
+            ingested.ledger.diagnostics.push(
+                Diagnostic::new(DiagnosticCode::SourceIncomplete, None, Vec::new(), detail)
+                    .with_occurrences(occurrences),
+            );
+        }
+
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let selected = BTreeSet::new();
+        let sources = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+        let doc = report(
+            &sources,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &tz),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        assert_eq!(doc.diagnostics.len(), 1);
+        let summary = &doc.diagnostics[0];
+        assert_eq!(summary.code, "source-incomplete");
+        assert_eq!(summary.count, 28, "exact total count across all diagnostics must be preserved");
+        assert_eq!(summary.detail, "detail-a; detail-b; detail-c; detail-d; detail-e; and 2 more");
     }
 }

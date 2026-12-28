@@ -920,13 +920,33 @@ fn decode_scoped(
         }
     }
     // A forked subagent transcript replays its parent's prefix up to and including its
-    // own spawning `tool_use_id`. Drop tool uses at or before that cutoff so sibling
-    // forks never claim to have spawned each other when the parent transcript is deleted
-    // (`uro-x146`).
+    // own spawning `tool_use_id`. Claude streams multiple `tool_use` content blocks of
+    // one assistant turn across consecutive lines sharing `message.id` (or `requestId`),
+    // so extend the cutoff to the last record of that spawning turn before dropping
+    // prefix tool uses; otherwise sibling forks can fabricate false spawn edges when the
+    // parent transcript is deleted (`uro-x146`).
     if let Some(own_tool) = subagent_meta.as_ref().and_then(|meta| meta.tool_use)
-        && let Some(cutoff) =
+        && let Some(mut cutoff) =
             tool_uses.iter().filter(|&&(tool, _)| tool == own_tool).map(|&(_, index)| index).max()
     {
+        if let Some(spawn_record) = records.get(cutoff) {
+            let spawn_message = spawn_record.message.map(|message| message.digest);
+            let spawn_request = spawn_record.request_id;
+            let same_turn = |record: &ParsedRecord| match (spawn_message, record.message) {
+                (Some(msg), Some(other)) => other.digest == msg,
+                _ => spawn_request.is_some_and(|req| record.request_id == Some(req)),
+            };
+            if let Some(last_in_turn) = records
+                .iter()
+                .enumerate()
+                .skip(cutoff + 1)
+                .filter(|(_, record)| same_turn(record))
+                .map(|(index, _)| index)
+                .next_back()
+            {
+                cutoff = last_in_turn;
+            }
+        }
         tool_uses.retain(|&(_, index)| index > cutoff);
         tool_uses.shrink_to_fit();
     }

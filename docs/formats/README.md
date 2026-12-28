@@ -43,10 +43,14 @@ cost reports.
 The [reader](../../crates/urollup-core/src/sources/reader.rs) captures a per-file
 cutoff; later appends belong to the next snapshot.
 JSONL, `.jsonl.zst` and `.jsonl.gz` inputs use the same decoded-record accounting.
-A plain file and its compressed twins are one logical source, read plain first, then
-zstd, then gzip, and never summed as independent histories.
+A plain file and its compressed twins are one logical source, preferred plain, then
+zstd, then gzip when equally complete, and never summed as independent histories.
+When coexisting representations share the same first record but one holds more complete
+decoded content (or decodes cleanly where the other has a stream error), the reader
+reads the more complete representation and reports `twin-extent-mismatch` for the
+truncated or damaged one.
 A twin whose first record differs is reported as a different, unread source, and one
-whose first record cannot be read is reported as unreadable
+that cannot be opened or whose first record cannot be read is reported as unreadable
 ([design §2.2](../urollup-design.md#22-snapshot-boundary)).
 
 Malformed records, pending unterminated tails, oversized records, truncation,

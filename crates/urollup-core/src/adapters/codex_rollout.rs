@@ -2323,6 +2323,11 @@ fn observe_parsed_source(
                     }
                 }
                 diagnostics.truncate(start.diagnostics);
+                let restored_pricing = start
+                    .pricing
+                    .as_ref()
+                    .filter(|context| **context != PricingContext::default())
+                    .map(|context| Pricing::new(context.clone()));
                 match start.pricing {
                     Some(pricing) => {
                         pricing_by_thread.insert(file_thread, pricing);
@@ -2330,6 +2335,9 @@ fn observe_parsed_source(
                     None => {
                         pricing_by_thread.remove(&file_thread);
                     }
+                }
+                if let Some(context) = &mut current_context {
+                    context.pricing = restored_pricing;
                 }
                 pending_settings = None;
                 contradicted = true;
@@ -2566,17 +2574,28 @@ fn observe_parsed_source(
                 // a boundary, or inside an open turn-inferred start (`uro-1uy7`). Before a
                 // boundary in an inferring rollout with no start open, it is stashed until
                 // the next turn proves whether it belongs to the child or the parent.
-                if let Some(settings) = settings {
-                    match *thread_id {
+                match settings {
+                    Some(settings) => match *thread_id {
                         Some(thread) => apply_settings(&mut pricing_by_thread, thread, settings),
                         None if stays_foreign || native_boundary.cannot_place(record.ordinal) => {}
                         None if !before_boundary || inferred.is_some() => {
                             apply_settings(&mut pricing_by_thread, file_thread, settings);
                         }
                         None if infers_turns && !contradicted && active_thread == file_thread => {
-                            pending_settings = Some(**settings);
+                            let provider = settings
+                                .provider
+                                .or_else(|| pending_settings.and_then(|prev| prev.provider));
+                            pending_settings = Some(SettingsSnapshot {
+                                service_tier: settings.service_tier,
+                                provider,
+                            });
                         }
-                        None => {}
+                        None => {
+                            pending_settings = None;
+                        }
+                    },
+                    None => {
+                        pending_settings = None;
                     }
                 }
             }

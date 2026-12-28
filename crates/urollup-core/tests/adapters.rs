@@ -1722,6 +1722,144 @@ fn claude_fork_sidecars_drop_replayed_prefix_tool_uses_and_break_spawn_cycles() 
     }
 }
 
+/// Review A2 on PR #68: when Claude streams multiple `tool_use` content blocks of one
+/// assistant turn across consecutive JSONL lines sharing the same `message.id`, sibling
+/// fork sidecars must drop all replayed `tool_uses` from that entire parent turn so
+/// deleting `S.jsonl` never fabricates false `F1 -> F2` spawn edges.
+#[test]
+fn claude_fork_sidecars_drop_sibling_tool_uses_streamed_in_same_assistant_message() {
+    use std::num::NonZeroUsize;
+    use urollup_core::adapters::claude_project::ingest_discovery_with_workers;
+    use urollup_core::ledger::entities::RelationshipKind;
+    use urollup_core::selection::{Agent, agent_thread_identity};
+    use urollup_core::sources::roots::discover;
+
+    let session = "00000000-0000-4000-8000-00000000009a";
+    let root = tempfile::tempdir().unwrap();
+    let subagents = root.path().join(format!("projects/example/{session}/subagents"));
+    std::fs::create_dir_all(&subagents).unwrap();
+
+    // Parent S.jsonl is deleted; S's assistant turn streamed two tool_use content blocks
+    // on consecutive lines sharing `message.id: "msg_streamed"` and `requestId: "req_1"`.
+    let streamed_line_1 = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_p1","requestId":"req_1","timestamp":"2026-09-01T10:00:00.000Z","message":{{"id":"msg_streamed","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_f1","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":20}}}}}}"#
+    );
+    let streamed_line_2 = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_p2","requestId":"req_1","timestamp":"2026-09-01T10:00:00.100Z","message":{{"id":"msg_streamed","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_f2","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":50}}}}}}"#
+    );
+    let f1_own = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_f1","requestId":"req_f1","timestamp":"2026-09-01T10:01:00.000Z","message":{{"id":"msg_f1","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":100}}}}}}"#
+    );
+    let f2_own = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_f2","requestId":"req_f2","timestamp":"2026-09-01T10:02:00.000Z","message":{{"id":"msg_f2","model":"claude-sonnet-4-6","usage":{{"input_tokens":2000,"output_tokens":200}}}}}}"#
+    );
+
+    std::fs::write(
+        subagents.join("agent-f1.jsonl"),
+        format!("{streamed_line_1}\n{streamed_line_2}\n{f1_own}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-f1.meta.json"),
+        r#"{"agentType":"worker","toolUseId":"tool_f1"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-f2.jsonl"),
+        format!("{streamed_line_1}\n{streamed_line_2}\n{f2_own}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-f2.meta.json"),
+        r#"{"agentType":"worker","toolUseId":"tool_f2"}"#,
+    )
+    .unwrap();
+
+    let id = |native: &str| agent_thread_identity(Agent::Claude, native).unwrap().id;
+    let s_id = id(session);
+    let f1_id = id(&format!("{session}/f1"));
+    let f2_id = id(&format!("{session}/f2"));
+
+    for workers in [1, 8] {
+        for reversed in [false, true] {
+            let mut discovery = discover(&[root.path().to_owned()]);
+            if reversed {
+                discovery.sources.reverse();
+            }
+            let ingested =
+                ingest_discovery_with_workers(discovery, true, NonZeroUsize::new(workers).unwrap())
+                    .unwrap();
+            let spawns: Vec<_> = ingested
+                .relationships
+                .iter()
+                .filter(|rel| rel.kind == RelationshipKind::Spawn)
+                .map(|rel| (rel.from.clone(), rel.to.clone()))
+                .collect();
+            assert!(
+                spawns.contains(&(s_id.clone(), f1_id.clone())),
+                "workers={workers} rev={reversed}: F1 must parent to S: {spawns:?}"
+            );
+            assert!(
+                spawns.contains(&(s_id.clone(), f2_id.clone())),
+                "workers={workers} rev={reversed}: F2 must parent to S: {spawns:?}"
+            );
+            assert!(
+                !spawns.contains(&(f1_id.clone(), f2_id.clone()))
+                    && !spawns.contains(&(f2_id.clone(), f1_id.clone())),
+                "workers={workers} rev={reversed}: streamed sibling forks must never spawn each other: {spawns:?}"
+            );
+        }
+    }
+}
+
+/// Review A1 on PR #68: a mode-000 compressed twin beside a valid plain primary must
+/// never hard-abort ingest; it counts the primary and records `unreadable-twin`.
+#[cfg(unix)]
+#[test]
+fn codex_ingest_counts_primary_and_records_unreadable_twin_when_compressed_twin_is_chmod_000() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions/2026/09/10");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let id = "019f0000-0000-7000-8000-00dd000000a1";
+    let plain_path = sessions.join(format!("rollout-2026-09-10T10-00-00-{id}.jsonl"));
+    let twin_path = sessions.join(format!("rollout-2026-09-10T10-00-00-{id}.jsonl.zst"));
+    let plain_body = format!(
+        concat!(
+            r#"{{"timestamp":"2026-09-10T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/tmp/demo"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-09-10T10:00:01Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}}}}}}}}"#,
+            "\n"
+        ),
+        id = id
+    );
+    std::fs::write(&plain_path, &plain_body).unwrap();
+    std::fs::write(&twin_path, zstd::stream::encode_all(plain_body.as_bytes(), 1).unwrap())
+        .unwrap();
+    std::fs::set_permissions(&twin_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let bypasses_modes = std::fs::File::open(&twin_path).is_ok();
+
+    let result = ingest_codex(home.path());
+    std::fs::set_permissions(&twin_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    if bypasses_modes {
+        eprintln!("skipped mode-000 twin ingest check: this process bypasses file mode bits");
+        return;
+    }
+    let ingested = result.expect("ingest must succeed when only a secondary twin is mode 000");
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 1, "primary rollout must be counted");
+    assert_eq!(totals.total.tokens.total().unwrap(), Some(120));
+    let incomplete = incomplete_sources(&ingested);
+    assert_eq!(incomplete.len(), 1, "{incomplete:?}");
+    assert!(
+        incomplete[0].1.contains("unreadable-twin"),
+        "expected unreadable-twin diagnostic: {}",
+        incomplete[0].1
+    );
+}
+
 /// `uro-2teg`: renamed Claude main transcripts whose filename != `sessionId` adopt their
 /// recorded session ID so single-session exports count cleanly and renamed resumed
 /// transcripts keep the old prefix as copies, while normal UUID-named resumed transcripts

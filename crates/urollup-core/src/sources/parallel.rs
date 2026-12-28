@@ -162,18 +162,19 @@ where
         let mut earliest: Option<(usize, E)> = None;
         let mut panicked = false;
         for handle in handles {
-            match handle.join() {
-                Ok((done, worker_err)) => {
-                    if let Some((index, error)) = worker_err
-                        && earliest.as_ref().is_none_or(|(seen, _)| index < *seen)
-                    {
+            if let Ok((done, worker_err)) = handle.join() {
+                if let Some((index, error)) = worker_err {
+                    finished.clear();
+                    if earliest.as_ref().is_none_or(|(seen, _)| index < *seen) {
                         earliest = Some((index, error));
                     }
-                    if earliest.is_none() {
-                        finished.push(done);
-                    }
                 }
-                Err(_) => panicked = true,
+                if earliest.is_none() && !panicked {
+                    finished.push(done);
+                }
+            } else {
+                finished.clear();
+                panicked = true;
             }
         }
         if panicked {

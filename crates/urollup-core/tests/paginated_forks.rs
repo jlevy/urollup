@@ -2435,6 +2435,145 @@ fn an_unmarked_forks_thread_less_settings_set_its_tier_and_restore_on_contradict
     assert_excluded_as_gap(&ingested, CHILD);
 }
 
+/// Review A3 on PR #68: when an inferred start is contradicted by a parent total (not a
+/// `turn_context`), restoring `pricing_by_thread` alone leaves the voided tier/provider in
+/// `current_context`, leaking it (e.g. `$10` priority instead of `$5` standard) onto a
+/// post-boundary counter without an intervening `turn_context`.
+#[test]
+fn contradicted_inferred_start_restores_current_context_pricing_for_post_boundary_counter() {
+    let rolled_parent = [
+        turn(1, Some("p-turn-1")),
+        counter(2, 90, 10, 90, 10),
+        turn(3, Some("p-turn-2")),
+        counter(4, 180, 20, 45, 5),
+    ];
+    let root = fork_root(Some(&rolled_parent), &[]);
+    let mut meta = migrated_meta(7);
+    meta["model_provider"] = json!("openai");
+    let priority_azure = json!({
+        "ordinal": 3,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "thread_settings_applied",
+            "thread_settings": {"service_tier": "priority", "model_provider_id": "azure"}
+        }
+    })
+    .to_string();
+    write_child(
+        &root,
+        meta,
+        &[
+            turn(1, Some("p-turn-1")),
+            counter(2, 90, 10, 90, 10),
+            // Thread-less priority ($10) + azure snapshot stashed before unrecorded turn `x`.
+            priority_azure,
+            turn(4, Some("x")),
+            counter(5, 135, 15, 45, 5),
+            // Parent's cumulative total (180, 20) contradicts the inferred start WITHOUT
+            // emitting a new `turn_context`.
+            counter(6, 180, 20, 45, 5),
+            // Post-boundary counter without an intervening `turn_context` must inherit the
+            // restored default ($5 standard) tier and `openai` provider, never the voided
+            // `priority` ($10) tier or `azure` provider.
+            counter(7, 198, 22, 18, 2),
+        ],
+    );
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, CHILD), (1, Some(20), partial()));
+    let owner = thread(CHILD);
+    let child_pricing: Vec<_> = ingested
+        .ledger
+        .requests
+        .values()
+        .filter(|req| req.counting == Counting::Counted)
+        .filter(|req| matches!(&req.ownership, Ownership::Owned { thread } if *thread == owner))
+        .map(|req| {
+            (
+                req.pricing.and_then(|p| p.provider.map(urollup_core::ledger::names::Name::as_str)),
+                req.pricing.and_then(|p| p.service_tier.map(|t| t.name.as_str())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        child_pricing,
+        [(Some("openai"), None)],
+        "voided priority tier/provider must not leak through current_context onto post-boundary counter"
+    );
+    assert_excluded_as_gap(&ingested, CHILD);
+}
+
+/// Review A7 on PR #68: consecutive thread-less `thread_settings_applied` snapshots before
+/// an inferred start merge `provider` instead of clobbering it with a later tier-only
+/// snapshot, and a settings event with no `thread_settings` object clears `pending_settings`.
+#[test]
+fn consecutive_thread_less_pending_settings_merge_provider_and_none_clears_pending() {
+    let parent = parent_with_two_turns();
+    let provider_only = json!({
+        "ordinal": 4,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "thread_settings_applied",
+            "thread_settings": {"model_provider_id": "openai"}
+        }
+    })
+    .to_string();
+    let tier_only = tier_settings(Some(5), None, "priority");
+    let merged_own = vec![
+        provider_only.clone(),
+        tier_only.clone(),
+        turn(6, Some("f-turn-1")),
+        counter(7, 158, 22, 18, 2),
+    ];
+    let root = fork_root(Some(&parent), &[]);
+    write_child(&root, migrated_fork_meta(), &migrated_fork(&merged_own));
+    let ingested = ingest_every_way(&root);
+    let owner = thread(CHILD);
+    let child_pricing: Vec<_> = ingested
+        .ledger
+        .requests
+        .values()
+        .filter(|req| req.counting == Counting::Counted)
+        .filter(|req| matches!(&req.ownership, Ownership::Owned { thread } if *thread == owner))
+        .map(|req| {
+            (
+                req.pricing.and_then(|p| p.provider.map(urollup_core::ledger::names::Name::as_str)),
+                req.pricing.and_then(|p| p.service_tier.map(|t| t.name.as_str())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        child_pricing,
+        [(Some("openai"), Some("priority"))],
+        "earlier provider must survive a later tier-only thread-less snapshot"
+    );
+
+    // A thread-less `thread_settings_applied` without `thread_settings` (`settings: None`)
+    // clears any earlier stashed `pending_settings`.
+    let settings_none = json!({
+        "ordinal": 5,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "type": "event_msg",
+        "payload": {"type": "thread_settings_applied"}
+    })
+    .to_string();
+    let cleared_own = vec![
+        tier_settings(Some(4), None, "priority"),
+        settings_none,
+        turn(6, Some("f-turn-1")),
+        counter(7, 158, 22, 18, 2),
+    ];
+    let root = fork_root(Some(&parent), &[]);
+    write_child(&root, migrated_fork_meta(), &migrated_fork(&cleared_own));
+    let ingested = ingest_every_way(&root);
+    assert_eq!(
+        owned_tiers(&ingested, CHILD),
+        [None],
+        "settings: None must clear stashed pending_settings"
+    );
+}
+
 #[test]
 fn a_migrated_forks_counters_before_every_turn_are_decided_only_by_the_parents_totals() {
     // The unmarked counterpart of

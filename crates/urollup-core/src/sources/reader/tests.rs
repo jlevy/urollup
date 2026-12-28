@@ -1367,3 +1367,49 @@ fn complete_plain_file_wins_over_truncated_compressed_twin_and_reports_mismatch(
         assert_eq!(entry.losses(), ["twin-extent-mismatch"], "{suffix}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_compressed_twin_beside_readable_primary_does_not_abort() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (suffix, representation, encode) in [
+        (".jsonl.gz", Representation::Gzip, gzip as fn(&[u8]) -> Vec<u8>),
+        (".jsonl.zst", Representation::Zstd, compress as fn(&[u8]) -> Vec<u8>),
+    ] {
+        let root = TempDir::new().unwrap();
+        let plain_path = root.path().join("session.jsonl");
+        let twin_path = root.path().join(format!("session{suffix}"));
+        write(&plain_path, THREE_RECORDS);
+        write(&twin_path, &encode(THREE_RECORDS));
+        fs::set_permissions(&twin_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let bypasses_modes = fs::File::open(&twin_path).is_ok();
+        let mut files = plain(&plain_path);
+        files.insert(twin_path.clone(), representation);
+
+        let mut records = Vec::new();
+        let result = read_source(&SPEC, &files, &options(), &unlimited(), |raw| {
+            records.push(raw.bytes.to_vec());
+            RecordDisposition::Decoded
+        });
+        fs::set_permissions(&twin_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        if bypasses_modes {
+            eprintln!("skipped mode-000 twin check: this process bypasses file mode bits");
+            continue;
+        }
+        let entry = result.expect("an unreadable twin beside a valid primary must not abort");
+        assert_eq!(records.len(), 3, "{suffix}: all 3 records from readable primary must count");
+        assert_eq!(entry.representation, Representation::Plain, "{suffix}");
+        assert!(entry.twins.is_empty(), "{suffix}");
+        assert_eq!(
+            entry.failures,
+            vec![CoverageFailure::UnreadableTwin {
+                path: twin_path,
+                locator: SPEC.locator.to_owned(),
+            }],
+            "{suffix}"
+        );
+        assert_eq!(entry.losses(), ["unreadable-twin"], "{suffix}");
+    }
+}
