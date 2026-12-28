@@ -619,6 +619,69 @@ export function validateDownloadScripts(files, inventoriedFiles) {
 /** Directories scanned for shell scripts that download or execute external packages. */
 export const BOOTSTRAP_SCRIPT_DIRS = [".agents", ".claude", ".codex", "scripts"];
 
+/** Agent hook JSON manifests scanned for unreviewed download or package-execution commands. */
+export const AGENT_HOOK_MANIFESTS = [
+  ".agents/hooks.json",
+  ".claude/settings.json",
+  ".codex/hooks.json",
+];
+
+const HOOK_COMMAND_KEYS = new Set(["command", "commandWindows"]);
+
+/**
+ * Parse every agent hook JSON manifest strictly and reject any `"command"` or
+ * `"commandWindows"` string invoking a download or package-execution primitive directly.
+ */
+export function validateHookManifests(manifests) {
+  const walk = (filePath, node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(filePath, item);
+      }
+      return;
+    }
+    if (typeof node !== "object" || node === null) {
+      return;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (
+        HOOK_COMMAND_KEYS.has(key) &&
+        typeof value === "string" &&
+        /\b(?:curl|wget|npx|uvx)\b/.test(value)
+      ) {
+        fail(
+          `${filePath}: ${key} must not invoke a download or package-execution primitive directly: ${value}`,
+        );
+      }
+      walk(filePath, value);
+    }
+  };
+  for (const manifest of manifests) {
+    let parsed;
+    try {
+      parsed = JSON.parse(manifest.text);
+    } catch (error) {
+      fail(`${manifest.path} is not valid JSON: ${error.message}`);
+    }
+    walk(manifest.path, parsed);
+  }
+}
+
+async function hookManifestFiles(root) {
+  const manifests = [];
+  for (const relativePath of AGENT_HOOK_MANIFESTS) {
+    const absolutePath = path.join(root, relativePath);
+    try {
+      manifests.push({ path: relativePath, text: await readFile(absolutePath, "utf8") });
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+  return manifests;
+}
+
 /** Shell control keywords and command wrappers that may precede an executable name. */
 const SHELL_COMMAND_PREFIXES = new Set([
   "if",
@@ -1424,17 +1487,19 @@ async function main() {
     exceptions: policy.exceptions,
     firstParty: policy.firstParty ?? [],
   };
-  const [cargoText, npmTexts, uvTexts, workflows] = await Promise.all([
+  const [cargoText, npmTexts, uvTexts, workflows, hookManifests] = await Promise.all([
     readFile(path.join(ROOT, "Cargo.lock"), "utf8"),
     Promise.all(NPM_LOCKS.map((lock) => readFile(path.join(ROOT, ...lock), "utf8"))),
     Promise.all(UV_LOCKS.map((lock) => readFile(path.join(ROOT, ...lock), "utf8"))),
     workflowFiles(ROOT),
+    hookManifestFiles(ROOT),
   ]);
   const cargo = parseCargoLock(cargoText);
   const npm = npmTexts.flatMap((text) => parseNpmLock(text));
   const python = uvTexts.flatMap((text) => parseUvLock(text));
   const actions = parseActionUses(workflows);
   validateWorkflowSecurity(workflows);
+  validateHookManifests(hookManifests);
   await validateReleaseInputs(policy, ROOT, workflows);
 
   await Promise.all([
