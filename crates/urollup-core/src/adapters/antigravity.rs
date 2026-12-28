@@ -1047,7 +1047,7 @@ fn read_summary_db(
         )?;
         let mut queried: BTreeSet<String> = BTreeSet::new();
         let mut lookups = 0_usize;
-        for _ in 0..MAX_PROJECT_INHERITANCE_DEPTH {
+        for _ in 0..super::MAX_PROJECT_INHERITANCE_DEPTH {
             if pending.is_empty() || lookups >= MAX_ANCESTOR_LOOKUPS {
                 break;
             }
@@ -1177,9 +1177,6 @@ fn encode_sqlite_uri_path(raw: &str) -> String {
     encoded
 }
 
-/// Maximum ancestor hops when inheriting a subagent worktree's project from its parent.
-const MAX_PROJECT_INHERITANCE_DEPTH: usize = 16;
-
 /// Extracts the reasoning effort encoded in an Antigravity served model suffix
 /// (`-low`, `-medium`, `-high`, `-xhigh`), keeping the full served model name intact.
 fn effort_from_model_name(model: &str) -> Option<&'static str> {
@@ -1200,7 +1197,7 @@ fn resolve_summary_project<'a>(
     let mut stack = vec![(conv_id, 0_usize)];
     let mut visited = BTreeSet::new();
     while let Some((current, depth)) = stack.pop() {
-        if depth > MAX_PROJECT_INHERITANCE_DEPTH || !visited.insert(current) {
+        if depth > super::MAX_PROJECT_INHERITANCE_DEPTH || !visited.insert(current) {
             continue;
         }
         let Some(meta) = summaries.get(current) else {
@@ -1209,7 +1206,7 @@ fn resolve_summary_project<'a>(
         if let Some(project) = meta.project.as_deref() {
             return Some(project);
         }
-        if depth == MAX_PROJECT_INHERITANCE_DEPTH {
+        if depth == super::MAX_PROJECT_INHERITANCE_DEPTH {
             continue;
         }
         // Push worktree fallback first so `parent_conversation_id` is popped and tried first.
@@ -1266,30 +1263,19 @@ fn workspace_from_uri(uri: &str) -> Option<WorkspaceProject> {
         .or_else(|| without_query.strip_prefix("file://"))
         .unwrap_or(without_query);
     let decoded = percent_decode(path_str);
-    if let Some(parent_id) = antigravity_worktree_parent_id(&decoded) {
-        return Some(WorkspaceProject::SubagentWorktree { parent_conversation_id: parent_id });
+    let segments = super::normalized_path_segments(&decoded);
+    if let Some(worktree) = super::classify_antigravity_worktree_segments(&segments) {
+        return Some(match worktree {
+            super::AntigravityWorktree::Repo(repo) => WorkspaceProject::Project(repo.to_owned()),
+            super::AntigravityWorktree::Subagent { parent_conversation_id } => {
+                WorkspaceProject::SubagentWorktree {
+                    parent_conversation_id: parent_conversation_id.to_owned(),
+                }
+            }
+        });
     }
-    super::project_name_from_cwd(&decoded).map(|name| WorkspaceProject::Project(name.to_owned()))
-}
-
-/// Recognizes Antigravity isolated subagent worktrees
-/// (`.../.gemini/antigravity/worktrees/<parent-conversation-id>/<worktree-name>`)
-/// and returns `<parent-conversation-id>` so the subagent inherits its parent's project
-/// instead of using the ephemeral `subagent-...` directory name.
-fn antigravity_worktree_parent_id(path: &str) -> Option<String> {
-    let segments: Vec<&str> =
-        path.split(['/', '\\']).filter(|segment| !segment.is_empty() && *segment != ".").collect();
-    for index in 0..segments.len() {
-        if segments[index].eq_ignore_ascii_case("antigravity")
-            && segments.get(index + 1).is_some_and(|next| next.eq_ignore_ascii_case("worktrees"))
-            && let Some(&parent_id) = segments.get(index + 2)
-            && parent_id != ".."
-            && segments.get(index + 3).is_some_and(|leaf| *leaf != "..")
-        {
-            return Some(parent_id.to_owned());
-        }
-    }
-    None
+    super::project_name_from_cwd_segments(&segments)
+        .map(|name| WorkspaceProject::Project(name.to_owned()))
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1844,5 +1830,110 @@ mod tests {
         assert_eq!(ingested.threads.len(), 1);
         let thread = ingested.threads.values().next().expect("leaf thread");
         assert_eq!(thread.project, Basis::Observed("inherited-repo".to_owned()));
+    }
+
+    #[test]
+    fn attributes_repo_branch_worktrees_and_their_subagents_without_leaking_orphan_uuids() {
+        let root = tempdir().expect("tempdir");
+        let parent = "11111111-1111-4111-8111-000000000401";
+        let child = "11111111-1111-4111-8111-000000000402";
+        let orphan = "11111111-1111-4111-8111-000000000403";
+        let truncated_orphan = "11111111-1111-4111-8111-000000000404";
+        let subagent_branch = "11111111-1111-4111-8111-000000000405";
+        let missing_parent = "11111111-1111-4111-8111-000000000499";
+
+        for conv in [parent, child, orphan, truncated_orphan, subagent_branch] {
+            write_transcript(
+                root.path(),
+                conv,
+                "transcript.jsonl",
+                &[
+                    r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-09T10:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":50,"cache_read_tokens":200,"output_tokens":25}"#,
+                ],
+            );
+        }
+
+        let db = Connection::open(root.path().join("conversation_summaries.db")).expect("db");
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT
+            );",
+        )
+        .expect("schema");
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                parent,
+                "",
+                r#"["file:///Users/example/.gemini/antigravity/worktrees/squares/squares_coverage_n1024"]"#,
+                "",
+            ),
+        )
+        .expect("insert parent");
+        let child_uri = format!(
+            r#"["file:///Users/example/.gemini/antigravity/worktrees/{parent}/subagent-lane-19"]"#
+        );
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (child, parent, child_uri, "self"),
+        )
+        .expect("insert child");
+        let orphan_uri = format!(
+            r#"["file:///Users/example/.gemini/antigravity/worktrees/{missing_parent}/custom-branch-dir"]"#
+        );
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (orphan, "", orphan_uri, "self"),
+        )
+        .expect("insert orphan");
+        // Truncated UUID worktree (no leaf segment) must also stay Unknown rather than leaking UUID.
+        let truncated_uri =
+            format!(r#"["file:///Users/example/.gemini/antigravity/worktrees/{missing_parent}"]"#);
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (truncated_orphan, "", truncated_uri, "self"),
+        )
+        .expect("insert truncated orphan");
+        // Repo branch whose name happens to start with `subagent-` still attributes to `<repo>`.
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                subagent_branch,
+                "",
+                r#"["file:///Users/example/.gemini/antigravity/worktrees/urollup/subagent-fix"]"#,
+                "",
+            ),
+        )
+        .expect("insert subagent branch");
+        drop(db);
+
+        let ingested = ingest_root(root.path()).expect("ingests");
+        let by_conv: BTreeMap<&str, &Basis<String>> = ingested
+            .threads
+            .values()
+            .filter_map(|thread| {
+                thread.native_key.get("conversation_id").map(|id| (id.as_str(), &thread.project))
+            })
+            .collect();
+        assert_eq!(by_conv.get(parent), Some(&&Basis::Observed("squares".to_owned())));
+        assert_eq!(by_conv.get(child), Some(&&Basis::Observed("squares".to_owned())));
+        assert_eq!(
+            by_conv.get(orphan),
+            Some(&&Basis::Unknown),
+            "UUID worktree owner without a known ancestor must never become a project name"
+        );
+        assert_eq!(
+            by_conv.get(truncated_orphan),
+            Some(&&Basis::Unknown),
+            "truncated UUID worktree without a leaf segment must never leak the raw UUID"
+        );
+        assert_eq!(
+            by_conv.get(subagent_branch),
+            Some(&&Basis::Observed("urollup".to_owned())),
+            "repo branch named subagent-* must still attribute to the repository"
+        );
     }
 }

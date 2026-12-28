@@ -1875,6 +1875,60 @@ fn claude_multi_session_subagents(transcripts: usize, sessions_per: usize) -> te
     root
 }
 
+/// Claude parent sessions with long project names and spawned subagents (both in
+/// subdirectories and without `cwd`, plus multi-hop grandchildren), exercising the
+/// `thread_graph` inheritance structures and inherited `Thread::project` charges.
+fn claude_subagent_inheritance(sessions: usize, subagents_per: usize) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a temporary corpus root");
+    let project_name = "p".repeat(256);
+    let parent_cwd = format!("/home/example/{project_name}");
+    for session in 0..sessions {
+        let id = format!("00000000-0000-4000-8200-{session:012}");
+        write_lines(
+            &root.path().join(format!("projects/-home-example/{id}.jsonl")),
+            &[json!({
+                "type": "assistant",
+                "sessionId": id,
+                "cwd": parent_cwd,
+                "version": "2.1.0",
+                "uuid": format!("main-{session}"),
+                "requestId": format!("req_main_{session}"),
+                "timestamp": "2026-09-01T10:00:00.000Z",
+                "message": {
+                    "id": format!("msg_main_{session}"),
+                    "model": "claude-a",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            })],
+        );
+        for index in 0..subagents_per {
+            let mut record = json!({
+                "type": "assistant",
+                "sessionId": id,
+                "version": "2.1.0",
+                "uuid": format!("sub-{session}-{index}"),
+                "requestId": format!("req_sub_{session}_{index}"),
+                "timestamp": "2026-09-01T10:01:00.000Z",
+                "message": {
+                    "id": format!("msg_sub_{session}_{index}"),
+                    "model": "claude-a",
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            });
+            if index % 2 == 0 {
+                record["cwd"] = json!(format!("{parent_cwd}/sub-{index}"));
+            }
+            write_lines(
+                &root
+                    .path()
+                    .join(format!("projects/-home-example/{id}/subagents/agent-sub{index}.jsonl")),
+                &[record],
+            );
+        }
+    }
+    root
+}
+
 /// A Codex home of `rollouts` rollouts with `records` token counts each, whose rate limits
 /// change every `limit_period` records, plus one direct-usage rollout.
 fn codex_corpus(
@@ -2635,6 +2689,10 @@ fn main() {
     {
         let corpus = claude_multi_session_subagents(4, 150);
         check_ingest(&mut report, Agent::Claude, "multi-session subagents", corpus.path());
+    }
+    {
+        let corpus = claude_subagent_inheritance(4, 80);
+        check_ingest(&mut report, Agent::Claude, "subagent project inheritance", corpus.path());
     }
     {
         // Shared requestId across distinct message.id responses (`uro-pw9i`, `A4`).

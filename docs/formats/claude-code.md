@@ -46,8 +46,15 @@ Transcript framing follows the
 | `message.model`, recorded effort | Served-model and effort evidence |
 | `output_tokens`, `apiBlockIndex`, evidence position | Revision selection inputs for repeated response blocks; the timestamp decides only owner precedence |
 | `isSidechain`, subagent paths, tool-use IDs and sidecar metadata | Ownership and relationship evidence, not additive usage |
+| `cwd` | Logical `Thread::project` derivation (recognizing nested git, Codex, and Antigravity repo worktrees; ignoring root-only and Antigravity UUID subagent paths) |
 | `message.usage.iterations` entries of type `advisor_message` | Additional model-specific usage components |
 | `quotaLimits`, synthetic limit messages | Provider-limit evidence, not token charges |
+
+A spawned subagent or inline sidechain running inside a strict subdirectory of an
+ancestor thread’s `cwd` (excluding filesystem roots, Windows drive roots, and user home
+directories) or without a `cwd` of its own inherits its ancestor’s resolved project
+across one or more hops; subagents pointed at a sibling repository keep their own
+project.
 
 The typed parser reads all JSON values for validity, discards irrelevant payloads and
 keeps only accounting fields.
