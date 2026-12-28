@@ -1,13 +1,14 @@
-//! Codex root rollouts that hold cumulative `token_count` usage beside `token_usage_record`
-//! lines (`uro-h2sf`): a session that a release before 0.153 started and a later release
-//! resumed, or one that an earlier release appended turns to after a later one wrote it.
-//! Each response must count once, from whichever record reports it.
+//! Codex rollouts that hold cumulative `token_count` usage beside `token_usage_record`
+//! lines (`uro-h2sf`, `uro-r8si`): a session, fork or subagent that a release before 0.153
+//! started and a later release resumed, or one that an earlier release appended turns to
+//! after a later one wrote it. Each response must count once, from whichever record
+//! reports it.
 //!
-//! In a root rollout, a counter is the twin of a usage record when the two are adjacent
-//! usage events with exactly the same usage: Codex writes the record first, and urollup
-//! also accepts the reverse order. Twins move the running total and add nothing; every
-//! other counter that reports usage goes through the counter rules wherever it sits.
-//! Forks and subagents keep the accounting they had before (`uro-r8si`).
+//! A counter is the twin of a usage record when the two are adjacent same-thread usage
+//! events within the same turn/segment with equal counts: Codex writes the record first,
+//! and urollup also accepts the reverse order. Twins move the running total and add
+//! nothing; every other own counter that reports usage goes through the counter rules
+//! wherever it sits.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -633,9 +634,10 @@ fn a_rollout_whose_counters_are_all_twins_never_reads_their_totals() {
     assert_eq!(summary(&ingested), (1, Some(1_100), Completeness::Complete));
 }
 
-// Rollouts that are not roots: forks and subagents keep the accounting they had before
-// counters were counted beside usage records. Each test pins that accounting; the gaps
-// it shows are tracked as uro-r8si.
+// Rollouts that are not roots: forks and subagents also run same-thread twin pairing
+// and all-thread turn tracking (`uro-r8si`), so counter-only turns beside usage records
+// count once and nested legacy chains end copied prefixes at turns their direct parent
+// never recorded.
 
 /// A legacy parent with two counter-only turns, and its 0.154 fork, whose copied prefix
 /// keeps the parent's counters before the fork's first usage record.
@@ -889,11 +891,11 @@ fn a_declared_boundary_forks_copied_counter_is_a_copy_with_or_without_an_ordinal
     }
 }
 
-/// Review B's P8: a declared-boundary child with a copied counter, an own counter-only
-/// turn, and a resumed turn written in Codex's order. Its usage records account for its
-/// usage, so the counter-only turn before them is not counted (uro-r8si).
+/// Review B's P8 (`uro-r8si`): a declared-boundary child with a copied counter, an own
+/// counter-only turn, and a resumed turn written in Codex's order. Both the counter-only
+/// turn (200) and the usage record (300) count once.
 #[test]
-fn a_resumed_declared_boundary_child_counts_its_usage_records() {
+fn a_resumed_declared_boundary_child_counts_counter_turns_and_usage_records() {
     let home = tempfile::tempdir().expect("temporary Codex home");
     write_rollout(
         home.path(),
@@ -926,8 +928,8 @@ fn a_resumed_declared_boundary_child_counts_its_usage_records() {
     let ingested = ingest_on_any_worker_count_and_order(home.path());
 
     assert_eq!(thread_total(&ingested, PARENT), (1, Some(1_000)));
-    assert_eq!(thread_total(&ingested, CHILD), (1, Some(300)));
-    assert_eq!(summary(&ingested).2, Completeness::Complete);
+    assert_eq!(thread_total(&ingested, CHILD), (2, Some(500)));
+    assert_eq!(summary(&ingested), (3, Some(1_500), Completeness::Complete));
 }
 
 /// A counter-only parent, and its legacy subagent resumed by a release that writes usage
@@ -963,17 +965,17 @@ fn legacy_subagent_resumed_after_the_upgrade(home: &Path) {
     );
 }
 
-/// A resumed legacy subagent: its usage record counts, and its counter-only turn before
-/// that record is not counted (uro-r8si), on any worker count and discovery order.
+/// A resumed legacy subagent (`uro-r8si`): both its counter-only turn (200) and its
+/// usage record (300) count once, on any worker count and discovery order.
 #[test]
-fn a_resumed_legacy_subagent_counts_its_usage_records_on_any_worker_count_and_order() {
+fn a_resumed_legacy_subagent_counts_counter_and_record_turns_on_any_worker_count_and_order() {
     let home = tempfile::tempdir().expect("temporary Codex home");
     legacy_subagent_resumed_after_the_upgrade(home.path());
     let ingested = ingest_on_any_worker_count_and_order(home.path());
 
     assert_eq!(thread_total(&ingested, PARENT), (1, Some(1_000)));
-    assert_eq!(thread_total(&ingested, CHILD), (1, Some(300)));
-    assert_eq!(summary(&ingested), (2, Some(1_300), Completeness::Complete));
+    assert_eq!(thread_total(&ingested, CHILD), (2, Some(500)));
+    assert_eq!(summary(&ingested), (3, Some(1_500), Completeness::Complete));
     assert!(ingested.ledger.diagnostics.is_empty(), "{:?}", ingested.ledger.diagnostics);
 }
 
@@ -1044,11 +1046,11 @@ fn a_modern_fork_or_subagent_of_a_legacy_child_counts_the_childs_usage_once() {
     }
 }
 
-/// Review C1 (c2b), on `main` as here: in an all-legacy chain the grandchild's copy of the
-/// legacy child's own turn ends at that turn, which the root never recorded, so the
-/// child's 500 tokens count again as the grandchild's (uro-r8si).
+/// Review C1 (c2b, `uro-r8si`): in an all-legacy chain, `KnownTurns` collects turns for
+/// every thread so the grandchild ends its copied prefix only at turns its direct parent
+/// (`CHILD`) never recorded, counting the intermediate child's 500 tokens once.
 #[test]
-fn a_legacy_fork_of_a_legacy_fork_counts_the_intermediate_usage_again() {
+fn a_legacy_fork_of_a_legacy_fork_counts_the_intermediate_usage_once() {
     let home = tempfile::tempdir().expect("temporary Codex home");
     let child = legacy_fork_of_a_legacy_root(home.path());
     let grandchild = [
@@ -1062,16 +1064,16 @@ fn a_legacy_fork_of_a_legacy_fork_counts_the_intermediate_usage_again() {
 
     assert_eq!(
         chain_totals(&ingested),
-        [(1, Some(1_000)), (1, Some(500)), (2, Some(700)), (4, Some(2_200))]
+        [(1, Some(1_000)), (1, Some(500)), (1, Some(200)), (3, Some(1_700))]
     );
 }
 
-/// Review C1 (c6): a legacy subagent resumed by 0.154, which then spawns a full-history
-/// subagent whose copied prefix keeps the resumed subagent's counters but not its usage
-/// record. The resumed subagent counts its usage record only (uro-r8si), and the new
-/// subagent's copy stays a copy.
+/// Review C1 (c6, `uro-r8si`): a legacy subagent resumed by 0.154, which then spawns a
+/// full-history subagent whose copied prefix keeps the resumed subagent's counters but
+/// not its usage record. The resumed subagent counts both its counter-only turn (500) and
+/// its usage record (300), and the new subagent's copy stays a copy.
 #[test]
-fn a_modern_subagent_of_a_resumed_legacy_subagent_counts_each_usage_record_once() {
+fn a_modern_subagent_of_a_resumed_legacy_subagent_counts_each_turn_once() {
     let home = tempfile::tempdir().expect("temporary Codex home");
     write_rollout(
         home.path(),
@@ -1107,16 +1109,16 @@ fn a_modern_subagent_of_a_resumed_legacy_subagent_counts_each_usage_record_once(
 
     assert_eq!(
         chain_totals(&ingested),
-        [(1, Some(1_000)), (1, Some(300)), (1, Some(200)), (3, Some(1_500))]
+        [(1, Some(1_000)), (2, Some(800)), (1, Some(200)), (4, Some(2_000))]
     );
     assert!(ingested.ledger.diagnostics.is_empty(), "{:?}", ingested.ledger.diagnostics);
 }
 
-/// Review C2 (c1c): a resumed legacy full-history subagent of a subagent that copied
-/// nothing. Its usage record keeps its own owner; the counter-only turn before it is not
-/// counted, since no turn ends a copy of a non-root thread (uro-r8si).
+/// Review C2 (c1c, `uro-r8si`): a resumed legacy full-history subagent of a subagent that
+/// copied nothing. All-thread `KnownTurns` ends the copy of `CHILD` at `g1`, so both the
+/// grandchild's counter-only turn (200) and its usage record (300) count cleanly.
 #[test]
-fn a_resumed_subagent_of_a_non_root_parent_keeps_its_records_owner() {
+fn a_resumed_subagent_of_a_non_root_parent_counts_both_turns_and_keeps_owner() {
     let home = tempfile::tempdir().expect("temporary Codex home");
     write_rollout(
         home.path(),
@@ -1143,13 +1145,114 @@ fn a_resumed_subagent_of_a_non_root_parent_keeps_its_records_owner() {
 
     assert_eq!(
         chain_totals(&ingested),
-        [(1, Some(1_000)), (1, Some(500)), (1, Some(300)), (3, Some(1_800))]
+        [(1, Some(1_000)), (1, Some(500)), (2, Some(500)), (4, Some(2_000))]
     );
     let thread = agent_thread_identity(Agent::Codex, GRANDCHILD).expect("thread identity").id;
     let selected =
         selection_totals(&ingested.ledger, &BTreeSet::from([thread])).expect("selection totals");
     assert_eq!(selected.completeness, Completeness::Complete, "no request is ambiguous");
     assert!(ingested.ledger.diagnostics.is_empty(), "{:?}", ingested.ledger.diagnostics);
+}
+
+/// `uro-r8si`: in a nested legacy chain (`root -> child -> grandchild`), if the direct
+/// parent (`child`) rollout is missing while `root` is present, the grandchild must not
+/// falsely claim `child`'s turns as its own; turns across all rollouts of `child` merge
+/// when `child` is split across multiple rollout files.
+#[test]
+fn nested_legacy_chain_handles_missing_and_multi_rollout_intermediate_parents() {
+    // Missing intermediate parent: grandchild must not attribute child's `c1` to itself.
+    let home = tempfile::tempdir().expect("temporary Codex home");
+    write_rollout(
+        home.path(),
+        PARENT,
+        0,
+        &[meta(PARENT, None), turn("p1"), counter([900, 0, 100, 0], [900, 0, 100, 0])],
+    );
+    write_rollout(
+        home.path(),
+        GRANDCHILD,
+        2,
+        &[
+            fork_meta(GRANDCHILD, CHILD),
+            fork_meta(CHILD, PARENT),
+            meta(PARENT, None),
+            turn("p1"),
+            counter([900, 0, 100, 0], [900, 0, 100, 0]),
+            turn("c1"),
+            counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+            turn("g1"),
+            counter([1_530, 0, 170, 0], [180, 0, 20, 0]),
+        ],
+    );
+    let ingested = ingest_on_any_worker_count_and_order(home.path());
+    assert_eq!(thread_total(&ingested, PARENT), (1, Some(1_000)));
+    assert_eq!(thread_total(&ingested, GRANDCHILD), (0, None));
+    assert!(
+        ingested
+            .ledger
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::CodexHistoryBoundaryUnverified),
+        "{:?}",
+        ingested.ledger.diagnostics
+    );
+
+    // Multi-rollout intermediate parent: `CHILD` records `c1` in rollout 1 and `c2` in
+    // rollout 2; `GRANDCHILD` copies both and ends its copied prefix only at `g1`.
+    let home = tempfile::tempdir().expect("temporary Codex home");
+    write_rollout(
+        home.path(),
+        PARENT,
+        0,
+        &[meta(PARENT, None), turn("p1"), counter([900, 0, 100, 0], [900, 0, 100, 0])],
+    );
+    write_rollout(
+        home.path(),
+        CHILD,
+        1,
+        &[
+            fork_meta(CHILD, PARENT),
+            meta(PARENT, None),
+            turn("p1"),
+            counter([900, 0, 100, 0], [900, 0, 100, 0]),
+            turn("c1"),
+            counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+        ],
+    );
+    write_rollout(
+        home.path(),
+        CHILD,
+        2,
+        &[
+            fork_meta(CHILD, PARENT),
+            turn("c2"),
+            direct(CHILD, Some("c2"), "rc2", [180, 0, 20, 0]),
+            counter([1_530, 0, 170, 0], [180, 0, 20, 0]),
+        ],
+    );
+    write_rollout(
+        home.path(),
+        GRANDCHILD,
+        3,
+        &[
+            fork_meta(GRANDCHILD, CHILD),
+            fork_meta(CHILD, PARENT),
+            meta(PARENT, None),
+            turn("p1"),
+            counter([900, 0, 100, 0], [900, 0, 100, 0]),
+            turn("c1"),
+            counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+            turn("c2"),
+            counter([1_530, 0, 170, 0], [180, 0, 20, 0]),
+            turn("g1"),
+            counter([1_620, 0, 180, 0], [90, 0, 10, 0]),
+        ],
+    );
+    let ingested = ingest_on_any_worker_count_and_order(home.path());
+    assert_eq!(thread_total(&ingested, PARENT), (1, Some(1_000)));
+    assert_eq!(thread_total(&ingested, CHILD), (2, Some(700)));
+    assert_eq!(thread_total(&ingested, GRANDCHILD), (1, Some(100)));
+    assert_eq!(summary(&ingested), (4, Some(1_800), Completeness::Complete));
 }
 
 /// Review D2 (review C's c7): a 0.154 full-history subagent whose first own `token_count`
