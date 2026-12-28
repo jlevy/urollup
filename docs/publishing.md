@@ -261,15 +261,21 @@ repository.
 
 ## Publishing a Release
 
-1. Confirm the milestone acceptance gates in the readiness record, and that the release
-   commit is merged to `main` with `make check` passing.
+1. Confirm the milestone acceptance gates in the readiness record (run
+   `make alpha-accept CONSENT_LOCAL_LOGS=1` on consented local logs to verify warm-cache
+   equivalence, parallel determinism, `e2e-local`, and `parity-local` with a
+   privacy-redacted summary under `target/alpha-accept`), and confirm the release commit
+   is merged to `main` with `make check` passing.
 
 2. Finalize `CHANGELOG.md` (replace “Unreleased” with the date; publication refuses it),
    the README install section and the known limitations, and merge them.
 
-3. Rehearse the exact candidate from `main` without `allow-unmerged`. Its summary must
-   show the publication settings as configured, the signers file present, and every
-   channel `absent`; review the bundle.
+3. Run `make release-preflight` to verify clean `main`, dated `CHANGELOG.md`,
+   `.github/release-allowed-signers`, free registry names (`404`), and the GitHub
+   `release` environment and `v*` tag rulesets.
+   Then rehearse the exact candidate from `main` without `allow-unmerged`
+   (`make release-dispatch`). Its summary must show the publication settings as
+   configured, the signers file present, and every channel `absent`; review the bundle.
    Its “Read with the …” lines must show the **job token** serving the environment and
    deployment-policy reads.
    If they show “anonymous after the job token was refused (403)”, the job token cannot
@@ -310,7 +316,10 @@ repository.
    `attach-evidence`).
 
 7. The run succeeds only when every probe passes and `release-evidence.json` is
-   attached.
+   attached. Run `make release-postcheck` to confirm GitHub Releases (including
+   `release-evidence.json`), PyPI JSON and Simple APIs, crates.io (`urollup-core` and
+   `urollup`), and `docs.rs` all verify (it exits `3` while asynchronous propagation or
+   the `docs.rs` build is still pending; rerun until it exits `0`).
 
 ### After the First Release
 

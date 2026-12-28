@@ -149,9 +149,11 @@ Planning docs live under `docs/project/`:
   [alpha stabilization plan](docs/project/specs/active/plan-2026-10-23-alpha-stabilization.md)
   (`uro-dl9d`), the
   [full reports and output formats plan](docs/project/specs/active/plan-2026-12-08-full-reports-and-output-formats.md),
-  and the
+  the
   [v0.1 revision and bug-fix stack plan](docs/project/specs/active/plan-2026-12-27-v0.1-revision-and-bug-fixes.md)
-  (`uro-9cfh`).
+  (`uro-9cfh`), and the
+  [v0.1.0 release preparation and launch plan](docs/project/specs/active/plan-2026-12-28-v0.1.0-release-readiness.md)
+  (`uro-rjiz`).
 - `research/`: background research briefs.
 - `reviews/`: governing reviews, including the
   [PR stack and memory audit](docs/project/reviews/review-2026-09-19-pr-stack-and-memory.md).

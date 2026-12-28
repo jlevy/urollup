@@ -21,8 +21,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { parseReleaseVersion } from "./release-identity.mjs";
-import { compareChecksums, parseChecksums } from "./release-manifest.mjs";
+import { parseReleaseVersion, pep440Version, tagForVersion } from "./release-identity.mjs";
+import { changelogSection, checkReleaseNotes, compareChecksums, parseChecksums } from "./release-manifest.mjs";
 import {
   USER_AGENT,
   cratesInCommand,
@@ -41,7 +41,7 @@ import {
   stageGithubRelease,
 } from "./release-registry.mjs";
 import { ephemeralUv, extractArchiveTo, installWheel } from "./release-smoke.mjs";
-import { CARGO_PACKAGES, PRODUCT, RELEASE_TARGETS, artifactById, executableName } from "./release-targets.mjs";
+import { CARGO_PACKAGES, PRODUCT, RELEASE_TARGETS, artifactById, executableName, plannedArtifacts } from "./release-targets.mjs";
 
 /** Where `plan` reads the SSH keys allowed to sign a release tag (an allowed-signers file). */
 export const RELEASE_SIGNERS_FILE = ".github/release-allowed-signers";
@@ -133,7 +133,29 @@ async function waitFor(ctx, decide, { attempts = 20, delayMs = 15_000 } = {}) {
     if (last.state === "identical-complete" || last.state === "conflict") {
       return last;
     }
-    await ctx.sleep(delayMs);
+    if (attempt < attempts) {
+      await ctx.sleep(delayMs);
+    }
+  }
+  return last;
+}
+
+/**
+ * Repeat external-registry verification until every checked channel is identical-complete
+ * or any channel reports a conflict (fail-fast). Guards against transient CDN/index lag
+ * (for example PyPI's JSON API returning 404 from another edge node right after upload).
+ */
+export async function waitForRegistries(ctx, readDecisions, { channels = ["crates.io", "pypi"], attempts = 20, delayMs = 15_000 } = {}) {
+  let last;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    last = await readDecisions();
+    const checked = last.decisions.filter((decision) => channels.includes(decision.channel));
+    if (checked.some((decision) => decision.state === "conflict") || checked.every((decision) => decision.state === "identical-complete")) {
+      return last;
+    }
+    if (attempt < attempts) {
+      await ctx.sleep(delayMs);
+    }
   }
   return last;
 }
@@ -798,11 +820,15 @@ export async function publishPypi(ctx, { bundle }) {
 }
 
 /** Make the staged draft public once both registries hold exactly the planned files. */
-export async function publishGithub(ctx, { bundle }) {
+export async function publishGithub(ctx, { bundle, registryWait } = {}) {
   const { manifest, assets } = loadBundle(bundle);
   requirePublishRun(ctx, manifest);
   const token = releaseWriteToken(ctx);
-  const { decisions } = await channelDecisions(ctx, { manifest, assets, firstRelease: false, repository: ctx.env.GITHUB_REPOSITORY, token, includeDrafts: true });
+  const { decisions } = await waitForRegistries(
+    ctx,
+    () => channelDecisions(ctx, { manifest, assets, firstRelease: false, repository: ctx.env.GITHUB_REPOSITORY, token, includeDrafts: true }),
+    { channels: ["crates.io", "pypi"], ...registryWait },
+  );
   const registries = decisions.filter((decision) => decision.channel !== "github");
   if (registries.some((decision) => decision.state !== "identical-complete")) {
     fail(`both registries must verify before the release is public:\n${registries.map(describeDecision).join("\n")}`);
@@ -967,7 +993,7 @@ export async function probe(ctx, { host, bundle, out }) {
  * holds exactly the planned files. `probes` holds one `probe-<host>/probe-<host>.json`
  * per release host, as the probe jobs upload them.
  */
-export async function evidence(ctx, { bundle, probes, out }) {
+export async function evidence(ctx, { bundle, probes, out, registryWait } = {}) {
   const { manifest, assets } = loadBundle(bundle);
   const records = RELEASE_TARGETS.map((target) => {
     const file = path.join(probes, `probe-${target.id}`, `probe-${target.id}.json`);
@@ -977,16 +1003,32 @@ export async function evidence(ctx, { bundle, probes, out }) {
     const record = readJson(file);
     return record.host === target.id ? record : { host: target.id, status: `mislabeled (${record.host})` };
   });
-  const { decisions } = await channelDecisions(ctx, {
-    manifest,
-    assets,
-    firstRelease: false,
-    repository: ctx.env.GITHUB_REPOSITORY,
-    token: ctx.env.RELEASE_READ_TOKEN,
-    includeDrafts: false,
-  });
+  const missingProbes = records.filter((record) => record.status !== "passed").map((record) => `probe ${record.host} is ${record.status}`);
+  const { decisions } =
+    missingProbes.length > 0
+      ? await channelDecisions(ctx, {
+          manifest,
+          assets,
+          firstRelease: false,
+          repository: ctx.env.GITHUB_REPOSITORY,
+          token: ctx.env.RELEASE_READ_TOKEN,
+          includeDrafts: false,
+        })
+      : await waitForRegistries(
+          ctx,
+          () =>
+            channelDecisions(ctx, {
+              manifest,
+              assets,
+              firstRelease: false,
+              repository: ctx.env.GITHUB_REPOSITORY,
+              token: ctx.env.RELEASE_READ_TOKEN,
+              includeDrafts: false,
+            }),
+          { channels: ["github", "crates.io", "pypi"], ...registryWait },
+        );
   const incomplete = [
-    ...records.filter((record) => record.status !== "passed").map((record) => `probe ${record.host} is ${record.status}`),
+    ...missingProbes,
     ...decisions.filter((decision) => decision.state !== "identical-complete").map(describeDecision),
   ];
   if (incomplete.length > 0) {
@@ -1048,4 +1090,246 @@ export async function attachEvidence(ctx, { bundle, evidenceDir }) {
   }
   ctx.log(["- Attached release-evidence.json"]);
   return { attached: true };
+}
+
+// ---------------------------------------------------------------------------------------
+// Local maintainer preflight and post-publish audit (inspired by fdu's maintainer.py)
+
+/** Exit status for `postcheck` when nothing failed but async propagation is still pending. */
+export const POSTCHECK_PENDING_EXIT = 3;
+
+/**
+ * Local read-only preflight before signing or pushing a release tag. Checks clean git
+ * state on `origin/main`, dated `CHANGELOG.md`, `.github/release-allowed-signers`, free
+ * registry names (or unused version), and GitHub `release` environment / tag rulesets.
+ */
+export async function runPreflight(
+  ctx,
+  { version, repository = "jlevy/urollup", changelogText, allowUnreleased = false, firstRelease = true, token } = {},
+) {
+  const tag = tagForVersion(version);
+  const pep440 = pep440Version(version);
+  const checks = [];
+  const problems = [];
+  const notes = [];
+  const record = (name, ok, detail) => {
+    checks.push({ name, status: ok ? "ok" : "fail", detail });
+    if (!ok) {
+      problems.push(`${name}: ${detail}`);
+    }
+  };
+
+  // 1. Clean tracked working tree.
+  const status = ctx.run("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: ctx.root, env: ctx.env });
+  if (status.error || status.status !== 0) {
+    record("git-clean", false, "could not read git status");
+  } else if ((status.stdout ?? "").trim() !== "") {
+    record("git-clean", false, "working tree has uncommitted tracked changes");
+  } else {
+    record("git-clean", true, "tracked working tree is clean");
+  }
+
+  // 2. HEAD on origin/main.
+  const onMain = ctx.run("git", ["merge-base", "--is-ancestor", "HEAD", "origin/main"], { cwd: ctx.root, env: ctx.env });
+  if (onMain.error || onMain.status !== 0) {
+    record("git-main", false, "HEAD is not an ancestor of origin/main (fetch/merge onto main before tagging)");
+  } else {
+    record("git-main", true, "HEAD is on origin/main");
+  }
+
+  // 3. Dated CHANGELOG section (refuses Unreleased unless allowUnreleased is set).
+  try {
+    const section = changelogSection(changelogText, version);
+    const noteProblems = checkReleaseNotes(section, { mode: allowUnreleased ? "rehearsal" : "publish" });
+    if (noteProblems.length > 0) {
+      record("changelog", false, noteProblems.join("; "));
+    } else {
+      record("changelog", true, `CHANGELOG.md has a valid section for ${version}`);
+    }
+  } catch (error) {
+    record("changelog", false, error.message);
+  }
+
+  // 4. Release signing key file committed.
+  const signersPath = path.join(ctx.root, RELEASE_SIGNERS_FILE);
+  if (!existsSync(signersPath)) {
+    record("signers", false, `${RELEASE_SIGNERS_FILE} does not exist`);
+  } else {
+    const lines = readFileSync(signersPath, "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+    if (lines.length === 0) {
+      record("signers", false, `${RELEASE_SIGNERS_FILE} lists no signing keys`);
+    } else {
+      record("signers", true, `${RELEASE_SIGNERS_FILE} lists ${lines.length} signing key(s)`);
+    }
+  }
+
+  // 5. Registry availability.
+  if (firstRelease) {
+    for (const crate of CARGO_PACKAGES) {
+      const observed = await observeCrateProject(crate, ctx.fetchImpl);
+      if (observed.status === "absent") {
+        record(`crates.io:${crate}`, true, `${crate} is free (404)`);
+      } else if (observed.status === "present") {
+        record(`crates.io:${crate}`, false, `${crate} already exists on crates.io`);
+      } else {
+        record(`crates.io:${crate}`, false, observed.reason ?? "crates.io unavailable");
+      }
+    }
+    const pypi = await observePypiProject(PRODUCT, ctx.fetchImpl);
+    if (pypi.status === "absent") {
+      record(`pypi:${PRODUCT}`, true, `${PRODUCT} is free (404)`);
+    } else if (pypi.status === "present") {
+      record(`pypi:${PRODUCT}`, false, `${PRODUCT} already exists on PyPI`);
+    } else {
+      record(`pypi:${PRODUCT}`, false, pypi.reason ?? "PyPI unavailable");
+    }
+  } else {
+    for (const crate of CARGO_PACKAGES) {
+      const observed = await observeCrate(crate, version, ctx.fetchImpl);
+      if (observed.status === "absent") {
+        record(`crates.io:${crate}`, true, `${crate} ${version} is not published yet`);
+      } else if (observed.status === "present") {
+        record(`crates.io:${crate}`, false, `${crate} ${version} is already published on crates.io`);
+      } else {
+        record(`crates.io:${crate}`, false, observed.reason ?? "crates.io unavailable");
+      }
+    }
+    const pypi = await observePypi(PRODUCT, pep440, ctx.fetchImpl);
+    if (pypi.status === "absent") {
+      record(`pypi:${PRODUCT}`, true, `${PRODUCT} ${pep440} is not published yet`);
+    } else if (pypi.status === "present") {
+      record(`pypi:${PRODUCT}`, false, `${PRODUCT} ${pep440} is already published on PyPI`);
+    } else {
+      record(`pypi:${PRODUCT}`, false, pypi.reason ?? "PyPI unavailable");
+    }
+  }
+
+  // 6. GitHub release environment and v* tag rulesets.
+  const settings = await observeReleaseSettings(ctx, { repository, token });
+  const settingsProblems = judgeReleaseSettings(settings);
+  const rulesets = localRulesetReport(ctx);
+  notes.push(...describeSettingsReads(settings.reads), ...rulesets.notes);
+  const allSettingsProblems = [...new Set([...settingsProblems, ...rulesets.problems])];
+  if (allSettingsProblems.length > 0) {
+    record("github-settings", false, allSettingsProblems.join("; "));
+  } else {
+    record("github-settings", true, "release environment and v* tag rulesets verified");
+  }
+
+  return { ready: problems.length === 0, version, tag, checks, problems, notes };
+}
+
+/**
+ * Post-publish audit across GitHub Releases (including `release-evidence.json`), PyPI
+ * JSON and Simple APIs, crates.io (`urollup-core` and `urollup`), and docs.rs.
+ *
+ * Returns `exitCode`: 0 when every check passes, 3 (`POSTCHECK_PENDING_EXIT`) when
+ * nothing failed and at least one asynchronous check is still propagating/building,
+ * and 1 when any check failed.
+ */
+export async function runPostcheck(ctx, { version, repository = "jlevy/urollup", token } = {}) {
+  const tag = tagForVersion(version);
+  const pep440 = pep440Version(version);
+  const planned = plannedArtifacts(version);
+  const expectedWheels = planned.filter((artifact) => artifact.kind === "wheel").map((artifact) => artifact.name);
+  const expectedCoreAssets = [...planned.map((artifact) => artifact.name), "SHA256SUMS", "release-manifest.json"];
+  const checks = [];
+  const record = (name, status, detail) => checks.push({ name, status, detail });
+
+  // 1. GitHub Release + assets + late evidence attachment.
+  const gh = await observeGithubRelease(repository, tag, { token, includeDrafts: true, fetchImpl: ctx.fetchImpl });
+  if (gh.status === "absent" || gh.status === "unavailable") {
+    record("github-release", "pending", gh.status === "absent" ? `${tag} release not visible yet` : gh.reason ?? "GitHub API unavailable");
+  } else if (gh.draft) {
+    record("github-release", "pending", `${tag} release is still a draft`);
+  } else {
+    const assetNames = new Set((gh.assets ?? []).map((asset) => asset.name));
+    const missingCore = expectedCoreAssets.filter((name) => !assetNames.has(name));
+    if (missingCore.length > 0) {
+      record("github-release", "fail", `${tag} is public but missing ${missingCore.join(", ")}`);
+    } else if (!assetNames.has("release-evidence.json")) {
+      record("github-release", "pending", `${tag} is public with all ${expectedCoreAssets.length} core assets; waiting for release-evidence.json`);
+    } else {
+      record("github-release", "ok", `${tag} is public with all ${expectedCoreAssets.length} core assets and release-evidence.json`);
+    }
+  }
+
+  // 2. PyPI JSON API.
+  const pypi = await observePypi(PRODUCT, pep440, ctx.fetchImpl);
+  if (pypi.status === "absent" || pypi.status === "unavailable") {
+    record("pypi-json", "pending", pypi.status === "absent" ? `PyPI JSON API does not list ${PRODUCT} ${pep440} yet` : pypi.reason ?? "PyPI unavailable");
+  } else {
+    const yanked = pypi.files.filter((file) => file.yanked).map((file) => file.name);
+    const names = new Set(pypi.files.map((file) => file.name));
+    const missing = expectedWheels.filter((name) => !names.has(name));
+    if (yanked.length > 0) {
+      record("pypi-json", "fail", `yanked wheel(s) on PyPI: ${yanked.join(", ")}`);
+    } else if (missing.length > 0) {
+      record("pypi-json", "pending", `PyPI JSON API missing wheel(s): ${missing.join(", ")}`);
+    } else {
+      record("pypi-json", "ok", `all ${expectedWheels.length} wheels listed on PyPI JSON API`);
+    }
+  }
+
+  // 3. PyPI Simple API.
+  try {
+    const response = await ctx.fetchImpl(`https://pypi.org/simple/${PRODUCT}/`, {
+      headers: { "User-Agent": USER_AGENT, Accept: "application/vnd.pypi.simple.v1+json" },
+    });
+    if (!response.ok) {
+      record("pypi-simple", "pending", `PyPI Simple API returned HTTP ${response.status}`);
+    } else {
+      const listed = new Set(((await response.json()).files ?? []).map((file) => file.filename));
+      const missing = expectedWheels.filter((name) => !listed.has(name));
+      if (missing.length > 0) {
+        record("pypi-simple", "pending", `PyPI Simple API missing wheel(s): ${missing.join(", ")}`);
+      } else {
+        record("pypi-simple", "ok", `all ${expectedWheels.length} wheels listed on PyPI Simple API`);
+      }
+    }
+  } catch (error) {
+    record("pypi-simple", "pending", `PyPI Simple API error: ${error.message}`);
+  }
+
+  // 4. crates.io for both workspace crates.
+  for (const crate of CARGO_PACKAGES) {
+    const observed = await observeCrate(crate, version, ctx.fetchImpl);
+    if (observed.status === "absent" || observed.status === "unavailable") {
+      record(`crates.io:${crate}`, "pending", observed.status === "absent" ? `${crate} ${version} not visible on crates.io yet` : observed.reason ?? "crates.io unavailable");
+    } else if (observed.yanked) {
+      record(`crates.io:${crate}`, "fail", `${crate} ${version} is yanked on crates.io`);
+    } else {
+      record(`crates.io:${crate}`, "ok", `${crate} ${version} live on crates.io`);
+    }
+  }
+
+  // 5. docs.rs build status for the library crate (`urollup-core`).
+  try {
+    const response = await ctx.fetchImpl(`https://docs.rs/crate/urollup-core/${encodeURIComponent(version)}/status.json`, {
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+    });
+    if (response.status === 404 || !response.ok) {
+      record("docs.rs:urollup-core", "pending", `docs.rs status for urollup-core ${version} returned HTTP ${response.status}`);
+    } else {
+      const body = await response.json();
+      if (body.doc_status === true) {
+        record("docs.rs:urollup-core", "ok", `docs.rs built urollup-core ${version}`);
+      } else if (body.doc_status === false) {
+        record("docs.rs:urollup-core", "fail", `docs.rs build failed for urollup-core ${version}`);
+      } else {
+        record("docs.rs:urollup-core", "pending", `docs.rs build for urollup-core ${version} is still pending`);
+      }
+    }
+  } catch (error) {
+    record("docs.rs:urollup-core", "pending", `docs.rs unreachable: ${error.message}`);
+  }
+
+  const failed = checks.some((check) => check.status === "fail");
+  const pending = checks.some((check) => check.status === "pending");
+  const status = failed ? "failed" : pending ? "pending" : "passed";
+  const exitCode = failed ? 1 : pending ? POSTCHECK_PENDING_EXIT : 0;
+  return { status, exitCode, version, tag, checks };
 }

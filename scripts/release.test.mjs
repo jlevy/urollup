@@ -109,7 +109,7 @@ test("the pinned toolchain must support workspace publication", () => {
 });
 
 test("every subcommand the workflow calls exists", () => {
-  for (const command of ["plan", "gate-git", "assert-no-authority", "build", "crates", "smoke", "benchmark", "assemble", "stage-github", "publish-crates", "publish-pypi", "publish-github", "probe", "evidence", "attach-evidence", "check"]) {
+  for (const command of ["plan", "gate-git", "assert-no-authority", "build", "crates", "smoke", "benchmark", "assemble", "stage-github", "publish-crates", "publish-pypi", "publish-github", "probe", "evidence", "attach-evidence", "preflight", "postcheck", "verify-tag", "dispatch", "check"]) {
     assert.equal(typeof COMMANDS[command], "function", command);
   }
   assert.deepEqual(LATE_ASSETS, ["release-evidence.json"]);

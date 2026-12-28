@@ -33,6 +33,8 @@ classifiers = [
 
 [project.urls]
 Repository = "https://github.com/jlevy/urollup"
+Documentation = "https://github.com/jlevy/urollup/blob/main/docs/usage-analysis.md"
+Changelog = "https://github.com/jlevy/urollup/blob/main/CHANGELOG.md"
 
 [tool.maturin]
 bindings = "bin"

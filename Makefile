@@ -26,10 +26,10 @@ UV_RUN = $(UV) --config-file uv.toml run --frozen
 FLOWMARK = $(UV_RUN) flowmark
 TAPLO := node_modules/.bin/taplo
 
-.PHONY: help build test rust-test qa-tool-tests golden golden-update golden-lint e2e-results e2e-local parity parity-local check toolchain uv-version \
+.PHONY: help build test rust-test qa-tool-tests golden golden-update golden-lint e2e-results e2e-local parity parity-local alpha-accept check toolchain uv-version \
 	supply-chain lint-policy fixtures-check fmt-check toml-fmt-check docs-format-check uv-lock-check \
 	clippy docs dependency-guard msrv audit npm-audit gate-proofs scale-gate release-check release-rehearsal \
-	release-dispatch release-verify-tag fix clean
+	release-preflight release-postcheck release-dispatch release-verify-tag fix clean
 
 help:
 	@echo "make build              Debug build of the workspace"
@@ -42,6 +42,7 @@ help:
 	@echo "make e2e-local          Aggregate consented local logs without private fields"
 	@echo "make parity             Reconcile fixture token rows against pinned ccusage"
 	@echo "make parity-local       Compare consented local aggregates with pinned ccusage"
+	@echo "make alpha-accept       Run consented local alpha acceptance checks and redacted summary"
 	@echo "make scale-gate         Run the Phase 2 CI scale gates on a synthetic corpus"
 	@echo "make check              Handoff gate: everything CI enforces, fastest first"
 	@echo "make fix                Format Rust, TOML and Markdown"
@@ -53,6 +54,8 @@ help:
 	@echo "make gate-proofs        Prove each gate fails on its committed violation"
 	@echo "make release-check      Test the release logic and the release workflow's authority"
 	@echo "make release-rehearsal  Build, inspect and smoke-test this host's release artifacts"
+	@echo "make release-preflight  Check local git, CHANGELOG, signers, registries and GitHub settings"
+	@echo "make release-postcheck  Audit published GitHub, PyPI, crates.io and docs.rs state"
 	@echo "make release-dispatch   Start the full no-publish CI rehearsal for the pushed HEAD"
 	@echo "                        (ALLOW_UNMERGED=true for a commit not on main yet)"
 	@echo "make release-verify-tag Check a signed release tag before pushing it (TAG=v0.1.0)"
@@ -137,6 +140,18 @@ parity-local: build $(CCUSAGE_INSTALL_STAMP)
 		--ccusage-package $(CCUSAGE_DIR) \
 		--output "$(TARGET_DIR)/parity/local.json" \
 		--consent-local-logs
+
+# Repeatable local alpha acceptance pass (cache equivalence, parallelism determinism,
+# e2e-local, parity-local) writing a privacy-redacted summary outside tracked paths.
+ALPHA_ACCEPT_DIR ?= $(TARGET_DIR)/alpha-accept
+
+alpha-accept:
+	@test "$(CONSENT_LOCAL_LOGS)" = "1" || { \
+		echo "error: alpha-accept reads your default agent logs; rerun with CONSENT_LOCAL_LOGS=1"; \
+		exit 2; \
+	}
+	$(CARGO) build --locked --release -p urollup
+	$(NODE) scripts/alpha-accept.mjs --consent --binary "$(RELEASE_UROLLUP_BIN)" --out "$(ALPHA_ACCEPT_DIR)"
 
 # The scalable-ingestion plan's Phase 2 scale gates (docs/project/qa/scale-measurement.md):
 # raw-bytes independence, a footprint-per-usage-record extrapolation bound, and
@@ -230,7 +245,8 @@ fixtures-check:
 RELEASE_TESTS := scripts/release-identity.test.mjs scripts/release-targets.test.mjs \
 	scripts/release-archive.test.mjs scripts/release-inspect.test.mjs scripts/release-manifest.test.mjs \
 	scripts/release-registry.test.mjs scripts/release-smoke.test.mjs scripts/release-crates.test.mjs \
-	scripts/release-publish.test.mjs scripts/release.test.mjs scripts/check-release-workflow.test.mjs
+	scripts/release-publish.test.mjs scripts/release.test.mjs scripts/check-release-workflow.test.mjs \
+	scripts/alpha-accept.test.mjs
 
 release-check: $(NODE_INSTALL_STAMP)
 	$(NODE) --test $(RELEASE_TESTS)
@@ -244,6 +260,13 @@ RELEASE_DIR ?= $(TARGET_DIR)/release-rehearsal
 
 release-rehearsal: uv-version release-check
 	$(NODE) scripts/release.mjs rehearse-host --out "$(RELEASE_DIR)"
+
+# Local read-only preflight before tagging, and post-publish audit across all channels.
+release-preflight: release-check
+	$(NODE) scripts/release.mjs preflight
+
+release-postcheck:
+	$(NODE) scripts/release.mjs postcheck
 
 # The maintainer's check of a signed release tag before pushing it (docs/publishing.md):
 # the same binding and signature checks the tag run makes, against the tagged commit.

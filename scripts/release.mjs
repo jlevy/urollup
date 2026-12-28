@@ -18,6 +18,8 @@
 //   stage-github, publish-crates, publish-pypi, publish-github, probe, evidence,
 //   attach-evidence    The tag-only publication path
 //   verify-tag         The maintainer's check of a signed local tag before pushing it
+//   preflight          Local read-only checklist before signing or pushing a release tag
+//   postcheck          Post-publish audit across GitHub, PyPI, crates.io and docs.rs
 //   check              Repository release invariants, for `make release-check`
 
 import { spawnSync } from "node:child_process";
@@ -39,7 +41,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { writeTarGz, writeZip } from "./release-archive.mjs";
-import { rehearseCrates } from "./release-crates.mjs";
+import { PACKAGE_METADATA, rehearseCrates } from "./release-crates.mjs";
 import {
   checkCargoManifests,
   checkPyproject,
@@ -62,6 +64,7 @@ import {
 import { describeDecision, LATE_ASSETS } from "./release-registry.mjs";
 import {
   CREDENTIAL_VARIABLES,
+  POSTCHECK_PENDING_EXIT,
   RELEASE_SIGNERS_FILE,
   attachEvidence,
   bundleAssets,
@@ -80,6 +83,8 @@ import {
   publishCrates,
   publishGithub,
   publishPypi,
+  runPostcheck,
+  runPreflight,
   stageGithub,
   unverifiableSettings,
   verifyLocalReleaseTag,
@@ -1073,7 +1078,14 @@ async function rehearseHost(argv) {
     build(["--artifact", artifact.id, "--out", dir]);
     smoke(["--artifact", artifact.id, "--input", dir, "--out", path.join(out, `validation-${artifact.id}`)]);
   }
-  crates(["--out", path.join(out, "crates"), "--work", path.join(out, "crates-work"), "--allow-dirty", String(dirty)]);
+  // Extract and build the packaged crates in a temp directory outside this workspace so
+  // Cargo does not walk up into the root Cargo.toml's [workspace].
+  const cratesWork = mkdtempSync(path.join(os.tmpdir(), "urollup-rehearsal-crates-"));
+  try {
+    crates(["--out", path.join(out, "crates"), "--work", cratesWork, "--allow-dirty", String(dirty)]);
+  } finally {
+    rmSync(cratesWork, { recursive: true, force: true });
+  }
   summary([
     "",
     `Local rehearsal of ${host} passed: ${artifacts.map((artifact) => artifact.name).join(", ")} and both Cargo packages${dirty ? " (from a dirty tree, so not a release candidate)" : ""}.`,
@@ -1122,6 +1134,66 @@ function verifyTag(argv) {
 }
 
 // ---------------------------------------------------------------------------------------
+// preflight (make release-preflight) and postcheck (make release-postcheck)
+
+function ghCliToken() {
+  const token = readToken();
+  if (token) {
+    return token;
+  }
+  const result = spawnSync("gh", ["auth", "token"], { cwd: ROOT, encoding: "utf8" });
+  return result.status === 0 && result.stdout?.trim() ? result.stdout.trim() : undefined;
+}
+
+async function preflightCommand(argv) {
+  const options = parseOptions(argv, ["allow-unreleased", "first-release", "repo"]);
+  const version = workspaceVersion(readText("Cargo.toml"));
+  const repository = options.repo ?? process.env.GITHUB_REPOSITORY ?? "jlevy/urollup";
+  const result = await runPreflight(defaultContext(), {
+    version,
+    repository,
+    changelogText: readText("CHANGELOG.md"),
+    allowUnreleased: options.allowUnreleased === "true",
+    firstRelease: options.firstRelease !== "false",
+    token: ghCliToken(),
+  });
+  for (const item of result.checks) {
+    console.log(`${item.status === "ok" ? "ok  " : "FAIL"}  ${item.name}: ${item.detail}`);
+  }
+  for (const note of result.notes) {
+    console.log(`note: ${note}`);
+  }
+  if (!result.ready) {
+    fail(`release preflight failed (${result.problems.length} blocker(s)) for ${result.tag}`);
+  }
+  console.log(`release-preflight: ${result.tag} is ready to rehearse and tag`);
+}
+
+async function postcheckCommand(argv) {
+  const options = parseOptions(argv, ["version", "repo"]);
+  const version = options.version ?? workspaceVersion(readText("Cargo.toml"));
+  const repository = options.repo ?? process.env.GITHUB_REPOSITORY ?? "jlevy/urollup";
+  const result = await runPostcheck(defaultContext(), {
+    version,
+    repository,
+    token: ghCliToken(),
+  });
+  for (const item of result.checks) {
+    const label = item.status === "ok" ? "ok  " : item.status === "pending" ? "WAIT" : "FAIL";
+    console.log(`${label}  ${item.name}: ${item.detail}`);
+  }
+  if (result.exitCode === POSTCHECK_PENDING_EXIT) {
+    console.error(`release-postcheck: ${result.tag} has pending propagation/build checks; rerun until exit 0`);
+    process.exitCode = POSTCHECK_PENDING_EXIT;
+    return;
+  }
+  if (result.exitCode !== 0) {
+    fail(`release postcheck failed for ${result.tag}`);
+  }
+  console.log(`release-postcheck: ${result.tag} verified across GitHub, PyPI, crates.io and docs.rs`);
+}
+
+// ---------------------------------------------------------------------------------------
 // check (make release-check)
 
 /** The Maturin the wheel's build backend names must be the one the release jobs lock. */
@@ -1133,7 +1205,14 @@ export function maturinPinProblems(packageToml, developmentToml) {
 
 function check() {
   const repo = repositoryState();
+  const workspaceToml = readText("Cargo.toml");
   const problems = [...repo.problems, ...maturinPinProblems(readText("crates", "urollup", "pyproject.toml"), readText("pyproject.toml"))];
+  const declaredMsrv = workspaceToml.match(/^rust-version\s*=\s*"([^"]+)"/m)?.[1];
+  if (declaredMsrv !== PACKAGE_METADATA["rust-version"]) {
+    problems.push(
+      `scripts/release-crates.mjs expects rust-version ${JSON.stringify(PACKAGE_METADATA["rust-version"])}, but Cargo.toml declares ${JSON.stringify(declaredMsrv ?? null)}`,
+    );
+  }
   try {
     tagForVersion(repo.version);
     pep440Version(repo.version);
@@ -1169,6 +1248,8 @@ export const COMMANDS = {
   "attach-evidence": attachEvidenceCommand,
   "rehearse-host": rehearseHost,
   "verify-tag": verifyTag,
+  preflight: preflightCommand,
+  postcheck: postcheckCommand,
   dispatch,
   check,
 };
