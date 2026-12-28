@@ -5,7 +5,7 @@
 //! a process. stdout carries only requested data (help and version text count as
 //! requested); every diagnostic goes to stderr.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -1094,30 +1094,95 @@ struct CatalogSource {
     unread: bool,
 }
 
-impl CatalogSource {
-    fn matches(&self, selector: &OsStr, agent: Option<Agent>) -> bool {
-        if agent.is_some_and(|expected| self.agent != expected) {
-            return false;
+/// Indexed view over discovered [`CatalogSource`] entries so matching M selectors against
+/// N sources runs in O(M + N) time and canonicalizes paths lazily at most once.
+struct CatalogIndex<'a> {
+    claude: &'a [CatalogSource],
+    codex: &'a [CatalogSource],
+    antigravity: &'a [CatalogSource],
+    by_native: HashMap<&'a OsStr, Vec<&'a CatalogSource>>,
+    by_analytical: HashMap<&'a str, Vec<&'a CatalogSource>>,
+    by_path: HashMap<&'a Path, Vec<&'a CatalogSource>>,
+    by_canonical: Option<HashMap<PathBuf, Vec<&'a CatalogSource>>>,
+}
+
+impl<'a> CatalogIndex<'a> {
+    fn new(
+        claude: &'a [CatalogSource],
+        codex: &'a [CatalogSource],
+        antigravity: &'a [CatalogSource],
+    ) -> Self {
+        let total = claude.len() + codex.len() + antigravity.len();
+        let mut by_native: HashMap<&'a OsStr, Vec<&'a CatalogSource>> =
+            HashMap::with_capacity(total);
+        let mut by_analytical: HashMap<&'a str, Vec<&'a CatalogSource>> =
+            HashMap::with_capacity(total);
+        let mut by_path: HashMap<&'a Path, Vec<&'a CatalogSource>> = HashMap::with_capacity(total);
+
+        for source in claude.iter().chain(codex).chain(antigravity) {
+            by_native.entry(source.native_selector.as_os_str()).or_default().push(source);
+            by_analytical.entry(source.analytical_selector.as_str()).or_default().push(source);
+            if let Some((native, analytical)) = &source.session_selectors {
+                by_native.entry(native.as_os_str()).or_default().push(source);
+                by_analytical.entry(analytical.as_str()).or_default().push(source);
+            }
+            for path in &source.paths {
+                by_path.entry(path.as_path()).or_default().push(source);
+            }
         }
-        let named = |native: &OsStr, analytical: &str| {
-            selector == native || selector.to_str() == Some(analytical)
+        Self { claude, codex, antigravity, by_native, by_analytical, by_path, by_canonical: None }
+    }
+
+    fn canonical_map(&mut self) -> &HashMap<PathBuf, Vec<&'a CatalogSource>> {
+        let claude = self.claude;
+        let codex = self.codex;
+        let antigravity = self.antigravity;
+        self.by_canonical.get_or_insert_with(|| {
+            let mut map: HashMap<PathBuf, Vec<&'a CatalogSource>> = HashMap::new();
+            for source in claude.iter().chain(codex).chain(antigravity) {
+                for path in &source.paths {
+                    if let Ok(canonical) = std::fs::canonicalize(path) {
+                        map.entry(canonical).or_default().push(source);
+                    }
+                }
+            }
+            map
+        })
+    }
+
+    fn matching_families(
+        &mut self,
+        selector: &OsStr,
+        agent: Option<Agent>,
+        out: &mut BTreeSet<SourceFamily>,
+    ) -> bool {
+        let mut matched = false;
+        let mut collect = |candidates: &[&'a CatalogSource]| {
+            for &source in candidates {
+                if agent.is_none_or(|expected| source.agent == expected) {
+                    matched = true;
+                    out.extend(source.families.iter().cloned());
+                }
+            }
         };
-        if named(&self.native_selector, &self.analytical_selector)
-            || self
-                .session_selectors
-                .as_ref()
-                .is_some_and(|(native, analytical)| named(native, analytical))
+        if let Some(candidates) = self.by_native.get(selector) {
+            collect(candidates);
+        }
+        if let Some(text) = selector.to_str()
+            && let Some(candidates) = self.by_analytical.get(text)
         {
-            return true;
+            collect(candidates);
         }
         let selected_path = Path::new(selector);
-        let canonical = std::fs::canonicalize(selected_path).ok();
-        self.paths.iter().any(|path| {
-            path == selected_path
-                || canonical.as_ref().is_some_and(|selected| {
-                    std::fs::canonicalize(path).is_ok_and(|path| path == *selected)
-                })
-        })
+        if let Some(candidates) = self.by_path.get(selected_path) {
+            collect(candidates);
+        }
+        if let Ok(canonical) = std::fs::canonicalize(selected_path)
+            && let Some(candidates) = self.canonical_map().get(&canonical)
+        {
+            collect(candidates);
+        }
+        matched
     }
 }
 
@@ -1167,21 +1232,13 @@ fn narrow_discoveries(
     } else {
         Vec::new()
     };
+    let mut index = CatalogIndex::new(&claude_catalog, &codex_catalog, &antigravity_catalog);
     let mut selected_families = BTreeSet::new();
     for (agent, selector) in selectors {
-        let matching: Vec<_> = claude_catalog
-            .iter()
-            .chain(&codex_catalog)
-            .chain(&antigravity_catalog)
-            .filter(|source| source.matches(selector, agent))
-            .flat_map(|source| source.families.iter().cloned())
-            .collect();
-        if matching.is_empty()
-            && selector.to_str().is_some_and(|selector| selector.starts_with("thr-"))
-        {
+        let matched = index.matching_families(selector, agent, &mut selected_families);
+        if !matched && selector.to_str().is_some_and(|selector| selector.starts_with("thr-")) {
             return Ok(false);
         }
-        selected_families.extend(matching);
     }
 
     if needs_claude {
@@ -3712,5 +3769,211 @@ mod tests {
         let mut stderr = FailingWriter(io::ErrorKind::BrokenPipe);
         assert_eq!(run(["urollup", "not-a-command"], &mut stdout, &mut stderr), Exit::Usage);
         assert_eq!(run(["urollup"], &mut stdout, &mut stderr), Exit::Usage);
+    }
+
+    #[test]
+    fn narrow_discoveries_indexes_many_selectors_in_linear_time() {
+        use std::collections::BTreeSet;
+
+        use urollup_core::adapters::antigravity;
+        use urollup_core::sources::roots::Discovery;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let logs_dir = root.path().join("brain");
+        let mut selectors = Vec::new();
+        let mut expected_locators = BTreeSet::new();
+        for i in 0..1_500_u32 {
+            let conv = format!("11111111-1111-4111-8111-{i:012x}");
+            let dir = logs_dir.join(&conv).join(".system_generated/logs");
+            fs::create_dir_all(&dir).expect("logs dir");
+            let file = dir.join("transcript.jsonl");
+            fs::write(&file, "\n").expect("write transcript");
+            if i % 3 == 0 {
+                let selector = match i % 9 {
+                    0 => OsString::from(
+                        derive_agent_thread_id(Agent::Antigravity, &conv)
+                            .expect("analytical id")
+                            .to_string(),
+                    ),
+                    3 => OsString::from(conv.clone()),
+                    _ => file.into_os_string(),
+                };
+                selectors.push(selector);
+                expected_locators.insert(format!("{conv}/.system_generated/logs/transcript.jsonl"));
+            }
+        }
+
+        let mut claude = Discovery::default();
+        let mut codex = Discovery::default();
+        let mut ag = antigravity::discover_roots(&[root.path().to_path_buf()]);
+        assert_eq!(ag.sources.len(), 1_500);
+
+        let query = SelectionQuery { sessions: selectors, ..SelectionQuery::default() };
+        let narrowed = narrow_discoveries(
+            &mut claude,
+            &mut codex,
+            &mut ag,
+            &[root.path().to_path_buf()],
+            &query,
+            &unlimited(),
+        )
+        .expect("narrow succeeds");
+        assert!(narrowed);
+        let kept: BTreeSet<String> = ag.sources.iter().map(|s| s.locator.clone()).collect();
+        assert_eq!(kept, expected_locators);
+    }
+
+    #[test]
+    fn narrow_discoveries_handles_canonical_paths_cross_agent_current_and_thr_fallback() {
+        use std::collections::BTreeSet;
+
+        use urollup_core::adapters::antigravity;
+        use urollup_core::selection::CurrentSession;
+        use urollup_core::sources::roots::Discovery;
+
+        let root = tempfile::tempdir().expect("tempdir");
+
+        // Two Antigravity conversations (a and b) plus one Claude session (c).
+        let conv_a = "11111111-1111-4111-8111-00000000000a";
+        let conv_b = "11111111-1111-4111-8111-00000000000b";
+        let ag_root = root.path().join("ag");
+        let dir_a = ag_root.join("brain").join(conv_a).join(".system_generated/logs");
+        let dir_b = ag_root.join("brain").join(conv_b).join(".system_generated/logs");
+        fs::create_dir_all(&dir_a).expect("dir_a");
+        fs::create_dir_all(&dir_b).expect("dir_b");
+        let sub_a = dir_a.join("sub");
+        fs::create_dir_all(&sub_a).expect("sub_a");
+        let file_a = dir_a.join("transcript.jsonl");
+        let file_b = dir_b.join("transcript.jsonl");
+        fs::write(&file_a, "\n").expect("write a");
+        fs::write(&file_b, "\n").expect("write b");
+
+        let claude_root = root.path().join("claude");
+        let claude_session = "22222222-2222-4222-8222-00000000000c";
+        let claude_dir = claude_root.join("projects/-Users-example-project");
+        fs::create_dir_all(&claude_dir).expect("claude_dir");
+        let claude_file = claude_dir.join(format!("{claude_session}.jsonl"));
+        fs::write(
+            &claude_file,
+            format!("{{\"sessionId\":\"{claude_session}\",\"type\":\"user\"}}\n"),
+        )
+        .expect("write claude");
+        let claude_projects = claude_root.join("projects");
+
+        // 1. Canonical-path fallback when `by_path` misses (non-canonical `..` and symlink).
+        let non_canonical_a = sub_a.join("../transcript.jsonl");
+        assert_ne!(non_canonical_a, file_a);
+        #[cfg(unix)]
+        let selector_b = {
+            let link_b = root.path().join("link-b.jsonl");
+            std::os::unix::fs::symlink(&file_b, &link_b).expect("symlink");
+            link_b.into_os_string()
+        };
+        #[cfg(not(unix))]
+        let selector_b = {
+            let sub_b = dir_b.join("sub");
+            fs::create_dir_all(&sub_b).expect("sub_b");
+            sub_b.join("../transcript.jsonl").into_os_string()
+        };
+
+        {
+            let mut claude = roots::discover(std::slice::from_ref(&claude_projects));
+            let mut codex = Discovery::default();
+            let mut ag = antigravity::discover_roots(std::slice::from_ref(&ag_root));
+            let query = SelectionQuery {
+                sessions: vec![non_canonical_a.into_os_string(), selector_b],
+                ..SelectionQuery::default()
+            };
+            let narrowed = narrow_discoveries(
+                &mut claude,
+                &mut codex,
+                &mut ag,
+                std::slice::from_ref(&ag_root),
+                &query,
+                &unlimited(),
+            )
+            .expect("canonical narrow succeeds");
+            assert!(narrowed);
+            assert!(claude.sources.is_empty(), "unrelated Claude source is dropped");
+            let kept: BTreeSet<_> = ag.sources.iter().map(|s| s.locator.clone()).collect();
+            assert_eq!(
+                kept,
+                BTreeSet::from([
+                    format!("{conv_a}/.system_generated/logs/transcript.jsonl"),
+                    format!("{conv_b}/.system_generated/logs/transcript.jsonl"),
+                ])
+            );
+        }
+
+        // 2. Cross-agent `--current` filtering inside `CatalogIndex`: both Claude and
+        // Antigravity are indexed (because `query.sessions` selects `conv_a`), while
+        // `query.current` targets `Agent::Antigravity` with Claude's native ID, so Claude's
+        // source must NOT match `query.current` and must be dropped.
+        {
+            let mut claude = roots::discover(std::slice::from_ref(&claude_projects));
+            let mut codex = Discovery::default();
+            let mut ag = antigravity::discover_roots(std::slice::from_ref(&ag_root));
+            let query = SelectionQuery {
+                current: Some(CurrentSession {
+                    agent: Agent::Antigravity,
+                    selector: OsString::from(claude_session),
+                }),
+                sessions: vec![OsString::from(conv_a)],
+                ..SelectionQuery::default()
+            };
+            let narrowed = narrow_discoveries(
+                &mut claude,
+                &mut codex,
+                &mut ag,
+                std::slice::from_ref(&ag_root),
+                &query,
+                &unlimited(),
+            )
+            .expect("cross-agent current narrow succeeds");
+            assert!(narrowed);
+            assert!(
+                claude.sources.is_empty(),
+                "Agent::Antigravity --current must not retain a Claude source"
+            );
+            let kept: BTreeSet<_> = ag.sources.iter().map(|s| s.locator.clone()).collect();
+            assert_eq!(
+                kept,
+                BTreeSet::from([format!("{conv_a}/.system_generated/logs/transcript.jsonl")])
+            );
+        }
+
+        // 3. Mixed-batch unmatched `thr-` selector falls back (`Ok(false)`) without mutating
+        // any `Discovery`.
+        {
+            let mut claude = roots::discover(std::slice::from_ref(&claude_projects));
+            let mut codex = Discovery::default();
+            let mut ag = antigravity::discover_roots(std::slice::from_ref(&ag_root));
+            let orig_claude: Vec<_> = claude.sources.iter().map(|s| s.locator.clone()).collect();
+            let orig_ag: Vec<_> = ag.sources.iter().map(|s| s.locator.clone()).collect();
+            assert_eq!(orig_claude.len(), 1);
+            assert_eq!(orig_ag.len(), 2);
+
+            let query = SelectionQuery {
+                sessions: vec![
+                    OsString::from(conv_a),
+                    OsString::from("thr-v1-00000000000000000000000000"),
+                ],
+                ..SelectionQuery::default()
+            };
+            let narrowed = narrow_discoveries(
+                &mut claude,
+                &mut codex,
+                &mut ag,
+                std::slice::from_ref(&ag_root),
+                &query,
+                &unlimited(),
+            )
+            .expect("mixed thr- fallback succeeds");
+            assert!(!narrowed, "unmatched thr- selector must trigger full-ingest fallback");
+            let after_claude: Vec<_> = claude.sources.iter().map(|s| s.locator.clone()).collect();
+            let after_ag: Vec<_> = ag.sources.iter().map(|s| s.locator.clone()).collect();
+            assert_eq!(after_claude, orig_claude);
+            assert_eq!(after_ag, orig_ag);
+        }
     }
 }
