@@ -3,9 +3,9 @@ type: is
 id: is-01m4fsf30nh05hp8x1w0qd3ktf
 title: The e2e naive-sum context line double counts total_tokens
 kind: bug
-status: in_progress
+status: closed
 priority: 3
-version: 4
+version: 5
 spec_path: docs/project/specs/active/plan-2026-09-13-urollup-cli-and-web.md
 delegate: antigravity-1a51e3ed@spud10.local
 labels: []
@@ -15,9 +15,14 @@ dependencies:
 parent_id: is-01m2ke36qgfvdvnhw7c7v5esm6
 hold: null
 hold_until: null
+review: null
 created_at: 2026-10-09T07:36:27.924Z
-updated_at: 2026-12-27T23:36:55.174Z
+updated_at: 2026-12-28T05:40:59.115Z
 started_at: 2026-12-27T23:36:55.172Z
+closed_at: 2026-12-28T05:40:59.115Z
+close_reason: "Merged in PR #67 (Stack #65, main fa45f42)"
+resolution: null
+duplicate_of: null
 ---
 scripts/check-e2e-results.mjs tokenTotal adds every token key except reasoning, but corpus naive rules state total_tokens alongside the categories, so the 'for context' overcount line prints doubled figures (token-usage-records, counter-reset-epoch, compaction-lowered-total) and can pick the wrong worst rule. Display only; never an assertion. Skip total_tokens (or use it alone when present) and add a test with a corpus-shaped naive rule.
 
