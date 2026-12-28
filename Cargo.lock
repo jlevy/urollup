@@ -706,6 +706,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "flate2",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "urollup-core",

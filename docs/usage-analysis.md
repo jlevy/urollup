@@ -39,7 +39,9 @@ dates in the chosen timezone of its counted requests with timestamps, and
 `daily` buckets requests by the same rule.
 Use `--since` and `--until` (inclusive local `YYYY-MM-DD` dates in the report timezone,
 or half-open RFC 3339 timestamps) to restrict `report`, `daily` and `sessions` to a time
-window, and `--agent claude|codex|antigravity` to filter by agent.
+window, `--agent claude|codex|antigravity` to filter by agent, and `--project <PROJECT>`
+(repeatable or comma-delimited; use `unknown` for unattributed threads) to filter by
+project.
 A row with no dated request omits `first_date` and `last_date`. A session with a
 `last_date` before today and no undated requests had no counted owned usage today.
 A request that two sessions both prove they own is ambiguous: it is counted on its

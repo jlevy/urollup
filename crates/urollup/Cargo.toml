@@ -43,6 +43,7 @@ serde_json = "1.0.154"
 
 [dev-dependencies]
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 tempfile = "3.27.0"
 zstd = { version = "0.14.4", default-features = false }
 

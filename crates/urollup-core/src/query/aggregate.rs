@@ -341,7 +341,10 @@ fn report_inner(
             value: metadata.timezone.clone(),
             detail: "timezone is required for sessions view".to_owned(),
         })?;
-        let (rows, _) = build_session_rows(sources, index, selected, all, window, tz)?;
+        let omit_inactive_in_window =
+            all || (metadata.selection == "all" && !metadata.projects.is_empty());
+        let (rows, _) =
+            build_session_rows(sources, index, selected, all, omit_inactive_in_window, window, tz)?;
         Some(SessionsSection { rows })
     } else {
         None
@@ -756,7 +759,17 @@ pub fn sessions(
     let aggregate = aggregate_totals(sources, scope, filter)?;
     let selected_reqs: Vec<_> = selected_requests(sources, selected, all, filter).collect();
     let coverage = coverage_summary(sources, scope, &selected_reqs, &aggregate)?;
-    let (rows, pricing) = build_session_rows(sources, index, selected, all, window, timezone)?;
+    let omit_inactive_in_window =
+        all || (metadata.selection == "all" && !metadata.projects.is_empty());
+    let (rows, pricing) = build_session_rows(
+        sources,
+        index,
+        selected,
+        all,
+        omit_inactive_in_window,
+        window,
+        timezone,
+    )?;
     Ok(SessionsDocument {
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
@@ -772,21 +785,24 @@ fn build_session_rows(
     index: &SessionIndex,
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
+    omit_inactive_in_window: bool,
     window: TimeWindow,
     timezone: &ResolvedTimeZone,
 ) -> Result<(Vec<SessionRow>, PricingSummary), QueryError> {
-    // When a time window is active with `--all`, include only sessions that have counted
+    // When a time window is active on a whole-corpus or `--project` filter selection (not an
+    // explicit `--session`/`--current` selection), include only sessions that have counted
     // usage inside the window; otherwise retain every selected thread (including 0-request
     // sessions).
-    let mut groups: BTreeMap<SessionGroup, SessionAccumulator> = if window.is_active() && all {
-        BTreeMap::new()
-    } else {
-        selected
-            .iter()
-            .cloned()
-            .map(|thread| (SessionGroup::Thread(thread), SessionAccumulator::default()))
-            .collect()
-    };
+    let mut groups: BTreeMap<SessionGroup, SessionAccumulator> =
+        if window.is_active() && omit_inactive_in_window {
+            BTreeMap::new()
+        } else {
+            selected
+                .iter()
+                .cloned()
+                .map(|thread| (SessionGroup::Thread(thread), SessionAccumulator::default()))
+                .collect()
+        };
     let mut partial_threads: BTreeSet<AnalyticalId> = BTreeSet::new();
     let mut partial_unowned: BTreeSet<Agent> = BTreeSet::new();
     let mut pricing_acc = PricingAccumulator::default();

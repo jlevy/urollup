@@ -3846,7 +3846,7 @@ Sources and session selection, accepted by every reading command:
 | `--latest` | Select the most recently active session for the working directory, the only guarded heuristic | [§6.2](#62-current-session-detection) | 1 (0.5) |
 | `--all` | Select every discovered session on all dates | [§6.1](#61-workflows-and-session-selection) | 1 (0.1) |
 | `--agent` | Select sessions written by one agent (`claude`, `codex`, `pi` or `gemini`), and choose among nested agents for `--current`; repeatable | [§6.1](#61-workflows-and-session-selection), [§6.2](#62-current-session-detection) | 1 (0.5); `pi` and `gemini` values in 2 |
-| `--project` | Select sessions by logical project name | [§6.1](#61-workflows-and-session-selection), [§2.1](#projects-and-accounts) | 1 (0.5) |
+| `--project` | Select sessions by logical project name (repeatable and comma-delimited; `unknown` matches unattributed threads) | [§6.1](#61-workflows-and-session-selection), [§2.1](#projects-and-accounts) | 1 (0.1) |
 | `--cwd` | Select sessions by recorded working directory | [§6.1](#61-workflows-and-session-selection) | 1 (0.5) |
 | `--since` | Start a half-open time interval; relative values resolve to an absolute instant | [§6.1](#61-workflows-and-session-selection), [§6.4](#64-queries-output-formats-and-streams) | 1 |
 | `--until` | End a half-open time interval; on summary input, bounds clip to 15-minute buckets | [§6.1](#61-workflows-and-session-selection), [§5.2](#52-usage-summary-format) | 1 |
