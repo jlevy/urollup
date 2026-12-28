@@ -22,15 +22,28 @@ function sampleReport({ requests = 12, tokens = 12345, generatedAt = "2026-12-28
   return {
     schema_version: 2,
     generated_at: generatedAt,
-    totals: { requests, tokens: { total: tokens }, cost: { usd: 1.25 } },
-    pricing: { priced_requests: requests, unpriced_requests: 0 },
+    totals: {
+      requests: { owned: requests - 1, ambiguous: 1, unknown: 0 },
+      tokens: { total: tokens },
+    },
+    pricing: {
+      table: "urollup-2026.12",
+      known_amounts: { USD: "1.250000" },
+      priced_requests: requests - 2,
+      default_assumed_requests: 2,
+      partially_priced_requests: 0,
+      unpriced_requests: 0,
+      unknown_usage_requests: 0,
+    },
     coverage: { complete: true, copies_excluded: 3 },
     breakdowns: {
       agent: [
-        { key: "codex", requests: 5, tokens: { total: 5000 } },
-        { key: "claude", requests: 7, tokens: { total: 7345 } },
+        { group: "agent", value: "codex", requests: { owned: 5, ambiguous: 0, unknown: 0 }, tokens: { total: 5000 } },
+        { group: "agent", value: "claude", requests: { owned: 6, ambiguous: 1, unknown: 0 }, tokens: { total: 7345 } },
       ],
-      project: [{ key: "secret-private-repo", requests, tokens: { total: tokens } }],
+      project: [
+        { group: "project", value: "secret-private-repo", requests: { owned: requests, ambiguous: 0, unknown: 0 }, tokens: { total: tokens } },
+      ],
     },
     diagnostics: [
       {
@@ -84,12 +97,19 @@ test("redactReportSummary strips all paths, IDs, projects, titles, prompts and r
   const summary = redactReportSummary(sampleReport());
   const text = JSON.stringify(summary);
   assert.equal(summary.requests, 12);
+  assert.equal(summary.requests_owned, 11);
+  assert.equal(summary.requests_ambiguous, 1);
+  assert.equal(summary.requests_unknown, 0);
   assert.equal(summary.tokens_total, 12345);
+  assert.equal(summary.cost_usd, "1.250000");
+  assert.deepEqual(summary.known_amounts, { USD: "1.250000" });
+  assert.equal(summary.priced_requests, 10);
+  assert.equal(summary.default_assumed_requests, 2);
   assert.deepEqual(summary.diagnostics, [{ code: "source-incomplete", count: 1 }]);
-  assert.deepEqual(
-    summary.agents.map((row) => row.agent),
-    ["claude", "codex"],
-  );
+  assert.deepEqual(summary.agents, [
+    { agent: "claude", requests: 7, tokens: 7345 },
+    { agent: "codex", requests: 5, tokens: 5000 },
+  ]);
   for (const forbidden of [
     "private-user",
     "secret-private-repo",
@@ -107,13 +127,18 @@ test("runAcceptance passes when warm cache, parallelism, e2e-local and parity-lo
   const out = mkdtempSync(path.join(tmpdir(), "urollup-alpha-pass-"));
   try {
     let callCount = 0;
-    const run = (program, args) => {
+    const parallelEnvs = [];
+    const run = (program, args, { env } = {}) => {
       callCount += 1;
       if (args[0] === "--version") {
         return { status: 0, stdout: "urollup 0.1.0\n", stderr: "", durationMs: 2 };
       }
       if (program === "make") {
         return { status: 0, stdout: "ok\n", stderr: "", durationMs: 10 };
+      }
+      assert.ok(!args.includes("--jobs"), "urollup uses UROLLUP_JOBS env var, never --jobs CLI flag");
+      if (args[0] === "report" && args.includes("--no-cache") && !env?.UROLLUP_CACHE_DIR) {
+        parallelEnvs.push(env?.UROLLUP_JOBS);
       }
       // Vary generated_at between calls to confirm volatile fields are ignored.
       return {
@@ -125,9 +150,10 @@ test("runAcceptance passes when warm cache, parallelism, e2e-local and parity-lo
     };
     const { summary, exitCode } = runAcceptance(
       { binary: "/fake/urollup", out, consent: true, skipE2eLocal: false, skipParity: false, only: null },
-      { run, env: {} },
+      { run, env: { UROLLUP_JOBS: "1" } },
     );
     assert.equal(exitCode, 0);
+    assert.deepEqual(parallelEnvs, ["1", undefined], "parallel-determinism compares UROLLUP_JOBS=1 against unset UROLLUP_JOBS");
     assert.equal(summary.status, "passed");
     assert.equal(summary.steps.length, 4);
     assert.ok(summary.steps.every((step) => step.status === "passed"));
@@ -161,14 +187,14 @@ test("runAcceptance returns exit 3 when a step is skipped and exit 1 on cache or
     assert.equal(skipped.summary.status, "incomplete");
     assert.equal(skipped.summary.steps.find((step) => step.name === "parity-local").status, "skipped");
 
-    const divergingRun = (program, args) => {
+    const divergingRun = (program, args, { env } = {}) => {
       if (args[0] === "--version") {
         return { status: 0, stdout: "urollup 0.1.0\n", stderr: "", durationMs: 1 };
       }
       if (args.includes("--no-cache") && args.includes("daily")) {
         return { status: 0, stdout: JSON.stringify(sampleReport({ tokens: 99999 })), stderr: "", durationMs: 1 };
       }
-      if (args.includes("--jobs")) {
+      if (env?.UROLLUP_JOBS === "1") {
         return { status: 0, stdout: JSON.stringify(sampleReport({ requests: 99 })), stderr: "", durationMs: 1 };
       }
       return { status: 0, stdout: JSON.stringify(sampleReport()), stderr: "", durationMs: 1 };
@@ -180,7 +206,7 @@ test("runAcceptance returns exit 3 when a step is skipped and exit 1 on cache or
     assert.equal(failed.exitCode, 1);
     assert.equal(failed.summary.status, "failed");
     assert.match(failed.summary.steps.find((step) => step.name === "cache-equivalence").detail, /diverged for: daily/);
-    assert.match(failed.summary.steps.find((step) => step.name === "parallel-determinism").detail, /--jobs 1 diverged/);
+    assert.match(failed.summary.steps.find((step) => step.name === "parallel-determinism").detail, /UROLLUP_JOBS=1 diverged/);
   } finally {
     rmSync(out, { recursive: true, force: true });
   }

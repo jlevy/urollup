@@ -1148,13 +1148,24 @@ function ghCliToken() {
 async function preflightCommand(argv) {
   const options = parseOptions(argv, ["allow-unreleased", "first-release", "repo"]);
   const version = workspaceVersion(readText("Cargo.toml"));
+  const changelogText = readText("CHANGELOG.md");
   const repository = options.repo ?? process.env.GITHUB_REPOSITORY ?? "jlevy/urollup";
+  let firstRelease;
+  if (options.firstRelease !== undefined) {
+    firstRelease = options.firstRelease === "true";
+  } else {
+    try {
+      firstRelease = Boolean(changelogSection(changelogText, version).first);
+    } catch {
+      firstRelease = false;
+    }
+  }
   const result = await runPreflight(defaultContext(), {
     version,
     repository,
-    changelogText: readText("CHANGELOG.md"),
+    changelogText,
     allowUnreleased: options.allowUnreleased === "true",
-    firstRelease: options.firstRelease !== "false",
+    firstRelease,
     token: ghCliToken(),
   });
   for (const item of result.checks) {

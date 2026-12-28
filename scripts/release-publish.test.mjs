@@ -37,6 +37,7 @@ import {
   verifyTagSignature,
   verifyTagTarget,
   waitForPypiFiles,
+  waitForRegistries,
   withoutCredentials,
 } from "./release-publish.mjs";
 import { SMOKE_CASES } from "./release-smoke.mjs";
@@ -834,6 +835,50 @@ test("the release goes public only after both registries verify, and with planne
     await assert.rejects(publishGithub(conflict.ctx, { bundle: bundle.dir, registryWait: { attempts: 5, delayMs: 1 } }), /pypi: conflict/);
     assert.equal(conflictSleeps.length, 0);
 
+    // Transient crates.io 404 recovers cleanly when PyPI is already complete (A1).
+    let crateCalls = 0;
+    const cratesTransient = fakeWorld({ bundle, crates, pypi: wheels, release: draft() });
+    const crateSleeps = [];
+    cratesTransient.ctx.sleep = async (ms) => crateSleeps.push(ms);
+    const origCrateFetch = cratesTransient.ctx.fetchImpl;
+    cratesTransient.ctx.fetchImpl = async (url, options) => {
+      if (url === "https://crates.io/api/v1/crates/urollup/0.1.0") {
+        crateCalls += 1;
+        if (crateCalls <= 2) {
+          return response(404);
+        }
+      }
+      return origCrateFetch(url, options);
+    };
+    const crateRecovered = await publishGithub(cratesTransient.ctx, { bundle: bundle.dir, registryWait: { attempts: 5, delayMs: 1 } });
+    assert.equal(crateRecovered.alreadyPublic, false);
+    assert.equal(crateCalls, 3);
+    assert.equal(crateSleeps.length, 2);
+
+    // A crates.io conflict fails immediately (0 retries) even while PyPI is still 404 (A1).
+    const cratesConflict = fakeWorld({
+      bundle,
+      crates: { ...crates, urollup: { checksum: "f".repeat(64) } },
+      release: draft(),
+    });
+    const cratesConflictSleeps = [];
+    cratesConflict.ctx.sleep = async (ms) => cratesConflictSleeps.push(ms);
+    await assert.rejects(
+      publishGithub(cratesConflict.ctx, { bundle: bundle.dir, registryWait: { attempts: 5, delayMs: 1 } }),
+      /crates: conflict/,
+    );
+    assert.equal(cratesConflictSleeps.length, 0);
+
+    // Misspelled channel names in waitForRegistries fail loudly rather than passing vacuously (A1).
+    await assert.rejects(
+      waitForRegistries(cratesConflict.ctx, async () => ({ decisions: [{ channel: "crates", state: "identical-complete" }] }), {
+        channels: ["crates.io"],
+        attempts: 1,
+        delayMs: 0,
+      }),
+      /unknown channel\(s\): crates\.io/,
+    );
+
     const ready = fakeWorld({ bundle, crates, pypi: wheels, release: draft() });
     const result = await publishGithub(ready.ctx, { bundle: bundle.dir });
     assert.equal(result.alreadyPublic, false);
@@ -1041,45 +1086,61 @@ test("runPreflight verifies git, dated CHANGELOG, signers, free registries, and 
         bypass_actors: [],
       },
     ];
-    const makeCtx = ({ dirty = false, offMain = false, pypiTaken = false, envPresent = true } = {}) => ({
-      root,
-      env: { PATH: process.env.PATH },
-      run: (program, args) => {
-        if (program === "git" && args[0] === "status") {
-          return { status: 0, stdout: dirty ? " M Cargo.toml\n" : "", stderr: "" };
-        }
-        if (program === "git" && args[0] === "merge-base") {
-          return { status: offMain ? 1 : 0, stdout: "", stderr: "" };
-        }
-        if (program === "gh" && args[0] === "api") {
-          return { status: 0, stdout: JSON.stringify(envPresent ? goodRulesets : []), stderr: "" };
-        }
-        return { status: 0, stdout: "", stderr: "" };
-      },
-      fetchImpl: async (url) => {
-        if (url === "https://pypi.org/pypi/urollup/json") {
-          return pypiTaken ? response(200, {}) : response(404);
-        }
-        if (url.startsWith("https://crates.io/api/v1/crates/")) {
-          return response(404);
-        }
-        if (url.endsWith("/environments/release")) {
-          return envPresent ? response(200, goodEnv) : response(404);
-        }
-        if (url.endsWith("/deployment-branch-policies")) {
-          return envPresent ? response(200, goodPolicies) : response(404);
-        }
-        if (url.includes("/rulesets?")) {
-          return envPresent ? response(200, goodRulesets) : response(200, []);
-        }
-        if (url.endsWith("/rulesets/1")) {
-          return response(200, goodRulesets[0]);
-        }
-        return response(404);
-      },
-    });
+    const makeCtx = ({ dirty = false, offMain = false, pypiTaken = false, envPresent = true, committedSigners = false, bypassActors = [] } = {}) => {
+      const ghRoutes = [];
+      const rulesetList = envPresent ? [{ ...goodRulesets[0], bypass_actors: bypassActors }] : [];
+      return {
+        ghRoutes,
+        ctx: {
+          root,
+          env: { PATH: process.env.PATH },
+          run: (program, args) => {
+            if (program === "git" && args[0] === "status") {
+              return { status: 0, stdout: dirty ? " M Cargo.toml\n" : "", stderr: "" };
+            }
+            if (program === "git" && args[0] === "merge-base") {
+              return { status: offMain ? 1 : 0, stdout: "", stderr: "" };
+            }
+            if (program === "git" && args[0] === "show" && args[1] === "HEAD:.github/release-allowed-signers") {
+              return committedSigners
+                ? { status: 0, stdout: 'urollup-release namespaces="git" ssh-ed25519 AAAA\n', stderr: "" }
+                : { status: 128, stdout: "", stderr: "fatal: path '.github/release-allowed-signers' does not exist in 'HEAD'" };
+            }
+            if (program === "gh" && args[0] === "api") {
+              ghRoutes.push(args[1]);
+              if (args[1].endsWith("/rulesets/1")) {
+                return { status: 0, stdout: JSON.stringify(rulesetList[0]), stderr: "" };
+              }
+              return { status: 0, stdout: JSON.stringify(rulesetList), stderr: "" };
+            }
+            return { status: 0, stdout: "", stderr: "" };
+          },
+          fetchImpl: async (url) => {
+            if (url === "https://pypi.org/pypi/urollup/json") {
+              return pypiTaken ? response(200, {}) : response(404);
+            }
+            if (url.startsWith("https://crates.io/api/v1/crates/")) {
+              return response(404);
+            }
+            if (url.endsWith("/environments/release")) {
+              return envPresent ? response(200, goodEnv) : response(404);
+            }
+            if (url.endsWith("/deployment-branch-policies")) {
+              return envPresent ? response(200, goodPolicies) : response(404);
+            }
+            if (url.includes("/rulesets?")) {
+              return envPresent ? response(200, rulesetList) : response(200, []);
+            }
+            if (url.endsWith("/rulesets/1")) {
+              return response(200, rulesetList[0]);
+            }
+            return response(404);
+          },
+        },
+      };
+    };
 
-    const missing = await runPreflight(makeCtx({ dirty: true, offMain: true, pypiTaken: true, envPresent: false }), {
+    const missing = await runPreflight(makeCtx({ dirty: true, offMain: true, pypiTaken: true, envPresent: false }).ctx, {
       version: "0.1.0",
       repository: REPOSITORY,
       changelogText: unreleasedChangelog,
@@ -1089,13 +1150,39 @@ test("runPreflight verifies git, dated CHANGELOG, signers, free registries, and 
     assert.match(missing.problems.join("\n"), /git-clean/);
     assert.match(missing.problems.join("\n"), /git-main/);
     assert.match(missing.problems.join("\n"), /changelog.*Unreleased/);
-    assert.match(missing.problems.join("\n"), /signers/);
+    assert.match(missing.problems.join("\n"), /signers.*not committed on HEAD/);
     assert.match(missing.problems.join("\n"), /pypi:urollup.*already exists/);
     assert.match(missing.problems.join("\n"), /github-settings/);
 
+    // An untracked signers file on disk (not committed on HEAD) must still fail preflight (A4).
     mkdirSync(path.join(root, ".github"), { recursive: true });
     writeFileSync(path.join(root, ".github", "release-allowed-signers"), 'urollup-release namespaces="git" ssh-ed25519 AAAA\n');
-    const ready = await runPreflight(makeCtx(), {
+    const untracked = await runPreflight(makeCtx({ committedSigners: false }).ctx, {
+      version: "0.1.0",
+      repository: REPOSITORY,
+      changelogText: datedChangelog,
+      token: "read",
+    });
+    assert.equal(untracked.ready, false);
+    assert.match(untracked.problems.join("\n"), /exists on disk but is not committed on HEAD/);
+
+    // Non-empty bypass list returned by `gh api` fails preflight against explicit `--repo` (A4).
+    const withBypass = makeCtx({
+      committedSigners: true,
+      bypassActors: [{ actor_type: "RepositoryRole", actor_id: 5, bypass_mode: "always" }],
+    });
+    const bypassResult = await runPreflight(withBypass.ctx, {
+      version: "0.1.0",
+      repository: "other-org/urollup",
+      changelogText: datedChangelog,
+      token: "read",
+    });
+    assert.equal(bypassResult.ready, false);
+    assert.ok(withBypass.ghRoutes.some((route) => route.startsWith("repos/other-org/urollup/rulesets")));
+    assert.match(bypassResult.problems.join("\n"), /bypass/);
+
+    const goodRun = makeCtx({ committedSigners: true });
+    const ready = await runPreflight(goodRun.ctx, {
       version: "0.1.0",
       repository: REPOSITORY,
       changelogText: datedChangelog,
@@ -1103,6 +1190,7 @@ test("runPreflight verifies git, dated CHANGELOG, signers, free registries, and 
     });
     assert.equal(ready.ready, true, ready.problems.join("\n"));
     assert.equal(ready.problems.length, 0);
+    assert.ok(goodRun.ghRoutes.length >= 2, "gh api ruleset list and detail were checked");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

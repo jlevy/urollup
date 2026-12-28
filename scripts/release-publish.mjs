@@ -145,10 +145,15 @@ async function waitFor(ctx, decide, { attempts = 20, delayMs = 15_000 } = {}) {
  * or any channel reports a conflict (fail-fast). Guards against transient CDN/index lag
  * (for example PyPI's JSON API returning 404 from another edge node right after upload).
  */
-export async function waitForRegistries(ctx, readDecisions, { channels = ["crates.io", "pypi"], attempts = 20, delayMs = 15_000 } = {}) {
+export async function waitForRegistries(ctx, readDecisions, { channels = ["crates", "pypi"], attempts = 20, delayMs = 15_000 } = {}) {
   let last;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     last = await readDecisions();
+    const present = new Set(last.decisions.map((decision) => decision.channel));
+    const missingChannels = channels.filter((channel) => !present.has(channel));
+    if (missingChannels.length > 0) {
+      fail(`waitForRegistries requested unknown channel(s): ${missingChannels.join(", ")}`);
+    }
     const checked = last.decisions.filter((decision) => channels.includes(decision.channel));
     if (checked.some((decision) => decision.state === "conflict") || checked.every((decision) => decision.state === "identical-complete")) {
       return last;
@@ -486,9 +491,12 @@ export function githubRepository(url) {
  * does. Returns `{problems, notes, lines}`; a `gh` that cannot read them is a note, so
  * the tag check still runs without it.
  */
-export function localRulesetReport(ctx) {
-  const remote = ctx.run("git", ["remote", "get-url", "origin"], { env: withoutCredentials(ctx.env), cwd: ctx.root });
-  const repository = remote.status === 0 ? githubRepository(remote.stdout) : null;
+export function localRulesetReport(ctx, { repository: explicitRepository } = {}) {
+  let repository = explicitRepository ?? null;
+  if (!repository) {
+    const remote = ctx.run("git", ["remote", "get-url", "origin"], { env: withoutCredentials(ctx.env), cwd: ctx.root });
+    repository = remote.status === 0 ? githubRepository(remote.stdout) : null;
+  }
   const skipped = (reason) => ({ problems: [], lines: [], notes: [`the tag rulesets were not read with your gh login (${reason}); confirm in Settings, Rules that release-tags-immutable has an empty bypass list`] });
   if (!repository) {
     return skipped("origin is not a GitHub remote");
@@ -827,7 +835,7 @@ export async function publishGithub(ctx, { bundle, registryWait } = {}) {
   const { decisions } = await waitForRegistries(
     ctx,
     () => channelDecisions(ctx, { manifest, assets, firstRelease: false, repository: ctx.env.GITHUB_REPOSITORY, token, includeDrafts: true }),
-    { channels: ["crates.io", "pypi"], ...registryWait },
+    { channels: ["crates", "pypi"], ...registryWait },
   );
   const registries = decisions.filter((decision) => decision.channel !== "github");
   if (registries.some((decision) => decision.state !== "identical-complete")) {
@@ -1025,7 +1033,7 @@ export async function evidence(ctx, { bundle, probes, out, registryWait } = {}) 
               token: ctx.env.RELEASE_READ_TOKEN,
               includeDrafts: false,
             }),
-          { channels: ["github", "crates.io", "pypi"], ...registryWait },
+          { channels: ["github", "crates", "pypi"], ...registryWait },
         );
   const incomplete = [
     ...missingProbes,
@@ -1150,19 +1158,26 @@ export async function runPreflight(
     record("changelog", false, error.message);
   }
 
-  // 4. Release signing key file committed.
-  const signersPath = path.join(ctx.root, RELEASE_SIGNERS_FILE);
-  if (!existsSync(signersPath)) {
-    record("signers", false, `${RELEASE_SIGNERS_FILE} does not exist`);
+  // 4. Release signing key file committed on HEAD (matching verify-tag and CI plan).
+  const signersShow = ctx.run("git", ["show", `HEAD:${RELEASE_SIGNERS_FILE}`], { cwd: ctx.root, env: withoutCredentials(ctx.env) });
+  if (signersShow.error || signersShow.status !== 0) {
+    const existsOnDisk = existsSync(path.join(ctx.root, RELEASE_SIGNERS_FILE));
+    record(
+      "signers",
+      false,
+      existsOnDisk
+        ? `${RELEASE_SIGNERS_FILE} exists on disk but is not committed on HEAD`
+        : `${RELEASE_SIGNERS_FILE} is not committed on HEAD`,
+    );
   } else {
-    const lines = readFileSync(signersPath, "utf8")
+    const lines = (signersShow.stdout ?? "")
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line !== "" && !line.startsWith("#"));
     if (lines.length === 0) {
-      record("signers", false, `${RELEASE_SIGNERS_FILE} lists no signing keys`);
+      record("signers", false, `${RELEASE_SIGNERS_FILE} on HEAD lists no signing keys`);
     } else {
-      record("signers", true, `${RELEASE_SIGNERS_FILE} lists ${lines.length} signing key(s)`);
+      record("signers", true, `${RELEASE_SIGNERS_FILE} on HEAD lists ${lines.length} signing key(s)`);
     }
   }
 
@@ -1210,7 +1225,7 @@ export async function runPreflight(
   // 6. GitHub release environment and v* tag rulesets.
   const settings = await observeReleaseSettings(ctx, { repository, token });
   const settingsProblems = judgeReleaseSettings(settings);
-  const rulesets = localRulesetReport(ctx);
+  const rulesets = localRulesetReport(ctx, { repository });
   notes.push(...describeSettingsReads(settings.reads), ...rulesets.notes);
   const allSettingsProblems = [...new Set([...settingsProblems, ...rulesets.problems])];
   if (allSettingsProblems.length > 0) {

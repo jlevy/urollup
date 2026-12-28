@@ -72,16 +72,36 @@ export function hasConsent(options, env = process.env) {
   return Boolean(options.consent || env.CONSENT_LOCAL_LOGS === "1" || env.UROLLUP_CONSENT_LOCAL_LOGS === "1");
 }
 
+/** Sum a urollup `RequestCounts` object (`{ owned, ambiguous, unknown }`). */
+export function sumRequestCounts(counts) {
+  if (typeof counts === "number") {
+    return counts;
+  }
+  if (!counts || typeof counts !== "object") {
+    return 0;
+  }
+  return Number(counts.owned ?? 0) + Number(counts.ambiguous ?? 0) + Number(counts.unknown ?? 0);
+}
+
 /**
- * Extract strictly privacy-safe aggregate metrics from a urollup JSON report document.
- * Drops all paths, session/thread IDs, project names, titles, prompts, and diagnostic
- * detail text so the written acceptance summary can never leak private log metadata.
+ * Extract strictly privacy-safe aggregate metrics from a urollup `ReportDocument` JSON
+ * (`schema_version: 2`). Drops all paths, session/thread IDs, project names, titles,
+ * prompts, and diagnostic detail text so the written acceptance summary can never leak
+ * private log metadata.
  */
 export function redactReportSummary(doc) {
   const totals = doc?.totals ?? {};
   const tokens = totals?.tokens ?? {};
   const pricing = doc?.pricing ?? {};
   const coverage = doc?.coverage ?? {};
+  const knownAmounts =
+    pricing.known_amounts && typeof pricing.known_amounts === "object"
+      ? Object.fromEntries(
+          Object.entries(pricing.known_amounts)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([currency, amount]) => [String(currency), String(amount)]),
+        )
+      : {};
   const diagnostics = Array.isArray(doc?.diagnostics)
     ? doc.diagnostics
         .map((diag) => ({ code: String(diag.code ?? "unknown"), count: Number(diag.count ?? 0) }))
@@ -90,19 +110,26 @@ export function redactReportSummary(doc) {
   const agents = Array.isArray(doc?.breakdowns?.agent)
     ? doc.breakdowns.agent
         .map((row) => ({
-          agent: String(row.key ?? row.agent ?? "unknown"),
-          requests: Number(row.requests ?? 0),
+          agent: String(row.value ?? "unknown"),
+          requests: sumRequestCounts(row.requests),
           tokens: Number(row.tokens?.total ?? 0),
         }))
         .sort((a, b) => a.agent.localeCompare(b.agent))
     : [];
   return {
     schema_version: doc?.schema_version ?? null,
-    requests: Number(totals.requests ?? 0),
+    requests: sumRequestCounts(totals.requests),
+    requests_owned: Number(totals.requests?.owned ?? 0),
+    requests_ambiguous: Number(totals.requests?.ambiguous ?? 0),
+    requests_unknown: Number(totals.requests?.unknown ?? 0),
     tokens_total: Number(tokens.total ?? 0),
-    cost_usd: totals.cost?.usd ?? null,
+    known_amounts: knownAmounts,
+    cost_usd: knownAmounts.USD ?? null,
     priced_requests: Number(pricing.priced_requests ?? 0),
+    default_assumed_requests: Number(pricing.default_assumed_requests ?? 0),
+    partially_priced_requests: Number(pricing.partially_priced_requests ?? 0),
     unpriced_requests: Number(pricing.unpriced_requests ?? 0),
+    unknown_usage_requests: Number(pricing.unknown_usage_requests ?? 0),
     coverage_complete: Boolean(coverage.complete),
     copies_excluded: Number(coverage.copies_excluded ?? 0),
     diagnostics,
@@ -157,9 +184,10 @@ export function renderSummaryMarkdown(summary) {
       "",
       "## Aggregate Metrics (Privacy-Redacted)",
       "",
-      `- **Requests:** ${m.requests}`,
+      `- **Requests:** ${m.requests} (owned=${m.requests_owned}, ambiguous=${m.requests_ambiguous}, unknown=${m.requests_unknown})`,
       `- **Total tokens:** ${m.tokens_total}`,
-      `- **Priced / unpriced requests:** ${m.priced_requests} / ${m.unpriced_requests}`,
+      `- **Known list-price amounts:** ${Object.keys(m.known_amounts).length === 0 ? "none" : Object.entries(m.known_amounts).map(([c, v]) => `${c} ${v}`).join(", ")}`,
+      `- **Pricing buckets (priced / default-assumed / partial / unpriced / unknown-usage):** ${m.priced_requests} / ${m.default_assumed_requests} / ${m.partially_priced_requests} / ${m.unpriced_requests} / ${m.unknown_usage_requests}`,
       `- **Coverage complete:** ${m.coverage_complete}`,
       `- **Copies excluded:** ${m.copies_excluded}`,
       `- **Diagnostic codes:** ${m.diagnostics.length === 0 ? "none" : m.diagnostics.map((d) => `${d.code}=${d.count}`).join(", ")}`,
@@ -243,26 +271,19 @@ export function runAcceptance(options, { run = defaultRun, env = process.env, tm
   });
 
   runStep("parallel-determinism", null, () => {
-    const detEnv = { ...env, NO_COLOR: "1" };
-    const single = runJsonCommand(
-      run,
-      options.binary,
-      ["report", "--all", "--format", "json", "--timezone", "UTC", "--no-cache", "--jobs", "1"],
-      detEnv,
-    );
-    const parallel = runJsonCommand(
-      run,
-      options.binary,
-      ["report", "--all", "--format", "json", "--timezone", "UTC", "--no-cache"],
-      detEnv,
-    );
+    const singleEnv = { ...env, NO_COLOR: "1", UROLLUP_JOBS: "1" };
+    const parallelEnv = { ...env, NO_COLOR: "1" };
+    delete parallelEnv.UROLLUP_JOBS;
+    const args = ["report", "--all", "--format", "json", "--timezone", "UTC", "--no-cache"];
+    const single = runJsonCommand(run, options.binary, args, singleEnv);
+    const parallel = runJsonCommand(run, options.binary, args, parallelEnv);
     if (!reportMetrics) {
       reportMetrics = redactReportSummary(parallel.doc);
     }
     if (canonicalJson(stripVolatileFields(single.doc)) !== canonicalJson(stripVolatileFields(parallel.doc))) {
-      throw new Error("report --jobs 1 diverged from default parallel workers");
+      throw new Error("report with UROLLUP_JOBS=1 diverged from default parallel workers");
     }
-    return "report --jobs 1 matched default parallel workers exactly";
+    return "report with UROLLUP_JOBS=1 matched default parallel workers exactly";
   });
 
   runStep("e2e-local", options.skipE2eLocal ? "skipped by --skip-e2e-local" : null, () => {
