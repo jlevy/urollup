@@ -117,7 +117,7 @@ diagnostic detail; keep it local unless you have reviewed it for the intended re
 | Provider and account | Provider grouping absent; `report --group-by account` is accepted, but every row is `unknown` because no adapter records an account | Recorded or explicitly mapped provider basis; unknown account retained |
 | Cache-read and cache-write tokens | Available; `report` also exposes cache-read/write request counts and known/unknown cache coverage (`cache`) | Per-dimension cache breakdowns |
 | Tool calls and usage durations | Not exposed by current reports | Native evidence, tool counts and separate time measures |
-| API list-price estimate | Available offline in `report`, `daily` and `sessions` with exact decimal money, pricing coverage, staleness and `--require-priced` | Custom `--prices` override files and counterfactual price dates |
+| API list-price estimate | Available offline in `report`, `daily` and `sessions` with exact decimal money, pricing coverage, staleness, `--require-priced` and custom `--prices` (`--pricing-file`) JSON overrides | Counterfactual price dates and config-directory auto-loading |
 | Requery without original logs | Not implemented | Existing summary/bundle and export design |
 
 ## Cache Tokens and Cache Hits
@@ -214,8 +214,18 @@ breakdown’s request counts are not necessarily additive across models.
 The built-in offline price table (`urollup-2026.12`) matches historical effective dates
 for each request, records the table version, review date, currency and staleness, and
 reports priced, default-assumed, partial and unpriced coverage separately.
-Unknown usage has unknown cost; it is never silently valued at zero.
-External override tables and custom price-table dates remain planned follow-up work; see
+Pass repeatable `--prices <PATH>` (alias `--pricing-file`) with a
+`urollup:PriceTable/v1` JSON override document to price newly released or custom models
+or adjust rates for specific dates; override rows take precedence over bundled rows for
+the intervals they cover, overlapping overrides fail closed, and each applied file’s
+version and SHA-256 fingerprint are recorded in `pricing.overrides`. Unknown usage has
+unknown cost; it is never silently valued at zero.
+For example, Gemini Antigravity `CHECKPOINT` compaction records report token counts
+without a recorded `model` field (and `conversation_summaries.db` stores no per-step
+model identity); because compaction often runs on a different model than enclosing
+`PLANNER_RESPONSE` turns, urollup keeps those turns as `model: unknown`
+(`missing-model`) rather than fabricating a served model from surrounding turns.
+Counterfactual price-table dates remain planned follow-up work; see
 [the pricing design](urollup-design.md#45-price-table).
 
 ## Planned Reusable Workflow

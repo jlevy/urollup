@@ -40,7 +40,7 @@ follow the [shared reader contract](README.md#shared-reader-contract).
 | Record/field | Interpretation |
 | --- | --- |
 | `type: "PLANNER_RESPONSE"` with any token counter | Usage-bearing model request |
-| `type: "CHECKPOINT"` with any token counter | Usage-bearing compaction model request (no `model` field → `unknown`) |
+| `type: "CHECKPOINT"` with any token counter | Usage-bearing compaction model request (records without a `model` field remain `unknown` / `missing-model`; see [Accounting Rules](#accounting-rules)) |
 | `type: "USER_INPUT"`, `"SYSTEM_MESSAGE"`, `"GENERIC"`, `"ERROR_MESSAGE"` | Non-usage conversation events (skipped) |
 | `step_index` | Native per-conversation request key (`antigravity:<conversation-id>:<step_index>`) |
 | `created_at` | RFC 3339 UTC timestamp |
@@ -85,6 +85,15 @@ discovered conversations only:
 - Every usage-bearing `PLANNER_RESPONSE` and `CHECKPOINT` record within a conversation
   has a distinct `step_index` and maps to one original request owned by that
   conversation’s thread.
+- `CHECKPOINT` compaction records carry token counters (`input_tokens`,
+  `cache_read_tokens`, `output_tokens`) without a recorded `model` field, and
+  `conversation_summaries.db` does not store per-step model identity.
+  Compaction steps commonly run on a different model than enclosing `PLANNER_RESPONSE`
+  turns, and a conversation can switch models mid-thread.
+  Assigning the enclosing planner model as `ModelBasis::Served` would fabricate evidence
+  and misstate list-price estimates, so `CHECKPOINT` turns without a recorded `model`
+  intentionally remain `model: None` (reported as `unknown` in model breakdowns and
+  counted under `missing-model` in pricing coverage).
 - When `step_index` is absent, identity falls back to `conversation_id:offset:<byte>`.
 
 ## Failure and Coverage Behavior
