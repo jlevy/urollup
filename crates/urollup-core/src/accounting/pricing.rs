@@ -88,6 +88,15 @@ impl TokenRates {
             || self.cache_write_1h.is_some()
             || self.cache_write_unspecified.is_some()
     }
+
+    /// Whether this rate row defines at least one token category rate.
+    pub const fn has_any_rate(self) -> bool {
+        self.uncached_input.is_some()
+            || self.cache_read.is_some()
+            || self.has_cache_write()
+            || self.output.is_some()
+            || self.provider_only.is_some()
+    }
 }
 
 /// A priced subtotal, not a claim that every token or charge is known.

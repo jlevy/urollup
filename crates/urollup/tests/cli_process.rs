@@ -2892,12 +2892,13 @@ fn prices_and_pricing_file_overrides_price_unknown_models_and_fail_closed_on_err
         ]);
         assert_eq!(code, Some(0), "{flag}: {err}");
         assert_eq!(doc["pricing"]["table"], "urollup-2026.12+custom-next-1");
-        assert_eq!(doc["pricing"]["reviewed"], "2026-12-27");
+        assert_eq!(doc["pricing"]["reviewed"], "2026-12-12");
         assert_eq!(doc["pricing"]["unpriced_requests"], 0);
         assert_eq!(doc["pricing"]["known_amounts"]["USD"], "0.85");
         let overrides = doc["pricing"]["overrides"].as_array().expect("overrides array");
         assert_eq!(overrides.len(), 1);
         assert_eq!(overrides[0]["version"], "custom-next-1");
+        assert_eq!(overrides[0]["reviewed"], "2026-12-27");
         assert_eq!(overrides[0]["sha256"].as_str().unwrap().len(), 64);
     }
 

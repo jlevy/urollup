@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
@@ -72,8 +73,18 @@ pub enum PriceOverrideError {
         detail: String,
     },
     /// Table-level validation (currency, date interval, or overlapping overrides) failed.
-    #[error("invalid price override table: {0}")]
-    Table(#[from] PriceTableError),
+    #[error("invalid price override table ({}): {source}", format_paths(paths))]
+    Table {
+        /// Override file path(s) involved in the validation failure.
+        paths: Vec<PathBuf>,
+        /// Underlying table validation error.
+        #[source]
+        source: PriceTableError,
+    },
+}
+
+fn format_paths(paths: &[PathBuf]) -> String {
+    paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
 }
 
 #[derive(Deserialize)]
@@ -174,12 +185,58 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+struct ValidatedRow<'a> {
+    provider: &'a str,
+    channel: &'a str,
+    models: Vec<&'a str>,
+    tiers: &'static [&'static str],
+    explicit_tier: Option<&'a str>,
+    speed: &'a str,
+    geographies: &'static [&'static str],
+    explicit_geography: Option<&'a str>,
+    effective_from: Timestamp,
+    effective_until: Option<Timestamp>,
+    input_over: Option<u64>,
+    currency: &'a str,
+    rates: TokenRates,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct OverlapKey<'a> {
+    provider: &'a str,
+    channel: &'a str,
+    model: &'a str,
+    tier: &'a str,
+    speed: &'a str,
+    geography: &'a str,
+    input_over: Option<u64>,
+}
+
+struct OverlapEntry<'a> {
+    key: OverlapKey<'a>,
+    effective_from: Timestamp,
+    effective_until: Option<Timestamp>,
+}
+
+const DEFAULT_TIERS: &[&str] = &["standard", "default"];
+const DEFAULT_GEOGRAPHIES: &[&str] = &["global", "not_available"];
+
 /// Parse and validate one `urollup:PriceTable/v1` JSON override document from raw bytes,
 /// returning its expanded [`PriceRow`]s and SHA-256 [`PriceTableOverride`] provenance.
+///
+/// When a row omits `tier`, it expands to both `"standard"` and `"default"` so it matches
+/// real Codex (`service_tier: "default"`) and default-assumed logs alike. When a row omits
+/// `geography`, it expands to both `"global"` and `"not_available"` so it matches real
+/// Claude (`inference_geo: "not_available"`) and default-assumed logs alike. Explicit
+/// `tier` or `geography` values match only that exact value.
 pub fn parse_price_table_override(
     bytes: &[u8],
     path: &Path,
 ) -> Result<(Vec<PriceRow>, PriceTableOverride), PriceOverrideError> {
+    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if byte_len > MAX_OVERRIDE_FILE_BYTES {
+        return Err(PriceOverrideError::FileTooLarge { path: path.to_path_buf(), bytes: byte_len });
+    }
     let raw: RawPriceTableFile = serde_json::from_slice(bytes)
         .map_err(|source| PriceOverrideError::Json { path: path.to_path_buf(), source })?;
     if raw.schema != PRICE_TABLE_SCHEMA {
@@ -203,24 +260,36 @@ pub fn parse_price_table_override(
         None => None,
     };
 
-    let mut rows = Vec::with_capacity(raw.rows.len());
-    for entry in raw.rows {
-        let provider = Name::new(require_non_empty(&entry.provider, "provider", path)?);
-        let channel = Name::new(require_non_empty(&entry.channel, "channel", path)?);
+    // Pass 1: validate every row completely (including currency, effective interval,
+    // non-empty rates, aliases, and intra-file overlaps) BEFORE interning any strings
+    // into process-global `Name` storage.
+    let mut validated = Vec::with_capacity(raw.rows.len());
+    let mut overlap_check: Vec<OverlapEntry<'_>> = Vec::new();
+    for entry in &raw.rows {
+        let provider = require_non_empty(&entry.provider, "provider", path)?;
+        let channel = require_non_empty(&entry.channel, "channel", path)?;
         let model = require_non_empty(&entry.model, "model", path)?;
-        let tier = match entry.tier.as_deref() {
-            Some(val) => Name::new(require_non_empty(val, "tier", path)?),
-            None => Name::new("standard"),
-        };
+        let explicit_tier =
+            entry.tier.as_deref().map(|val| require_non_empty(val, "tier", path)).transpose()?;
         let speed = match entry.speed.as_deref() {
-            Some(val) => Name::new(require_non_empty(val, "speed", path)?),
-            None => Name::new("standard"),
+            Some(val) => require_non_empty(val, "speed", path)?,
+            None => "standard",
         };
-        let geography = match entry.geography.as_deref() {
-            Some(val) => Name::new(require_non_empty(val, "geography", path)?),
-            None => Name::new("global"),
-        };
-        let currency = Name::new(require_non_empty(&entry.currency, "currency", path)?);
+        let explicit_geography = entry
+            .geography
+            .as_deref()
+            .map(|val| require_non_empty(val, "geography", path))
+            .transpose()?;
+        let currency = require_non_empty(&entry.currency, "currency", path)?;
+        if currency.len() != 3 || !currency.bytes().all(|byte| byte.is_ascii_uppercase()) {
+            return Err(PriceOverrideError::InvalidField {
+                path: path.to_path_buf(),
+                field: "currency",
+                detail: format!(
+                    "must be a 3-letter uppercase ISO currency code (found {currency:?})"
+                ),
+            });
+        }
         let effective_from =
             parse_effective_timestamp(&entry.effective_from, "effective_from", path)?;
         let effective_until = entry
@@ -228,21 +297,28 @@ pub fn parse_price_table_override(
             .as_deref()
             .map(|val| parse_effective_timestamp(val, "effective_until", path))
             .transpose()?;
+        if effective_until.is_some_and(|until| until <= effective_from) {
+            return Err(PriceOverrideError::InvalidField {
+                path: path.to_path_buf(),
+                field: "effective_until",
+                detail: "must be strictly after effective_from".to_owned(),
+            });
+        }
 
         let mut models = Vec::with_capacity(1 + entry.aliases.len());
         let mut seen_models = BTreeSet::new();
-        seen_models.insert(model.to_owned());
-        models.push(model.to_owned());
+        seen_models.insert(model);
+        models.push(model);
         for alias in &entry.aliases {
             let trimmed = require_non_empty(alias, "aliases", path)?;
-            if !seen_models.insert(trimmed.to_owned()) {
+            if !seen_models.insert(trimmed) {
                 return Err(PriceOverrideError::InvalidField {
                     path: path.to_path_buf(),
                     field: "aliases",
                     detail: format!("duplicate model/alias {trimmed:?} in the same row"),
                 });
             }
-            models.push(trimmed.to_owned());
+            models.push(trimmed);
         }
 
         let rates = TokenRates {
@@ -254,28 +330,156 @@ pub fn parse_price_table_override(
             output: entry.output,
             provider_only: entry.provider_only,
         };
-
-        for model_name in models {
-            rows.push(PriceRow {
-                key: PriceKey {
-                    provider,
-                    channel,
-                    model: Name::new(&model_name),
-                    tier,
-                    speed,
-                    geography,
-                },
-                effective_from,
-                effective_until,
-                input_over: entry.input_over,
-                currency,
-                rates,
+        if !rates.has_any_rate() {
+            return Err(PriceOverrideError::InvalidField {
+                path: path.to_path_buf(),
+                field: "rates",
+                detail: format!("row for model {model:?} must specify at least one token rate"),
             });
+        }
+
+        let tiers = if explicit_tier.is_some() { &[][..] } else { DEFAULT_TIERS };
+        let geographies = if explicit_geography.is_some() { &[][..] } else { DEFAULT_GEOGRAPHIES };
+        let tier_slice: &[&str] = match explicit_tier {
+            Some(ref val) => std::slice::from_ref(val),
+            None => tiers,
+        };
+        let geo_slice: &[&str] = match explicit_geography {
+            Some(ref val) => std::slice::from_ref(val),
+            None => geographies,
+        };
+        for &model_name in &models {
+            for &tier_name in tier_slice {
+                for &geo_name in geo_slice {
+                    overlap_check.push(OverlapEntry {
+                        key: OverlapKey {
+                            provider,
+                            channel,
+                            model: model_name,
+                            tier: tier_name,
+                            speed,
+                            geography: geo_name,
+                            input_over: entry.input_over,
+                        },
+                        effective_from,
+                        effective_until,
+                    });
+                }
+            }
+        }
+
+        validated.push(ValidatedRow {
+            provider,
+            channel,
+            models,
+            tiers,
+            explicit_tier,
+            speed,
+            geographies,
+            explicit_geography,
+            effective_from,
+            effective_until,
+            input_over: entry.input_over,
+            currency,
+            rates,
+        });
+    }
+
+    overlap_check.sort_by_key(|entry| (entry.key, entry.effective_from));
+    for pair in overlap_check.windows(2) {
+        if pair[0].key == pair[1].key
+            && pair[0].effective_until.is_none_or(|until| pair[1].effective_from < until)
+        {
+            return Err(PriceOverrideError::Table {
+                paths: vec![path.to_path_buf()],
+                source: PriceTableError::OverlappingRates(Name::new(pair[0].key.model)),
+            });
+        }
+    }
+
+    // Pass 2: intern validated strings and materialize rows.
+    let mut rows = Vec::with_capacity(overlap_check.len());
+    for entry in validated {
+        let provider = Name::new(entry.provider);
+        let channel = Name::new(entry.channel);
+        let speed = Name::new(entry.speed);
+        let currency = Name::new(entry.currency);
+        let tier_slice: &[&str] = match entry.explicit_tier {
+            Some(ref val) => std::slice::from_ref(val),
+            None => entry.tiers,
+        };
+        let geo_slice: &[&str] = match entry.explicit_geography {
+            Some(ref val) => std::slice::from_ref(val),
+            None => entry.geographies,
+        };
+        let interned_tiers: Vec<Name> = tier_slice.iter().map(|&t| Name::new(t)).collect();
+        let interned_geos: Vec<Name> = geo_slice.iter().map(|&g| Name::new(g)).collect();
+
+        for model_name in entry.models {
+            let model = Name::new(model_name);
+            for &tier in &interned_tiers {
+                for &geography in &interned_geos {
+                    rows.push(PriceRow {
+                        key: PriceKey { provider, channel, model, tier, speed, geography },
+                        effective_from: entry.effective_from,
+                        effective_until: entry.effective_until,
+                        input_over: entry.input_over,
+                        currency,
+                        rates: entry.rates,
+                    });
+                }
+            }
         }
     }
 
     let info = PriceTableOverride { version, sha256: sha256_hex(bytes), reviewed };
     Ok((rows, info))
+}
+
+fn read_override_file(path: &Path) -> Result<Vec<u8>, PriceOverrideError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(PriceOverrideError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "price override path is not a regular file",
+                ),
+            });
+        }
+        Err(source) => return Err(PriceOverrideError::Io { path: path.to_path_buf(), source }),
+    }
+    let file = match crate::sources::reader::open_regular_file(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            return Err(PriceOverrideError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "price override path changed or is not a regular file",
+                ),
+            });
+        }
+        Err(crate::sources::reader::SourceReadError::Open { source, .. }) => {
+            return Err(PriceOverrideError::Io { path: path.to_path_buf(), source });
+        }
+        Err(source) => {
+            return Err(PriceOverrideError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::other(source),
+            });
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_OVERRIDE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| PriceOverrideError::Io { path: path.to_path_buf(), source })?;
+    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if byte_len > MAX_OVERRIDE_FILE_BYTES {
+        return Err(PriceOverrideError::FileTooLarge { path: path.to_path_buf(), bytes: byte_len });
+    }
+    Ok(bytes)
 }
 
 /// Load one or more custom JSON override files and merge them on top of `base`.
@@ -289,18 +493,13 @@ pub fn load_price_table_with_overrides(
     let mut all_rows = Vec::new();
     let mut all_overrides = Vec::with_capacity(paths.len());
     for path in paths {
-        let meta = std::fs::metadata(path)
-            .map_err(|source| PriceOverrideError::Io { path: path.clone(), source })?;
-        if meta.len() > MAX_OVERRIDE_FILE_BYTES {
-            return Err(PriceOverrideError::FileTooLarge { path: path.clone(), bytes: meta.len() });
-        }
-        let bytes = std::fs::read(path)
-            .map_err(|source| PriceOverrideError::Io { path: path.clone(), source })?;
+        let bytes = read_override_file(path)?;
         let (rows, info) = parse_price_table_override(&bytes, path)?;
         all_rows.extend(rows);
         all_overrides.push(info);
     }
-    Ok(base.merge_overrides(all_rows, all_overrides)?)
+    base.merge_overrides(all_rows, all_overrides)
+        .map_err(|source| PriceOverrideError::Table { paths: paths.to_vec(), source })
 }
 
 #[cfg(test)]
@@ -353,8 +552,9 @@ mod tests {
                 .unwrap();
 
         assert_eq!(merged.version(), "urollup-2026.12+custom-2026.12");
-        assert_eq!(merged.reviewed(), "2026-12-27");
+        assert_eq!(merged.reviewed(), "2026-12-12");
         assert_eq!(merged.overrides().len(), 1);
+        assert_eq!(merged.overrides()[0].reviewed.as_deref(), Some("2026-12-27"));
         assert_eq!(merged.overrides()[0].sha256, sha256_hex(json.as_bytes()));
         assert_eq!(merged.overrides()[0].sha256.len(), 64);
 
@@ -449,9 +649,18 @@ mod tests {
   ]
 }"#,
         );
-        let err = load_price_table_with_overrides(builtin_price_table(), &[first, second])
-            .expect_err("overlapping overrides must fail");
-        assert!(matches!(err, PriceOverrideError::Table(PriceTableError::OverlappingRates(_))));
+        let err = load_price_table_with_overrides(
+            builtin_price_table(),
+            &[first.clone(), second.clone()],
+        )
+        .expect_err("overlapping overrides must fail");
+        assert!(matches!(
+            err,
+            PriceOverrideError::Table { source: PriceTableError::OverlappingRates(_), .. }
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains(&first.display().to_string()), "{msg}");
+        assert!(msg.contains(&second.display().to_string()), "{msg}");
 
         // Wrong schema fails closed.
         let bad_schema = write_override(
@@ -491,5 +700,381 @@ mod tests {
         let err = load_price_table_with_overrides(builtin_price_table(), &[float_rate])
             .expect_err("numeric JSON float rate must fail");
         assert!(matches!(err, PriceOverrideError::Json { .. }));
+    }
+
+    #[test]
+    fn oversized_override_bytes_and_files_fail_closed() {
+        let oversized_len = usize::try_from(MAX_OVERRIDE_FILE_BYTES).unwrap() + 1;
+        let bytes = vec![b' '; oversized_len];
+        let fake_path = Path::new("oversized-direct.json");
+        let err = parse_price_table_override(&bytes, fake_path)
+            .expect_err("direct oversized bytes must fail");
+        assert!(matches!(err, PriceOverrideError::FileTooLarge { .. }));
+        assert!(err.to_string().contains("oversized-direct.json"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let big_file = dir.path().join("too-big.json");
+        let file = std::fs::File::create(&big_file).unwrap();
+        file.set_len(MAX_OVERRIDE_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let err =
+            load_price_table_with_overrides(builtin_price_table(), std::slice::from_ref(&big_file))
+                .expect_err("oversized file on disk must fail");
+        assert!(matches!(err, PriceOverrideError::FileTooLarge { .. }));
+        assert!(err.to_string().contains(&big_file.display().to_string()), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_and_non_regular_override_paths_are_rejected_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("prices.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo creates FIFO");
+        let err =
+            load_price_table_with_overrides(builtin_price_table(), std::slice::from_ref(&fifo))
+                .expect_err("FIFO must be rejected without blocking");
+        assert!(matches!(err, PriceOverrideError::Io { .. }));
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        let dev_zero_link = dir.path().join("zero-link.json");
+        std::os::unix::fs::symlink("/dev/zero", &dev_zero_link).unwrap();
+        let err = load_price_table_with_overrides(builtin_price_table(), &[dev_zero_link])
+            .expect_err("symlink to /dev/zero must be rejected");
+        assert!(matches!(err, PriceOverrideError::Io { .. }));
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        let err =
+            load_price_table_with_overrides(builtin_price_table(), &[dir.path().to_path_buf()])
+                .expect_err("directory must be rejected");
+        assert!(matches!(err, PriceOverrideError::Io { .. }));
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn omitted_geography_and_tier_match_real_claude_and_codex_requests() {
+        use crate::accounting::pricing::builtin::default_pricing_policy;
+        use crate::accounting::pricing::request::price_request;
+        use crate::accounting::pricing::table::UnpricedReason;
+        use crate::ledger::entities::{
+            ModelBasis, ModelName, Pricing, PricingContext, ServiceTier, TierBasis,
+        };
+        use crate::ledger::identity::{IdPrefix, IdentityKey, KeyComponent};
+        use crate::ledger::reconcile::{
+            LatestRevision, ObservationRole, OwnerEvidence, ReconcileInput, RequestObservation,
+            reconcile,
+        };
+        use crate::selection::Agent;
+        use crate::sources::evidence::{EvidenceRef, SourceTable};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_override(
+            dir.path(),
+            "defaults.json",
+            r#"{
+  "schema": "urollup:PriceTable/v1",
+  "version": "defaults-1",
+  "rows": [
+    {
+      "provider": "anthropic",
+      "channel": "api",
+      "model": "claude-custom-omitted",
+      "effective_from": "2026-12-01",
+      "currency": "USD",
+      "uncached_input": "4",
+      "output": "20"
+    },
+    {
+      "provider": "anthropic",
+      "channel": "api",
+      "model": "claude-sonnet-4-6",
+      "effective_from": "2026-12-01",
+      "currency": "USD",
+      "uncached_input": "7",
+      "output": "21"
+    },
+    {
+      "provider": "openai",
+      "channel": "api",
+      "model": "gpt-custom-omitted",
+      "effective_from": "2026-12-01",
+      "currency": "USD",
+      "uncached_input": "3",
+      "output": "15"
+    },
+    {
+      "provider": "openai",
+      "channel": "api",
+      "model": "gpt-5.4",
+      "effective_from": "2026-12-01",
+      "currency": "USD",
+      "uncached_input": "9",
+      "output": "27"
+    }
+  ]
+}"#,
+        );
+        let merged = load_price_table_with_overrides(builtin_price_table(), &[path]).unwrap();
+
+        let make_request = |model: &str, context: PricingContext| {
+            let source_table = SourceTable::from_ordered(vec![
+                IdentityKey::new(IdPrefix::Source, "test-src", vec![KeyComponent::text("src")])
+                    .derive_id()
+                    .unwrap(),
+            ]);
+            let mut obs = RequestObservation::new(EvidenceRef { source: 0, offset: 0, length: 1 });
+            obs.timestamp = Some("2026-12-20T00:00:00Z".parse::<Timestamp>().unwrap().into());
+            obs.owner = OwnerEvidence::None;
+            obs.model = Some(ModelName { name: Name::new(model), basis: ModelBasis::Served });
+            obs.pricing = Some(Pricing::new(context));
+            obs.usage = Some(
+                TokenMeasures {
+                    uncached_input: Some(1_000_000),
+                    cache_read: Some(0),
+                    output: Some(1_000_000),
+                    ..TokenMeasures::default()
+                }
+                .into(),
+            );
+            obs.role = ObservationRole::Original;
+            let ledger = reconcile(
+                ReconcileInput { source_table, requests: vec![obs], ..ReconcileInput::default() },
+                &LatestRevision,
+            )
+            .unwrap();
+            ledger.requests.values().next().unwrap().clone()
+        };
+
+        // Real Claude log: inference_geo = "not_available", service_tier = "standard".
+        let claude_ctx = PricingContext {
+            provider: Some(Name::new("anthropic")),
+            billing_channel: Some(Name::new("api")),
+            service_tier: Some(ServiceTier {
+                name: Name::new("standard"),
+                basis: TierBasis::Request,
+            }),
+            speed: Some(Name::new("standard")),
+            inference_geo: Some(Name::new("not_available")),
+            conflicted: false,
+        };
+        let claude_custom = price_request(
+            &make_request("claude-custom-omitted", claude_ctx.clone()),
+            &merged,
+            default_pricing_policy(Agent::Claude),
+            None,
+        )
+        .unwrap();
+        assert_eq!(claude_custom.models[0].price.unmatched, None);
+        assert_eq!(claude_custom.models[0].price.tokens.known_amount.to_string(), "24");
+
+        // Bundled Claude model override also supersedes bundled `not_available` row.
+        let claude_bundled = price_request(
+            &make_request("claude-sonnet-4-6", claude_ctx.clone()),
+            &merged,
+            default_pricing_policy(Agent::Claude),
+            None,
+        )
+        .unwrap();
+        assert_eq!(claude_bundled.models[0].price.unmatched, None);
+        assert_eq!(claude_bundled.models[0].price.tokens.known_amount.to_string(), "28");
+
+        // Omitted geography does NOT silently match US residency.
+        let claude_us = price_request(
+            &make_request(
+                "claude-custom-omitted",
+                PricingContext { inference_geo: Some(Name::new("us")), ..claude_ctx },
+            ),
+            &merged,
+            default_pricing_policy(Agent::Claude),
+            None,
+        )
+        .unwrap();
+        assert_eq!(claude_us.models[0].price.unmatched, Some(UnpricedReason::NoMatchingRate));
+
+        // Real Codex log: service_tier = "default", geography omitted (-> default "global").
+        let codex_ctx = PricingContext {
+            provider: Some(Name::new("openai")),
+            billing_channel: Some(Name::new("api")),
+            service_tier: Some(ServiceTier {
+                name: Name::new("default"),
+                basis: TierBasis::ThreadSetting,
+            }),
+            speed: None,
+            inference_geo: None,
+            conflicted: false,
+        };
+        let codex_custom = price_request(
+            &make_request("gpt-custom-omitted", codex_ctx.clone()),
+            &merged,
+            default_pricing_policy(Agent::Codex),
+            None,
+        )
+        .unwrap();
+        assert_eq!(codex_custom.models[0].price.unmatched, None);
+        assert_eq!(codex_custom.models[0].price.tokens.known_amount.to_string(), "18");
+
+        // Bundled OpenAI model override also supersedes bundled `default` tier row.
+        let codex_bundled = price_request(
+            &make_request("gpt-5.4", codex_ctx.clone()),
+            &merged,
+            default_pricing_policy(Agent::Codex),
+            None,
+        )
+        .unwrap();
+        assert_eq!(codex_bundled.models[0].price.unmatched, None);
+        assert_eq!(codex_bundled.models[0].price.tokens.known_amount.to_string(), "36");
+
+        // Omitted tier does NOT silently match priority tier.
+        let codex_priority = price_request(
+            &make_request(
+                "gpt-custom-omitted",
+                PricingContext {
+                    service_tier: Some(ServiceTier {
+                        name: Name::new("priority"),
+                        basis: TierBasis::ThreadSetting,
+                    }),
+                    ..codex_ctx
+                },
+            ),
+            &merged,
+            default_pricing_policy(Agent::Codex),
+            None,
+        )
+        .unwrap();
+        assert_eq!(codex_priority.models[0].price.unmatched, Some(UnpricedReason::NoMatchingRate));
+    }
+
+    #[test]
+    fn invalid_currency_dates_all_none_rates_and_intra_file_overlaps_report_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // All-None rate row is rejected before interning and names the file path.
+        let empty_rates = write_override(
+            dir.path(),
+            "empty-rates.json",
+            r#"{
+  "schema": "urollup:PriceTable/v1",
+  "version": "v1",
+  "rows": [
+    {
+      "provider": "openai",
+      "channel": "api",
+      "model": "no-rates-model",
+      "effective_from": "2026-01-01",
+      "currency": "USD"
+    }
+  ]
+}"#,
+        );
+        let err = load_price_table_with_overrides(
+            builtin_price_table(),
+            std::slice::from_ref(&empty_rates),
+        )
+        .expect_err("row with all-None rates must fail");
+        assert!(matches!(err, PriceOverrideError::InvalidField { field: "rates", .. }));
+        assert!(err.to_string().contains(&empty_rates.display().to_string()), "{err}");
+
+        // Invalid currency (lowercase / wrong length) is rejected and names the file path.
+        for bad_currency in ["usd", "US", "USDD", "US1"] {
+            let bad_curr = write_override(
+                dir.path(),
+                "bad-currency.json",
+                &format!(
+                    r#"{{
+  "schema": "urollup:PriceTable/v1",
+  "version": "v1",
+  "rows": [
+    {{
+      "provider": "openai",
+      "channel": "api",
+      "model": "bad-curr-model",
+      "effective_from": "2026-01-01",
+      "currency": "{bad_currency}",
+      "uncached_input": "1"
+    }}
+  ]
+}}"#
+                ),
+            );
+            let err = load_price_table_with_overrides(
+                builtin_price_table(),
+                std::slice::from_ref(&bad_curr),
+            )
+            .expect_err("invalid currency must fail");
+            assert!(matches!(err, PriceOverrideError::InvalidField { field: "currency", .. }));
+            assert!(err.to_string().contains(&bad_curr.display().to_string()), "{err}");
+        }
+
+        // Equal or reversed effective_from / effective_until fails and names the file path.
+        for until in ["2026-01-01", "2025-12-31"] {
+            let bad_dates = write_override(
+                dir.path(),
+                "bad-dates.json",
+                &format!(
+                    r#"{{
+  "schema": "urollup:PriceTable/v1",
+  "version": "v1",
+  "rows": [
+    {{
+      "provider": "openai",
+      "channel": "api",
+      "model": "bad-dates-model",
+      "effective_from": "2026-01-01",
+      "effective_until": "{until}",
+      "currency": "USD",
+      "uncached_input": "1"
+    }}
+  ]
+}}"#
+                ),
+            );
+            let err = load_price_table_with_overrides(
+                builtin_price_table(),
+                std::slice::from_ref(&bad_dates),
+            )
+            .expect_err("invalid effective date interval must fail");
+            assert!(matches!(
+                err,
+                PriceOverrideError::InvalidField { field: "effective_until", .. }
+            ));
+            assert!(err.to_string().contains(&bad_dates.display().to_string()), "{err}");
+        }
+
+        // Intra-file overlap fails closed and names the exact file path.
+        let intra = write_override(
+            dir.path(),
+            "intra-overlap.json",
+            r#"{
+  "schema": "urollup:PriceTable/v1",
+  "version": "v1",
+  "rows": [
+    {
+      "provider": "openai",
+      "channel": "api",
+      "model": "dup-model",
+      "effective_from": "2026-01-01",
+      "currency": "USD",
+      "uncached_input": "1"
+    },
+    {
+      "provider": "openai",
+      "channel": "api",
+      "model": "dup-model",
+      "tier": "default",
+      "effective_from": "2026-06-01",
+      "currency": "USD",
+      "uncached_input": "2"
+    }
+  ]
+}"#,
+        );
+        let err =
+            load_price_table_with_overrides(builtin_price_table(), std::slice::from_ref(&intra))
+                .expect_err("intra-file overlap must fail");
+        assert!(matches!(
+            err,
+            PriceOverrideError::Table { source: PriceTableError::OverlappingRates(_), .. }
+        ));
+        assert!(err.to_string().contains(&intra.display().to_string()), "{err}");
     }
 }

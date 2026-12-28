@@ -16,7 +16,7 @@ CARGO_DENY_VERSION := 0.22.0
 NODE_INSTALL_STAMP := node_modules/.package-lock.json
 CCUSAGE_DIR := tests/parity/ccusage
 CCUSAGE_INSTALL_STAMP := $(CCUSAGE_DIR)/node_modules/.package-lock.json
-TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
+TARGET_DIR := $(if $(strip $(CARGO_TARGET_DIR)),$(strip $(CARGO_TARGET_DIR)),target)
 DEBUG_UROLLUP_BIN := $(TARGET_DIR)/debug/urollup
 RELEASE_UROLLUP_BIN := $(TARGET_DIR)/release/urollup
 
@@ -113,18 +113,18 @@ e2e-local: build
 	}
 	$(UV_RUN) python -m unittest discover -s tests/parity -p 'test_local_tools.py'
 	$(UV_RUN) python tests/parity/local_aggregate.py \
-		--urollup $(DEBUG_UROLLUP_BIN) \
-		--output $(TARGET_DIR)/acceptance/local-aggregate.json \
+		--urollup "$(DEBUG_UROLLUP_BIN)" \
+		--output "$(TARGET_DIR)/acceptance/local-aggregate.json" \
 		--consent-local-logs
 
 parity: build $(CCUSAGE_INSTALL_STAMP)
 	$(UV_RUN) python -m unittest discover -s tests/parity -p 'test_*.py'
 	$(UV_RUN) python tests/parity/compare.py \
-		--urollup $(DEBUG_UROLLUP_BIN) \
+		--urollup "$(DEBUG_UROLLUP_BIN)" \
 		--ccusage-package $(CCUSAGE_DIR) \
 		--cases tests/parity/cases.toml \
 		--ledger tests/parity/ledger.toml \
-		--output-dir $(TARGET_DIR)/parity
+		--output-dir "$(TARGET_DIR)/parity"
 
 parity-local: build $(CCUSAGE_INSTALL_STAMP)
 	@test "$(CONSENT_LOCAL_LOGS)" = "1" || { \
@@ -133,9 +133,9 @@ parity-local: build $(CCUSAGE_INSTALL_STAMP)
 	}
 	$(UV_RUN) python -m unittest discover -s tests/parity -p 'test_*.py'
 	$(UV_RUN) python tests/parity/local_diff.py \
-		--urollup $(DEBUG_UROLLUP_BIN) \
+		--urollup "$(DEBUG_UROLLUP_BIN)" \
 		--ccusage-package $(CCUSAGE_DIR) \
-		--output $(TARGET_DIR)/parity/local.json \
+		--output "$(TARGET_DIR)/parity/local.json" \
 		--consent-local-logs
 
 # The scalable-ingestion plan's Phase 2 scale gates (docs/project/qa/scale-measurement.md):
@@ -144,7 +144,7 @@ parity-local: build $(CCUSAGE_INSTALL_STAMP)
 # release binary, since a debug build's allocator behavior is not representative.
 scale-gate:
 	$(CARGO) build --locked --release -p urollup
-	$(UV_RUN) python scripts/check-scale.py --binary $(RELEASE_UROLLUP_BIN)
+	$(UV_RUN) python scripts/check-scale.py --binary "$(RELEASE_UROLLUP_BIN)"
 
 # Everything CI enforces, in the order that fails fastest.
 check: toolchain uv-version supply-chain lint-policy fixtures-check release-check fmt-check \
@@ -243,7 +243,7 @@ release-check: $(NODE_INSTALL_STAMP)
 RELEASE_DIR ?= $(TARGET_DIR)/release-rehearsal
 
 release-rehearsal: uv-version release-check
-	$(NODE) scripts/release.mjs rehearse-host --out $(RELEASE_DIR)
+	$(NODE) scripts/release.mjs rehearse-host --out "$(RELEASE_DIR)"
 
 # The maintainer's check of a signed release tag before pushing it (docs/publishing.md):
 # the same binding and signature checks the tag run makes, against the tagged commit.

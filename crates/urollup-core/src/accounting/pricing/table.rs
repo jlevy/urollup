@@ -252,18 +252,12 @@ impl PriceTable {
             Cow::Owned(format!("{}+{}", self.version, suffix.join("+")))
         };
 
-        let mut latest_reviewed = self.reviewed.parse::<Date>().ok();
-        for entry in &overrides {
-            if let Some(date) = entry.reviewed.as_deref().and_then(|d| d.parse::<Date>().ok()) {
-                latest_reviewed = latest_reviewed.max(Some(date));
-            }
-        }
-        let reviewed = latest_reviewed
-            .map_or_else(|| self.reviewed.clone(), |date| Cow::Owned(date.to_string()));
-
         let mut all_overrides = self.overrides.clone();
         all_overrides.extend(overrides);
-        Self::with_metadata(merged, version, reviewed, all_overrides)
+        // Preserve the bundled catalog's review date so a newer custom override does not
+        // silence staleness diagnostics for all remaining bundled models; each override
+        // carries its own `reviewed` date in `self.overrides`.
+        Self::with_metadata(merged, version, self.reviewed.clone(), all_overrides)
     }
 
     fn rows_for_key(&self, key: PriceKey) -> &[PriceRow] {
@@ -431,8 +425,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(merged.version(), "urollup-2026.12+custom-june");
-        assert_eq!(merged.reviewed(), "2026-12-27");
+        assert_eq!(merged.reviewed(), "2026-12-12");
         assert_eq!(merged.overrides().len(), 1);
+        assert_eq!(merged.overrides()[0].reviewed.as_deref(), Some("2026-12-27"));
         for (date, expected) in [
             ("2026-05-31T23:59:59Z", "2"),
             ("2026-06-01T00:00:00Z", "5"),
@@ -452,5 +447,31 @@ mod tests {
             Vec::new(),
         );
         assert!(overlap.is_err());
+    }
+
+    #[test]
+    fn merge_overrides_preserves_bundled_reviewed_date_and_staleness_diagnostics() {
+        let base = PriceTable::new(vec![row("2026-01-01T00:00:00Z", None, None, "2")]).unwrap();
+        let merged = base
+            .merge_overrides(
+                vec![row("2027-05-01T00:00:00Z", None, None, "5")],
+                vec![PriceTableOverride {
+                    version: "custom-2027".to_owned(),
+                    sha256: "b".repeat(64),
+                    reviewed: Some("2027-06-01".to_owned()),
+                }],
+            )
+            .unwrap();
+        assert_eq!(merged.reviewed(), base.reviewed());
+        assert_eq!(merged.overrides()[0].reviewed.as_deref(), Some("2027-06-01"));
+        let future_request: jiff::civil::Date = "2027-06-01".parse().unwrap();
+        assert!(
+            base.is_stale(Some(future_request)),
+            "bundled table must be stale >90 days past its review date"
+        );
+        assert!(
+            merged.is_stale(Some(future_request)),
+            "newer override review date must not silence bundled table staleness"
+        );
     }
 }
