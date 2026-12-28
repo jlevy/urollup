@@ -144,8 +144,9 @@ Options:
       --current                    Select the session running this command from an exact agent environment signal
       --progress <PROGRESS>        Show interactive stderr progress: auto, always or never [default: auto] [possible values: auto, always, never]
       --session <SELECTOR>         Select a native ID, analytical thr- ID, or transcript path; repeatable
-      --all                        Select every discovered session
       --no-progress                Disable the interactive progress indicator (equivalent to --progress never)
+      --sessions-from <PATH>       Read session selectors from a file (`-` for stdin), one per line (`#` comments and blank lines ignored); optional tab-delimited `<selector>\t<since>[\t<until>]` time bounds; repeatable
+      --all                        Select every discovered session
       --scope <SCOPE>              Include only selected threads or also their spawned subagent descendants [possible values: self, descendants]
       --format <FORMAT>            Output format: table, text, markdown (md), json, jsonl or yaml [default: table] [possible values: table, text, markdown, json, jsonl, yaml]
       --bar-size <N>               Width of proportional share bars in human output (default: 10 for text, 0 for table; 0 hides bars)
@@ -160,7 +161,8 @@ Options:
       --until <DATE_OR_INSTANT>    Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
       --group-by <DIMENSION>       One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: agent, project, account, model, effort]
       --source <PATH>              Add a source root or JSONL artifact; repeatable
-      --no-default-sources         Read only paths named by --source
+      --sources-from <PATH>        Read source paths from a file (`-` for stdin), one per line (`#` comments and blank lines ignored); repeatable
+      --no-default-sources         Read only paths named by --source (and --sources-from), ignoring default roots and `UROLLUP_EXTRA_SOURCES`
       --max-ram <SIZE>             Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
       --max-rows <N>               Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
       --no-cache                   Disable reading and writing the local SQLite discovery metadata cache

@@ -479,6 +479,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./sessions/2026/09/02/rollout-2026-09-02T11-00-00-019f0000-0000-7000-8000-000200000001.jsonl",
+      "source_paths": [
+        "./sessions/2026/09/02/rollout-2026-09-02T11-00-00-019f0000-0000-7000-8000-000200000001.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -592,6 +596,10 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./sessions/2026/09/02/rollout-2026-09-02T11-00-00-019f0000-0000-7000-8000-000200000001.jsonl",
+      "source_paths": [
+        "./sessions/2026/09/02/rollout-2026-09-02T11-00-00-019f0000-0000-7000-8000-000200000001.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,

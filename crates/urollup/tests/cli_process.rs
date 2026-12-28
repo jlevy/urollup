@@ -336,7 +336,7 @@ fn gzip_and_zstd_logs_report_exactly_like_plain_logs() {
                     let normalize_paths = |raw: &[u8], root: &std::path::Path, ext: &str| {
                         let mut doc: serde_json::Value =
                             serde_json::from_slice(raw).expect("sessions json");
-                        let root_str = root.to_string_lossy();
+                        let root_str = root.to_string_lossy().replace('\\', "/");
                         for row in doc["rows"].as_array_mut().expect("rows") {
                             if let Some(sp) = row.get_mut("source_path")
                                 && let Some(s) = sp.as_str()
@@ -5116,8 +5116,14 @@ fn sessions_exposes_source_paths_parent_lineage_and_opt_in_with_meta_across_all_
     // Verify source_path, source_paths (including multi-file Codex), parent_thread, parent_session.
     let claude_parent = find_sess("cl-parent");
     let claude_child = find_sess("cl-parent/sub1");
-    assert_eq!(claude_parent["source_path"].as_str(), Some(cl_parent_path.to_str().unwrap()));
-    assert_eq!(claude_child["source_path"].as_str(), Some(cl_child_path.to_str().unwrap()));
+    assert_eq!(
+        claude_parent["source_path"].as_str(),
+        Some(cl_parent_path.to_string_lossy().replace('\\', "/").as_str())
+    );
+    assert_eq!(
+        claude_child["source_path"].as_str(),
+        Some(cl_child_path.to_string_lossy().replace('\\', "/").as_str())
+    );
     assert_eq!(claude_child["parent_thread"], claude_parent["thread"]);
     assert_eq!(claude_child["parent_session"].as_str(), Some("cl-parent"));
     assert!(claude_parent.get("parent_thread").is_none());

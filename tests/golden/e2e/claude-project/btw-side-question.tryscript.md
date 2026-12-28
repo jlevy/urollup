@@ -481,6 +481,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-000400000001.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-000400000001.jsonl"
+      ],
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -522,6 +526,12 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-000400000001/subagents/agent-aaside_question-0000000000040001.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-000400000001/subagents/agent-aaside_question-0000000000040001.jsonl"
+      ],
+      "parent_thread": "thr-v1-50ahyfdthb1cyyaa81sg3q9st6",
+      "parent_session": "00000000-0000-4000-8000-000400000001",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -636,6 +646,10 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-000400000001.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-000400000001.jsonl"
+      ],
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -677,6 +691,12 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-000400000001/subagents/agent-aaside_question-0000000000040001.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-000400000001/subagents/agent-aaside_question-0000000000040001.jsonl"
+      ],
+      "parent_thread": "thr-v1-50ahyfdthb1cyyaa81sg3q9st6",
+      "parent_session": "00000000-0000-4000-8000-000400000001",
       "requests": {
         "owned": 1,
         "ambiguous": 0,

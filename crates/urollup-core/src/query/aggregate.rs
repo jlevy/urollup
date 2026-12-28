@@ -1032,7 +1032,7 @@ fn build_session_rows(
                 session
                     .source_paths
                     .iter()
-                    .map(|path| path.to_string_lossy().into_owned())
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
                     .collect()
             })
             .unwrap_or_default();

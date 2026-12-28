@@ -534,6 +534,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./sessions/2026/09/11/rollout-2026-09-11T13-00-00-019f0000-0000-7000-8000-001300000001.jsonl",
+      "source_paths": [
+        "./sessions/2026/09/11/rollout-2026-09-11T13-00-00-019f0000-0000-7000-8000-001300000001.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -575,6 +579,12 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "codex-auto-review",
+      "source_path": "./sessions/2026/09/11/rollout-2026-09-11T13-00-25-019f0000-0000-7000-8000-001300000002.jsonl",
+      "source_paths": [
+        "./sessions/2026/09/11/rollout-2026-09-11T13-00-25-019f0000-0000-7000-8000-001300000002.jsonl"
+      ],
+      "parent_thread": "thr-v1-7b011gqs6atykhhpg55am3tbrt",
+      "parent_session": "019f0000-0000-7000-8000-001300000001",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -689,6 +699,10 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./sessions/2026/09/11/rollout-2026-09-11T13-00-00-019f0000-0000-7000-8000-001300000001.jsonl",
+      "source_paths": [
+        "./sessions/2026/09/11/rollout-2026-09-11T13-00-00-019f0000-0000-7000-8000-001300000001.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -730,6 +744,12 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "codex-auto-review",
+      "source_path": "./sessions/2026/09/11/rollout-2026-09-11T13-00-25-019f0000-0000-7000-8000-001300000002.jsonl",
+      "source_paths": [
+        "./sessions/2026/09/11/rollout-2026-09-11T13-00-25-019f0000-0000-7000-8000-001300000002.jsonl"
+      ],
+      "parent_thread": "thr-v1-7b011gqs6atykhhpg55am3tbrt",
+      "parent_session": "019f0000-0000-7000-8000-001300000001",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
