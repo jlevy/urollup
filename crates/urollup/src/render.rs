@@ -1370,6 +1370,9 @@ fn write_query(output: &mut String, query: &urollup_core::query::QueryMetadata) 
     if !query.projects.is_empty() {
         let _ = write!(output, "  Projects {}", query.projects.join(","));
     }
+    if !query.exclude_projects.is_empty() {
+        let _ = write!(output, "  Exclude projects {}", query.exclude_projects.join(","));
+    }
     if let Some(since) = &query.since {
         let _ = write!(output, "  Since {since}");
     }
@@ -1384,6 +1387,7 @@ fn write_empty_hint(output: &mut String, query: &urollup_core::query::QueryMetad
         || query.until.is_some()
         || !query.agents.is_empty()
         || !query.projects.is_empty()
+        || !query.exclude_projects.is_empty()
     {
         let _ =
             writeln!(output, "No matching sessions or requests found for the requested filter.");
@@ -2455,6 +2459,9 @@ fn write_markdown_query_header(
     }
     if !query.projects.is_empty() {
         let _ = write!(output, " · **Projects:** `{}`", query.projects.join(","));
+    }
+    if !query.exclude_projects.is_empty() {
+        let _ = write!(output, " · **Exclude projects:** `{}`", query.exclude_projects.join(","));
     }
     if let Some(since) = &query.since {
         let _ = write!(output, " · **Since:** `{since}`");
@@ -4240,5 +4247,19 @@ mod tests {
         let mut md = String::new();
         super::write_markdown_query_header(&mut md, "# urollup report", &query);
         assert!(md.contains("· **Agents:** `codex` · **Projects:** `fdu,squares`"), "{md}");
+
+        let excl_query = QueryMetadata::new("report", "all", Scope::SelfOnly, &utc)
+            .with_exclude_projects(vec!["tmp-*".to_owned(), "unknown".to_owned()]);
+        let mut excl_human = String::new();
+        super::write_query(&mut excl_human, &excl_query);
+        super::write_empty_hint(&mut excl_human, &excl_query);
+        assert!(excl_human.contains("Exclude projects tmp-*,unknown"), "{excl_human}");
+        assert!(
+            excl_human.contains("No matching sessions or requests found for the requested filter."),
+            "{excl_human}"
+        );
+        let mut excl_md = String::new();
+        super::write_markdown_query_header(&mut excl_md, "# urollup report", &excl_query);
+        assert!(excl_md.contains("· **Exclude projects:** `tmp-*,unknown`"), "{excl_md}");
     }
 }

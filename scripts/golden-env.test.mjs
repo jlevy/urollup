@@ -14,7 +14,7 @@ import {
   snapshotTree,
 } from "./golden-env.mjs";
 
-const DIRS = { home: "/g/home", emptyRoot: "/g/empty-root", capture: "/g/capture" };
+const DIRS = { home: "/g/home", emptyRoot: "/g/empty-root", capture: "/g/capture", cache: "/g/cache" };
 
 // The environment `make check` really runs in: inside an agent, with real roots named.
 const AMBIENT = {
@@ -46,6 +46,7 @@ test("only the allowlist passes through, so no agent session, root or credential
     "PATH",
     "TMPDIR",
     "TZ",
+    "UROLLUP_CACHE_DIR",
     "UROLLUP_CAPTURE_DIR",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
@@ -56,6 +57,7 @@ test("only the allowlist passes through, so no agent session, root or credential
   assert.equal(env.HOME, "/g/home");
   assert.equal(env.XDG_CONFIG_HOME, path.join("/g/home", ".config"));
   assert.equal(env.UROLLUP_CAPTURE_DIR, "/g/capture");
+  assert.equal(env.UROLLUP_CACHE_DIR, "/g/cache");
   assert.equal(env.TZ, "UTC");
   assert.equal(env.LC_ALL, "C");
 });

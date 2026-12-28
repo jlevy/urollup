@@ -389,8 +389,9 @@ fn report_inner(
             value: metadata.timezone.clone(),
             detail: "timezone is required for sessions view".to_owned(),
         })?;
-        let omit_inactive_in_window =
-            all || (metadata.selection == "all" && !metadata.projects.is_empty());
+        let omit_inactive_in_window = all
+            || (metadata.selection == "all"
+                && (!metadata.projects.is_empty() || !metadata.exclude_projects.is_empty()));
         let (rows, _) = build_session_rows(
             sources,
             index,
@@ -854,8 +855,9 @@ pub fn sessions_with_pricing(
     let aggregate = aggregate_totals(sources, scope, filter)?;
     let selected_reqs: Vec<_> = selected_requests(sources, selected, all, filter).collect();
     let coverage = coverage_summary(sources, scope, &selected_reqs, &aggregate)?;
-    let omit_inactive_in_window =
-        all || (metadata.selection == "all" && !metadata.projects.is_empty());
+    let omit_inactive_in_window = all
+        || (metadata.selection == "all"
+            && (!metadata.projects.is_empty() || !metadata.exclude_projects.is_empty()));
     let (rows, pricing) = build_session_rows(
         sources,
         index,

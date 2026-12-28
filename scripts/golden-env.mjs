@@ -149,6 +149,8 @@ export function buildGoldenEnv({ baseEnv, platform, dirs, extra = {} }) {
     // Reserved by design §2.5 for the capture store (milestone 0.3), set now so a capture
     // can never land in a platform data directory the harness does not own.
     UROLLUP_CAPTURE_DIR: dirs.capture,
+    // Keep the local SQLite discovery cache outside the write-guarded golden HOME.
+    UROLLUP_CACHE_DIR: dirs.cache,
     GOLDEN_HOME: home,
     GOLDEN_EMPTY_ROOT: dirs.emptyRoot,
   });
@@ -177,6 +179,7 @@ export function createGoldenRoot({ parent = tmpdir() } = {}) {
     home: path.join(root, "home"),
     emptyRoot: path.join(root, "empty-root"),
     capture: path.join(root, "capture"),
+    cache: path.join(root, "cache"),
   };
   for (const file of CANARY_FILES) {
     const target = path.join(dirs.home, ...file.path.split("/"));
@@ -189,6 +192,7 @@ export function createGoldenRoot({ parent = tmpdir() } = {}) {
     mkdirSync(path.join(dirs.emptyRoot, sub), { recursive: true });
   }
   mkdirSync(dirs.capture);
+  mkdirSync(dirs.cache);
   return dirs;
 }
 

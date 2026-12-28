@@ -64,10 +64,31 @@ pub(super) struct LineHead<'a> {
     pub(super) cwd: Option<Cow<'a, str>>,
     /// The `sessionId` string, when it was asked for.
     pub(super) session: Option<Cow<'a, str>>,
+    /// The `agentId` string, when it was asked for.
+    pub(super) agent_id: Option<Cow<'a, str>>,
     /// Whether `message.usage.output_tokens` is an unsigned integer.
     message_usage: bool,
     /// Whether `data.message.message.usage.output_tokens` is an unsigned integer.
     nested_usage: bool,
+}
+
+/// Bitmask of optional string fields for [`LineHead::read_masked`] to capture.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct HeadWant(u8);
+
+impl HeadWant {
+    pub(super) const VERSION: Self = Self(1 << 0);
+    pub(super) const CWD: Self = Self(1 << 1);
+    pub(super) const SESSION: Self = Self(1 << 2);
+    pub(super) const AGENT: Self = Self(1 << 3);
+
+    pub(super) const fn with(self, flag: Self, enabled: bool) -> Self {
+        if enabled { Self(self.0 | flag.0) } else { self }
+    }
+
+    const fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
 }
 
 impl<'a> LineHead<'a> {
@@ -81,8 +102,17 @@ impl<'a> LineHead<'a> {
         want_cwd: bool,
         want_session: bool,
     ) -> Result<Self, serde_json::Error> {
+        let want = HeadWant::default()
+            .with(HeadWant::VERSION, want_version)
+            .with(HeadWant::CWD, want_cwd)
+            .with(HeadWant::SESSION, want_session);
+        Self::read_masked(bytes, want)
+    }
+
+    /// Reads the head of one line, capturing optional string fields selected by `want`.
+    pub(super) fn read_masked(bytes: &'a [u8], want: HeadWant) -> Result<Self, serde_json::Error> {
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-        let head = Head { want_version, want_cwd, want_session }.deserialize(&mut deserializer)?;
+        let head = Head { want }.deserialize(&mut deserializer)?;
         deserializer.end()?;
         Ok(head)
     }
@@ -153,6 +183,7 @@ enum Field {
     Version,
     Cwd,
     SessionId,
+    AgentId,
     Message,
     Data,
     Other,
@@ -182,6 +213,7 @@ impl Visitor<'_> for FieldName {
             "version" => Field::Version,
             "cwd" => Field::Cwd,
             "sessionId" => Field::SessionId,
+            "agentId" => Field::AgentId,
             "message" => Field::Message,
             "data" => Field::Data,
             _ => Field::Other,
@@ -191,9 +223,7 @@ impl Visitor<'_> for FieldName {
 
 /// Reads the head from a whole line; a line that is not an object has no fields.
 struct Head {
-    want_version: bool,
-    want_cwd: bool,
-    want_session: bool,
+    want: HeadWant,
 }
 
 impl<'de> DeserializeSeed<'de> for Head {
@@ -219,10 +249,17 @@ impl<'de> Visitor<'de> for Head {
             match field {
                 Field::Type => head.line_type = map.next_value_seed(TypeName)?,
                 Field::IsSidechain => head.sidechain = map.next_value_seed(IsTrue)?,
-                Field::Version if self.want_version => head.version = map.next_value_seed(Text)?,
-                Field::Cwd if self.want_cwd => head.cwd = map.next_value_seed(Text)?,
-                Field::SessionId if self.want_session => {
+                Field::Version if self.want.contains(HeadWant::VERSION) => {
+                    head.version = map.next_value_seed(Text)?;
+                }
+                Field::Cwd if self.want.contains(HeadWant::CWD) => {
+                    head.cwd = map.next_value_seed(Text)?;
+                }
+                Field::SessionId if self.want.contains(HeadWant::SESSION) => {
                     head.session = map.next_value_seed(Text)?;
+                }
+                Field::AgentId if self.want.contains(HeadWant::AGENT) => {
+                    head.agent_id = map.next_value_seed(Text)?;
                 }
                 Field::Message => {
                     head.message_usage = map.next_value_seed(UnsignedAt(MESSAGE_OUTPUT_TOKENS))?;
@@ -230,7 +267,7 @@ impl<'de> Visitor<'de> for Head {
                 Field::Data => {
                     head.nested_usage = map.next_value_seed(UnsignedAt(NESTED_OUTPUT_TOKENS))?;
                 }
-                Field::Version | Field::Cwd | Field::SessionId | Field::Other => {
+                Field::Version | Field::Cwd | Field::SessionId | Field::AgentId | Field::Other => {
                     map.next_value_seed(Skip)?;
                 }
             }
@@ -1493,6 +1530,7 @@ mod tests {
             version: owned("version"),
             cwd: owned("cwd"),
             session: owned("sessionId"),
+            agent_id: None,
             message_usage: unsigned(&value, &["message", "usage", "output_tokens"]).is_some(),
             nested_usage: value.pointer("/data/message").is_some_and(|nested| {
                 unsigned(nested, &["message", "usage", "output_tokens"]).is_some()

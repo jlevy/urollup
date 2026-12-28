@@ -253,3 +253,30 @@ fn a_name_that_is_not_utf_8_becomes_an_escaped_locator() {
     assert_ne!(escaped(b"a\xffb.jsonl"), escaped(b"a\xfeb.jsonl"), "no two names collide");
     assert_eq!(escaped(b"caf\xc3\xa9.jsonl"), "caf\u{e9}.jsonl", "valid UTF-8 is kept");
 }
+
+#[test]
+fn discovery_captures_primary_file_metadata_and_canonical_path() {
+    let root = TempDir::new().unwrap();
+    let plain = root.path().join("s.jsonl");
+    let zst = root.path().join("s.jsonl.zst");
+    fs::write(&plain, b"{\"hello\":1}\n").unwrap();
+    fs::write(&zst, b"short").unwrap();
+
+    let discovery = discover(&[root.path().to_owned()]);
+    assert_eq!(discovery.sources.len(), 1);
+    let source = &discovery.sources[0];
+    let meta = source.primary_meta.expect("primary_meta populated during walk");
+    assert_eq!(meta.len, 12);
+    assert_ne!(meta.mtime_ns, 0);
+    assert!(meta.mtime_timestamp().is_some());
+    #[cfg(unix)]
+    assert_ne!(meta.ino, 0);
+    assert_eq!(
+        source.canonical_primary_path().unwrap(),
+        fs::canonicalize(&plain).unwrap().as_path()
+    );
+
+    // Single-file root also populates primary_meta.
+    let single = discover(std::slice::from_ref(&plain));
+    assert_eq!(single.sources[0].primary_meta, Some(meta));
+}

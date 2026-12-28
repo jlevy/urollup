@@ -656,8 +656,8 @@ impl DeepSize for LogicalSource {
 
 impl DeepSize for DiscoveredSource {
     fn heap(&self) -> u64 {
-        let Self { root, locator, files } = self;
-        fields([root.heap(), locator.heap(), files.heap()])
+        let Self { root, locator, files, primary_meta: _, canonical_primary } = self;
+        fields([root.heap(), locator.heap(), files.heap(), canonical_primary.heap()])
     }
 }
 

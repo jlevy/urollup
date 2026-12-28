@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -21,10 +22,13 @@ use urollup_core::adapters::discovery::DiscoveryEnvironment;
 use urollup_core::adapters::{
     self, AdapterError, Decoding, Ingested, antigravity, claude_project, codex_rollout,
 };
+use urollup_core::cache::{self, CacheEntry, CachedSourceMeta, DiscoveryCache};
 use urollup_core::ledger::admission::{Hold, MemoryAdmission};
 use urollup_core::ledger::capacity::{
     ObservationCapacity, RamBudget, physical_memory_bytes, resolve_capacity,
 };
+use urollup_core::ledger::diagnostics::DiagnosticCode;
+use urollup_core::ledger::entities::Ownership;
 use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::progress::{Progress, ProgressPhase};
 use urollup_core::query::{
@@ -33,19 +37,26 @@ use urollup_core::query::{
 };
 use urollup_core::selection::{
     Agent, CurrentEnvironment, Scope, SelectionError, SelectionQuery, SessionIndex,
-    derive_agent_thread_id,
+    derive_agent_thread_id, project_matches_filter,
 };
 use urollup_core::sources::decode::strings_at;
+use urollup_core::sources::manifest::Representation;
 use urollup_core::sources::parallel;
-use urollup_core::sources::reader::{self, PeekLine, PeekLines, ReadOptions};
-use urollup_core::sources::roots::{self, DiscoveredSource, Discovery};
+use urollup_core::sources::reader::{self, LogicalSource, PeekLine, PeekLines, ReadOptions};
+use urollup_core::sources::roots::{self, DiscoveredSource, Discovery, SourceFileMeta};
 
 use crate::progress_line::{ProgressMode, ProgressPlan, TerminalFacts, should_draw};
 use crate::progress_ticker::{ProgressIo, Ticker};
 
 const STYLE_HEADING: AnsiStyle = AnsiColor::Cyan.on_default().bold();
 const STYLE_ERROR: AnsiStyle = AnsiColor::Red.on_default().bold();
+const STYLE_WARNING: AnsiStyle = AnsiColor::Yellow.on_default().bold();
 const MAX_CATALOG_HEADER_BYTES: u64 = ReadOptions::DEFAULT_MAX_RECORD_BYTES as u64;
+/// Safety margin applied when using an uncached file's `mtime` for `--since` pre-pruning.
+const MTIME_SAFETY_MARGIN_NS: i128 = 60 * 1_000_000_000;
+/// Bounded prefix peek window for uncached Claude files during `--since` pre-pruning.
+const CLAUDE_SINCE_PEEK_BYTES: u64 = 64 * 1024;
+const CLAUDE_SINCE_PEEK_LINES: usize = 32;
 /// The longest line a catalog or classification peek buffers: one record.
 const MAX_CATALOG_LINE: usize = ReadOptions::DEFAULT_MAX_RECORD_BYTES;
 /// The environment variable that sets how many threads decode sources.
@@ -253,9 +264,13 @@ struct SelectionArgs {
     #[arg(long = "agent", value_enum, value_delimiter = ',', value_name = "AGENT")]
     agents: Vec<AgentArg>,
 
-    /// Restrict selection to one or more projects (use `unknown` for unattributed threads); repeatable and comma-delimited
+    /// Restrict selection to one or more projects (supports `*` and `?` globs; use `unknown` for unattributed threads); repeatable and comma-delimited
     #[arg(long = "project", value_delimiter = ',', value_name = "PROJECT")]
     projects: Vec<String>,
+
+    /// Exclude one or more projects (supports `*` and `?` globs; use `unknown` for unattributed threads); repeatable and comma-delimited
+    #[arg(long = "exclude-project", value_delimiter = ',', value_name = "PROJECT")]
+    exclude_projects: Vec<String>,
 
     /// Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
     #[arg(long, value_name = "DATE_OR_INSTANT")]
@@ -282,7 +297,21 @@ struct SelectionArgs {
     max_rows: Option<u64>,
 
     #[command(flatten)]
+    cache: CacheArgs,
+
+    #[command(flatten)]
     pricing: PricingArgs,
+}
+
+#[derive(Clone, Debug, Default, Args)]
+struct CacheArgs {
+    /// Disable reading and writing the local SQLite discovery metadata cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Clear and rebuild the local SQLite discovery metadata cache
+    #[arg(long, conflicts_with = "no_cache")]
+    rebuild_cache: bool,
 }
 
 #[derive(Clone, Debug, Default, Args)]
@@ -331,9 +360,10 @@ struct ReportArgs {
 
     /// One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension
     // Help lists options by display order, then by long name. Clap numbers the flattened
-    // selection from 0, so 14 is `--source`'s slot: `--group-by` follows `--timezone`,
-    // `--agent`, `--project`, `--since`, and `--until` and precedes `--source`.
-    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 14)]
+    // selection from 0, so 15 is `--source`'s slot: `--group-by` follows `--timezone`,
+    // `--agent`, `--project`, `--exclude-project`, `--since`, and `--until` and precedes
+    // `--source`.
+    #[arg(long, value_enum, value_delimiter = ',', value_name = "DIMENSION", display_order = 15)]
     group_by: Vec<GroupByArg>,
 
     /// Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents)
@@ -649,6 +679,10 @@ where
     }
     match result {
         Ok(output) => {
+            for warning in &output.warnings {
+                let label = paint("warning:", STYLE_WARNING, stderr_color);
+                let _ = writeln!(stderr, "{label} {warning}");
+            }
             let write_exit = finish_stdout(
                 stdout.write_all(output.text.as_bytes()).and_then(|()| stdout.flush()),
                 stderr,
@@ -690,11 +724,17 @@ impl Corpus {
     fn discover(
         args: &SelectionArgs,
         query: &SelectionQuery,
+        window: TimeWindow,
         allowed_agents: &BTreeSet<Agent>,
         stats: &mut Stats,
         progress: Option<&Progress>,
-    ) -> Result<Self, Failure> {
-        let include = |agent: Agent| allowed_agents.is_empty() || allowed_agents.contains(&agent);
+    ) -> Result<(Self, Vec<String>), Failure> {
+        let current_only_agent =
+            if query.sessions.is_empty() { query.current.as_ref().map(|c| c.agent) } else { None };
+        let include = |agent: Agent| {
+            (allowed_agents.is_empty() || allowed_agents.contains(&agent))
+                && current_only_agent.is_none_or(|only| only == agent)
+        };
         let started = Instant::now();
         let workers = decoding_workers(std::env::var_os(JOBS_VARIABLE).as_deref())?;
         let capacity = ingest_capacity(
@@ -704,6 +744,21 @@ impl Corpus {
             physical_memory_bytes,
         )?;
         stats.workers = Some(workers);
+        // Open the local rebuildable SQLite discovery metadata cache unless `--no-cache`
+        // was requested; any filesystem or SQLite error degrades cleanly to uncached mode.
+        let mut cache_stats = (!args.cache.no_cache).then(CacheStats::default);
+        let mut discovery_cache = if args.cache.no_cache {
+            None
+        } else if let Some(path) = cache::default_cache_path()
+            && let Ok(cache) = DiscoveryCache::open(&path, args.cache.rebuild_cache)
+        {
+            Some(cache)
+        } else {
+            if let Some(cs) = &mut cache_stats {
+                cs.degraded = true;
+            }
+            None
+        };
         // One ledger for the invocation. Until process-wide admission is wired in, it
         // never refuses bytes and keeps the per-agent row ceiling. The peeks that classify
         // `--source` roots and catalog session families read on this thread under the
@@ -740,6 +795,7 @@ impl Corpus {
         if let Some(progress) = progress {
             progress.enter(ProgressPhase::Discovering);
         }
+        let mut warnings = Vec::new();
         for source in &args.sources {
             for explicit in classify_explicit_source(source, &admission)? {
                 match explicit {
@@ -751,6 +807,12 @@ impl Corpus {
                     }
                     ExplicitDialect::Antigravity(root) if include(Agent::Antigravity) => {
                         antigravity_roots.push(root);
+                    }
+                    ExplicitDialect::UsageFreeLegacy(path) => {
+                        warnings.push(format!(
+                            "source {} contains only usage-free or unrecognized files; continuing with no usage counted from it",
+                            path.display()
+                        ));
                     }
                     ExplicitDialect::Claude(_)
                     | ExplicitDialect::Codex(_)
@@ -769,21 +831,48 @@ impl Corpus {
             }
             discover_pos += 1;
         }
-        let mut claude_discovery = roots::discover_with_progress(&claude_roots, progress);
+        let fast_current = if query.sessions.is_empty() { query.current.as_ref() } else { None };
+        let mut claude_discovery = if !claude_roots.is_empty()
+            && let Some(current) = fast_current.filter(|c| c.agent == Agent::Claude)
+            && let Some(fast) =
+                try_fast_discover_claude(&claude_roots, &current.selector, &admission)
+        {
+            stats.discovery_fast_path = Some(Agent::Claude.token());
+            fast
+        } else {
+            roots::discover_with_progress(&claude_roots, progress)
+        };
         if !codex_roots.is_empty() {
             if let Some(progress) = progress {
                 progress.set_agent_scope(Agent::Codex, discover_pos, discover_count);
             }
             discover_pos += 1;
         }
-        let mut codex_discovery = roots::discover_with_progress(&codex_roots, progress);
+        let mut codex_discovery = if !codex_roots.is_empty()
+            && let Some(current) = fast_current.filter(|c| c.agent == Agent::Codex)
+            && let Some(fast) =
+                try_fast_discover_codex(&codex_roots, &current.selector, discovery_cache.as_ref())
+        {
+            stats.discovery_fast_path = Some(Agent::Codex.token());
+            fast
+        } else {
+            roots::discover_with_progress(&codex_roots, progress)
+        };
         if !antigravity_roots.is_empty()
             && let Some(progress) = progress
         {
             progress.set_agent_scope(Agent::Antigravity, discover_pos, discover_count);
         }
-        let mut antigravity_discovery =
-            antigravity::discover_roots_with_progress(&antigravity_roots, progress);
+        let mut antigravity_discovery = if !antigravity_roots.is_empty()
+            && let Some(current) = fast_current.filter(|c| c.agent == Agent::Antigravity)
+            && let Some(fast) =
+                try_fast_discover_antigravity(&antigravity_roots, &current.selector, query.scope)
+        {
+            stats.discovery_fast_path = Some(Agent::Antigravity.token());
+            fast
+        } else {
+            antigravity::discover_roots_with_progress(&antigravity_roots, progress)
+        };
         // Every worker slot, the coordinating one included, carries the decoders of the
         // compressed sources discovery found.
         let slot =
@@ -791,23 +880,80 @@ impl Corpus {
         admission
             .raise_hold(Hold::Coordinating, slot)
             .map_err(|error| Failure::adapter(&error.into()))?;
-        narrow_discoveries(
+
+        let claude_cached = load_cache_for_discovery(
+            discovery_cache.as_ref(),
+            Agent::Claude,
+            &claude_discovery,
+            cache_stats.as_mut(),
+        );
+        let codex_cached = load_cache_for_discovery(
+            discovery_cache.as_ref(),
+            Agent::Codex,
+            &codex_discovery,
+            cache_stats.as_mut(),
+        );
+        let ag_cached = load_cache_for_discovery(
+            discovery_cache.as_ref(),
+            Agent::Antigravity,
+            &antigravity_discovery,
+            cache_stats.as_mut(),
+        );
+
+        let mut header_upserts: Vec<CacheEntry> = Vec::new();
+        narrow_discoveries_with_cache(
             &mut claude_discovery,
             &mut codex_discovery,
             &mut antigravity_discovery,
             &antigravity_roots,
             query,
             &admission,
+            &claude_cached,
+            &codex_cached,
         )?;
-        if !query.projects.is_empty() && query.current.is_none() && query.sessions.is_empty() {
-            narrow_discoveries_by_project(
+        let has_project_filter = !query.projects.is_empty() || !query.exclude_projects.is_empty();
+        if has_project_filter && query.current.is_none() && query.sessions.is_empty() {
+            let before = codex_discovery.sources.len() + antigravity_discovery.sources.len();
+            narrow_discoveries_by_project_with_cache(
                 &mut claude_discovery,
                 &mut codex_discovery,
                 &mut antigravity_discovery,
                 &antigravity_roots,
                 &query.projects,
+                &query.exclude_projects,
                 &admission,
+                &codex_cached,
+                discovery_cache.is_some().then_some(&mut header_upserts),
             );
+            let after = codex_discovery.sources.len() + antigravity_discovery.sources.len();
+            if let Some(cs) = &mut cache_stats {
+                cs.pruned = cs.pruned.saturating_add(before.saturating_sub(after) as u64);
+            }
+        }
+        if let Some(since) = window.since
+            && query.current.is_none()
+            && query.sessions.is_empty()
+        {
+            let before = claude_discovery.sources.len()
+                + codex_discovery.sources.len()
+                + antigravity_discovery.sources.len();
+            narrow_discoveries_by_since(
+                &mut claude_discovery,
+                &mut codex_discovery,
+                &mut antigravity_discovery,
+                &antigravity_roots,
+                since.as_nanosecond(),
+                &admission,
+                &claude_cached,
+                &codex_cached,
+                &ag_cached,
+            );
+            let after = claude_discovery.sources.len()
+                + codex_discovery.sources.len()
+                + antigravity_discovery.sources.len();
+            if let Some(cs) = &mut cache_stats {
+                cs.pruned = cs.pruned.saturating_add(before.saturating_sub(after) as u64);
+            }
         }
         stats.phase("discovery", started);
         let total_sources = u64::try_from(
@@ -838,6 +984,17 @@ impl Corpus {
             + usize::from(antigravity_has_sources);
         let mut ingest_pos = 0_usize;
 
+        // Snapshot source fingerprints before each adapter consumes its Discovery so we can
+        // populate the SQLite cache from the decoded ledger without extra syscalls.
+        let record_cache = discovery_cache.is_some();
+        let codex_fps =
+            if record_cache { snapshot_fingerprints(&codex_discovery) } else { Vec::new() };
+        let claude_fps =
+            if record_cache { snapshot_fingerprints(&claude_discovery) } else { Vec::new() };
+        let ag_fps =
+            if record_cache { snapshot_fingerprints(&antigravity_discovery) } else { Vec::new() };
+        let mut full_upserts: Vec<CacheEntry> = Vec::new();
+
         // Codex is the larger corpus. Index and drop each dialect's discovery tables before
         // the next starts, so the peak is one ingest working set plus compact ledgers.
         let mut index = SessionIndex::default();
@@ -859,6 +1016,9 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("codex_ingest", started);
         stats.agent("codex", &codex);
+        if record_cache && !codex_fps.is_empty() {
+            extract_cache_entries(Agent::Codex, &codex, &codex_fps, &mut full_upserts);
+        }
         if codex_has_sources && let Some(progress) = progress {
             progress.enter(ProgressPhase::Indexing);
         }
@@ -883,6 +1043,9 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("claude_ingest", started);
         stats.agent("claude", &claude);
+        if record_cache && !claude_fps.is_empty() {
+            extract_cache_entries(Agent::Claude, &claude, &claude_fps, &mut full_upserts);
+        }
         if claude_has_sources && let Some(progress) = progress {
             progress.enter(ProgressPhase::Indexing);
         }
@@ -905,6 +1068,9 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("antigravity_ingest", started);
         stats.agent("antigravity", &antigravity);
+        if record_cache && !ag_fps.is_empty() {
+            extract_cache_entries(Agent::Antigravity, &antigravity, &ag_fps, &mut full_upserts);
+        }
         if antigravity_has_sources && let Some(progress) = progress {
             progress.enter(ProgressPhase::Indexing);
         }
@@ -913,7 +1079,27 @@ impl Corpus {
         antigravity.release_discovery();
         index_elapsed += started.elapsed();
 
-        let included_agents = if allowed_agents.is_empty() {
+        if let Some(cache) = discovery_cache.as_mut() {
+            let mut merged: BTreeMap<PathBuf, CacheEntry> = BTreeMap::new();
+            for entry in header_upserts {
+                merged.insert(entry.canonical_path.clone(), entry);
+            }
+            for entry in full_upserts {
+                merged.insert(entry.canonical_path.clone(), entry);
+            }
+            let batch: Vec<CacheEntry> = merged.into_values().collect();
+            if !batch.is_empty()
+                && cache.upsert_batch(&batch).is_err()
+                && let Some(cs) = &mut cache_stats
+            {
+                cs.degraded = true;
+            }
+        }
+        stats.cache = cache_stats;
+
+        let included_agents = if let Some(only) = current_only_agent {
+            BTreeSet::from([only])
+        } else if allowed_agents.is_empty() {
             BTreeSet::from([Agent::Claude, Agent::Codex, Agent::Antigravity])
         } else {
             allowed_agents.clone()
@@ -925,7 +1111,7 @@ impl Corpus {
             }
             progress.enter(ProgressPhase::Summarizing);
         }
-        Ok(Self { claude, codex, antigravity, included_agents, index })
+        Ok((Self { claude, codex, antigravity, included_agents, index }, warnings))
     }
 
     fn sources(&self) -> Vec<QuerySource<'_>> {
@@ -1022,11 +1208,21 @@ fn stats_requested(value: Option<&OsStr>) -> Result<bool, Failure> {
 ///
 /// Only phase names, wall times, the worker count and row counts are kept, never a path,
 /// ID or model name, so the lines can be shared from a private corpus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CacheStats {
+    hits: u64,
+    misses: u64,
+    pruned: u64,
+    degraded: bool,
+}
+
 #[derive(Debug, Default)]
 struct Stats {
     workers: Option<NonZeroUsize>,
     phases: Vec<(&'static str, Duration)>,
     agents: Vec<AgentStats>,
+    cache: Option<CacheStats>,
+    discovery_fast_path: Option<&'static str>,
 }
 
 /// Row counts from one agent's ingestion.
@@ -1072,6 +1268,19 @@ impl Stats {
         for (name, elapsed) in &self.phases {
             let _ = writeln!(lines, "stats: phase={name} seconds={:.3}", elapsed.as_secs_f64());
         }
+        if let Some(fast_path) = self.discovery_fast_path {
+            let _ = writeln!(lines, "stats: discovery_fast_path={fast_path}");
+        }
+        if let Some(cache) = self.cache {
+            let _ = writeln!(
+                lines,
+                "stats: cache hits={} misses={} pruned={} degraded={}",
+                cache.hits,
+                cache.misses,
+                cache.pruned,
+                u8::from(cache.degraded)
+            );
+        }
         for agent in &self.agents {
             let _ = writeln!(
                 lines,
@@ -1091,7 +1300,7 @@ impl Stats {
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum SourceFamily {
-    Claude(PathBuf),
+    Claude(String),
     Codex(String),
     Antigravity(String),
 }
@@ -1099,10 +1308,12 @@ enum SourceFamily {
 #[derive(Clone, Debug)]
 struct CatalogSource {
     agent: Agent,
-    /// The families whose selection keeps the source: its own and, for a Claude subagent
-    /// transcript whose lines name another session, that session's.
+    /// The families whose selection keeps the source: its own connected component across
+    /// all discovered roots and project directories.
     families: Vec<SourceFamily>,
-    native_selector: OsString,
+    /// Native selectors that resolve to this source (for Claude subagents, both bare
+    /// `<agent>` and qualified `<session>/<agent>`).
+    native_selectors: Vec<OsString>,
     analytical_selector: String,
     /// For a Claude subagent transcript, the native and analytical IDs of the session it
     /// belongs to, which select it too: a copy is then read with that session even when
@@ -1140,7 +1351,9 @@ impl<'a> CatalogIndex<'a> {
         let mut by_path: HashMap<&'a Path, Vec<&'a CatalogSource>> = HashMap::with_capacity(total);
 
         for source in claude.iter().chain(codex).chain(antigravity) {
-            by_native.entry(source.native_selector.as_os_str()).or_default().push(source);
+            for native in &source.native_selectors {
+                by_native.entry(native.as_os_str()).or_default().push(source);
+            }
             by_analytical.entry(source.analytical_selector.as_str()).or_default().push(source);
             if let Some((native, analytical)) = &source.session_selectors {
                 by_native.entry(native.as_os_str()).or_default().push(source);
@@ -1213,6 +1426,7 @@ impl<'a> CatalogIndex<'a> {
 /// unmatched `thr-` selector deliberately falls back to full ingestion. Family-level
 /// retention keeps the records needed to reconcile copies and determine the final
 /// descendant selection without reading unrelated runs.
+#[cfg(test)]
 fn narrow_discoveries(
     claude: &mut Discovery,
     codex: &mut Discovery,
@@ -1220,6 +1434,30 @@ fn narrow_discoveries(
     antigravity_roots: &[PathBuf],
     query: &SelectionQuery,
     admission: &MemoryAdmission,
+) -> Result<bool, Failure> {
+    let empty = HashMap::new();
+    narrow_discoveries_with_cache(
+        claude,
+        codex,
+        antigravity,
+        antigravity_roots,
+        query,
+        admission,
+        &empty,
+        &empty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn narrow_discoveries_with_cache(
+    claude: &mut Discovery,
+    codex: &mut Discovery,
+    antigravity: &mut Discovery,
+    antigravity_roots: &[PathBuf],
+    query: &SelectionQuery,
+    admission: &MemoryAdmission,
+    claude_cached: &HashMap<PathBuf, CachedSourceMeta>,
+    codex_cached: &HashMap<PathBuf, CachedSourceMeta>,
 ) -> Result<bool, Failure> {
     let mut selectors: Vec<(Option<Agent>, &OsStr)> = Vec::new();
     if let Some(current) = &query.current {
@@ -1237,16 +1475,15 @@ fn narrow_discoveries(
     let needs_antigravity =
         selectors.iter().any(|(agent, _)| agent.is_none_or(|agent| agent == Agent::Antigravity));
     let claude_catalog: Vec<_> = if needs_claude {
-        claude
-            .sources
-            .iter()
-            .map(|source| claude_catalog_source(source, admission))
-            .collect::<Result<_, _>>()?
+        claude_catalog_sources(claude, admission, claude_cached)?
     } else {
         Vec::new()
     };
-    let codex_catalog: Vec<_> =
-        if needs_codex { codex_catalog_sources(codex, admission)? } else { Vec::new() };
+    let codex_catalog: Vec<_> = if needs_codex {
+        codex_catalog_sources_with_cache(codex, admission, codex_cached)?
+    } else {
+        Vec::new()
+    };
     let antigravity_catalog: Vec<_> = if needs_antigravity {
         antigravity_catalog_sources(antigravity, antigravity_roots)?
     } else {
@@ -1280,28 +1517,63 @@ fn narrow_discoveries(
 }
 
 /// Sound pre-decode project narrowing for Codex and Antigravity: keeps every source family
-/// that might contain a thread matching `projects` (including any source whose header or
-/// metadata is unreadable, missing `cwd`, or ambiguous) and drops only families whose headers
-/// conclusively report non-matching projects.
+/// that might contain a thread matching `projects` / `exclude_projects` (including any
+/// source whose header or metadata is unreadable, missing `cwd`, or ambiguous) and drops
+/// only families whose headers conclusively report non-matching projects.
 ///
-/// Claude discoveries are intentionally **not** pre-decode dropped: Claude reconciliation
-/// performs corpus-wide `uuid`/`message.id` ownership deduplication (`Owners::new`),
-/// cross-session `.meta.json` `toolUseId` spawn linkage, nested `progress`
+/// Claude discoveries are intentionally **not** pre-decode dropped for `--project`: Claude
+/// reconciliation performs corpus-wide `uuid`/`message.id` ownership deduplication
+/// (`Owners::new`), cross-session `.meta.json` `toolUseId` spawn linkage, nested `progress`
 /// `data.message.cwd` attribution, and multi-session continued subagent files. Leaving Claude
 /// intact for full ingestion and filtering in post-index [`SessionIndex::select`] guarantees
 /// exact `narrowed == unnarrowed` equivalence with zero risk of silent drops, overcounts, or
 /// spurious diagnostics.
+#[cfg(test)]
 fn narrow_discoveries_by_project(
-    _claude: &mut Discovery,
+    claude: &mut Discovery,
     codex: &mut Discovery,
     antigravity: &mut Discovery,
     antigravity_roots: &[PathBuf],
     projects: &BTreeSet<String>,
     admission: &MemoryAdmission,
 ) {
-    let wants_unknown = projects.contains("unknown");
-    narrow_codex_by_project(codex, projects, wants_unknown, admission);
-    narrow_antigravity_by_project(antigravity, antigravity_roots, projects, wants_unknown);
+    let empty_excl = BTreeSet::new();
+    let empty_cache = HashMap::new();
+    narrow_discoveries_by_project_with_cache(
+        claude,
+        codex,
+        antigravity,
+        antigravity_roots,
+        projects,
+        &empty_excl,
+        admission,
+        &empty_cache,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn narrow_discoveries_by_project_with_cache(
+    _claude: &mut Discovery,
+    codex: &mut Discovery,
+    antigravity: &mut Discovery,
+    antigravity_roots: &[PathBuf],
+    projects: &BTreeSet<String>,
+    exclude_projects: &BTreeSet<String>,
+    admission: &MemoryAdmission,
+    codex_cached: &HashMap<PathBuf, CachedSourceMeta>,
+    header_upserts: Option<&mut Vec<CacheEntry>>,
+) {
+    narrow_codex_by_project_with_cache(
+        codex,
+        projects,
+        exclude_projects,
+        admission,
+        MAX_CATALOG_HEADER_BYTES.saturating_add(1),
+        codex_cached,
+        header_upserts,
+    );
+    narrow_antigravity_by_project(antigravity, antigravity_roots, projects, exclude_projects);
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1315,10 +1587,10 @@ enum PeekedProject {
 }
 
 impl PeekedProject {
-    fn may_match(&self, projects: &BTreeSet<String>, wants_unknown: bool) -> bool {
+    fn may_match(&self, projects: &BTreeSet<String>, exclude_projects: &BTreeSet<String>) -> bool {
         match self {
-            Self::Named(name) => projects.contains(name),
-            Self::Missing => wants_unknown,
+            Self::Named(name) => project_matches_filter(name, projects, exclude_projects),
+            Self::Missing => project_matches_filter("unknown", projects, exclude_projects),
             Self::Unknown => true,
         }
     }
@@ -1351,7 +1623,7 @@ fn narrow_antigravity_by_project(
     discovery: &mut Discovery,
     app_data_roots: &[PathBuf],
     projects: &BTreeSet<String>,
-    wants_unknown: bool,
+    exclude_projects: &BTreeSet<String>,
 ) {
     if discovery.sources.is_empty() {
         return;
@@ -1368,10 +1640,9 @@ fn narrow_antigravity_by_project(
     for source in &discovery.sources {
         let conv_id = antigravity::conversation_id_for_source(source);
         adjacency.entry(conv_id.clone()).or_default();
-        let matches = match summary.projects.get(&conv_id).and_then(Option::as_deref) {
-            Some(project) => projects.contains(project),
-            None => wants_unknown,
-        };
+        let project =
+            summary.projects.get(&conv_id).and_then(Option::as_deref).unwrap_or("unknown");
+        let matches = project_matches_filter(project, projects, exclude_projects);
         source_convs.push((conv_id, matches));
     }
     let component_by_conv = connected_components(&adjacency);
@@ -1394,27 +1665,55 @@ fn narrow_antigravity_by_project(
         .collect();
 }
 
+#[cfg(test)]
 fn narrow_codex_by_project(
     discovery: &mut Discovery,
     projects: &BTreeSet<String>,
-    wants_unknown: bool,
+    _wants_unknown: bool,
     admission: &MemoryAdmission,
 ) {
-    narrow_codex_by_project_with_window(
+    let empty_excl = BTreeSet::new();
+    let empty_cache = HashMap::new();
+    narrow_codex_by_project_with_cache(
         discovery,
         projects,
-        wants_unknown,
+        &empty_excl,
         admission,
         MAX_CATALOG_HEADER_BYTES.saturating_add(1),
+        &empty_cache,
+        None,
     );
 }
 
+#[cfg(test)]
 fn narrow_codex_by_project_with_window(
     discovery: &mut Discovery,
     projects: &BTreeSet<String>,
-    wants_unknown: bool,
+    _wants_unknown: bool,
     admission: &MemoryAdmission,
     window: u64,
+) {
+    let empty_excl = BTreeSet::new();
+    let empty_cache = HashMap::new();
+    narrow_codex_by_project_with_cache(
+        discovery,
+        projects,
+        &empty_excl,
+        admission,
+        window,
+        &empty_cache,
+        None,
+    );
+}
+
+fn narrow_codex_by_project_with_cache(
+    discovery: &mut Discovery,
+    projects: &BTreeSet<String>,
+    exclude_projects: &BTreeSet<String>,
+    admission: &MemoryAdmission,
+    window: u64,
+    codex_cached: &HashMap<PathBuf, CachedSourceMeta>,
+    mut header_upserts: Option<&mut Vec<CacheEntry>>,
 ) {
     if discovery.sources.is_empty() {
         return;
@@ -1424,7 +1723,48 @@ fn narrow_codex_by_project_with_window(
     for source in &discovery.sources {
         let thread = codex_thread_from_locator(&source.locator);
         adjacency.entry(thread.clone()).or_default();
-        let (links, peeked) = read_codex_project_header(source, &thread, admission, window);
+        let (links, peeked) = if let Some(cached) =
+            source.canonical_primary_path().and_then(|p| codex_cached.get(p))
+            && !cached.may_have_external_copies
+            && let Some(project) = &cached.project
+        {
+            let peeked = match project {
+                Some(name) => PeekedProject::Named(name.clone()),
+                None => PeekedProject::Missing,
+            };
+            (cached.linked_threads.iter().cloned().collect::<BTreeSet<_>>(), peeked)
+        } else {
+            let (links, peeked) = read_codex_project_header(source, &thread, admission, window);
+            if peeked != PeekedProject::Unknown
+                && let Some(upserts) = header_upserts.as_deref_mut()
+                && let (Some(canonical), Some(file_meta)) =
+                    (source.canonical_primary_path(), source.primary_meta)
+            {
+                let project = match &peeked {
+                    PeekedProject::Named(name) => Some(Some(name.clone())),
+                    PeekedProject::Missing => Some(None),
+                    PeekedProject::Unknown => None,
+                };
+                upserts.push(CacheEntry {
+                    canonical_path: canonical.to_owned(),
+                    file_meta,
+                    data: CachedSourceMeta {
+                        agent: Agent::Codex,
+                        thread_id: thread.clone(),
+                        native_session: None,
+                        parent_thread: None,
+                        linked_threads: links.iter().cloned().collect(),
+                        project,
+                        first_ts_ns: None,
+                        last_ts_ns: None,
+                        has_usage: false,
+                        may_have_external_copies: false,
+                        timestamps_complete: false,
+                    },
+                });
+            }
+            (links, peeked)
+        };
         if peeked == PeekedProject::Unknown {
             // An unreadable, oversized, malformed, or window-exhausted rollout may link to
             // a parent or fork origin in another project whose `session_meta` was not
@@ -1442,7 +1782,7 @@ fn narrow_codex_by_project_with_window(
 
     let mut matching_families: BTreeSet<String> = BTreeSet::new();
     for (thread, peeked) in &headers {
-        if peeked.may_match(projects, wants_unknown)
+        if peeked.may_match(projects, exclude_projects)
             && let Some(family) = component_by_thread.get(thread)
         {
             matching_families.insert(family.clone());
@@ -1453,7 +1793,7 @@ fn narrow_codex_by_project_with_window(
         .into_iter()
         .zip(headers)
         .filter_map(|(source, (thread, peeked))| {
-            let keep = peeked.may_match(projects, wants_unknown)
+            let keep = peeked.may_match(projects, exclude_projects)
                 || component_by_thread
                     .get(&thread)
                     .is_some_and(|family| matching_families.contains(family));
@@ -1566,80 +1906,170 @@ fn retain_catalog_families(
         .collect();
 }
 
-fn claude_catalog_source(
-    source: &DiscoveredSource,
+fn claude_catalog_sources(
+    discovery: &Discovery,
     admission: &MemoryAdmission,
-) -> Result<CatalogSource, Failure> {
-    let locator = PathBuf::from(&source.locator);
-    let components: Vec<_> = locator.components().collect();
-    let subagents =
-        components.iter().position(|component| component.as_os_str() == OsStr::new("subagents"));
-    let mut unread = false;
-    let (families, native_selector, identity_native, session) = match subagents {
-        Some(index) if index > 0 => {
-            let family = components[..index].iter().fold(PathBuf::new(), |mut path, component| {
-                path.push(component.as_os_str());
-                path
-            });
-            let native = locator.file_stem().map_or_else(OsString::new, |stem| {
-                let stem = stem.to_string_lossy();
-                OsString::from(stem.strip_prefix("agent-").unwrap_or(&stem))
-            });
-            let located = components[index.saturating_sub(1)].as_os_str().to_string_lossy();
-            // A subagent transcript is the subagent of the first session its lines name
-            // (design §3.4), so a copy under another session's directory joins that
-            // session's family as well as its own directory's.
-            let mut families = vec![family.clone()];
-            let session = match read_claude_named_session(source, admission) {
-                NamedSession::Named(named) => {
-                    if named != located {
-                        families.push(family.with_file_name(&named));
+    cached: &HashMap<PathBuf, CachedSourceMeta>,
+) -> Result<Vec<CatalogSource>, Failure> {
+    struct Entry<'a> {
+        source: &'a DiscoveredSource,
+        located_session: String,
+        native_selectors: Vec<OsString>,
+        identity_native: String,
+        session: Option<String>,
+        unread: bool,
+    }
+
+    let mut entries = Vec::with_capacity(discovery.sources.len());
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for source in &discovery.sources {
+        let cached_entry = source
+            .canonical_primary_path()
+            .and_then(|p| cached.get(p))
+            .filter(|entry| !entry.may_have_external_copies);
+        let (mut located_session, mut agent_opt) = claude_project::source_location_ids(source);
+        // Recognize standalone single-file subagent logs passed directly via `--source`
+        // even when copied outside `<session>/subagents/` (`uro-hcgb`).
+        if agent_opt.is_none() && source.root.is_file() {
+            if let Some(entry) = cached_entry
+                && let Some((sess, ag)) = entry.thread_id.split_once('/')
+            {
+                sess.clone_into(&mut located_session);
+                agent_opt = Some(ag.to_owned());
+            } else if let Some((sess, agent_id)) =
+                read_claude_standalone_subagent(source, admission)
+            {
+                let fallback = located_session
+                    .strip_prefix("agent-")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(ag) = agent_id.or(fallback) {
+                    located_session = sess;
+                    agent_opt = Some(ag);
+                }
+            }
+        }
+
+        adjacency.entry(located_session.clone()).or_default();
+        if let Some(entry) = cached_entry {
+            for linked in &entry.linked_threads {
+                if !linked.is_empty() && linked != &located_session {
+                    adjacency.entry(located_session.clone()).or_default().insert(linked.clone());
+                    adjacency.entry(linked.clone()).or_default().insert(located_session.clone());
+                }
+            }
+        }
+
+        let mut unread = false;
+        let (native_selectors, identity_native, session) = match agent_opt {
+            Some(agent) => {
+                // A subagent transcript is the subagent of the first session its lines name
+                // (design §3.4), so a copy under another session's directory joins that
+                // session's connected component across ALL project directories and roots (`uro-4v0g`).
+                let named_session = if let Some(entry) = cached_entry
+                    && let Some(named) = &entry.native_session
+                {
+                    NamedSession::Named(named.clone())
+                } else {
+                    read_claude_named_session(source, admission)
+                };
+                let session = match named_session {
+                    NamedSession::Named(named) => {
+                        if named != located_session {
+                            adjacency
+                                .entry(located_session.clone())
+                                .or_default()
+                                .insert(named.clone());
+                            adjacency
+                                .entry(named.clone())
+                                .or_default()
+                                .insert(located_session.clone());
+                        }
+                        named
                     }
-                    named
+                    NamedSession::None => located_session.clone(),
+                    NamedSession::Unknown => {
+                        unread = true;
+                        located_session.clone()
+                    }
+                };
+                let identity_native = format!("{session}/{agent}");
+                let mut native_selectors =
+                    vec![OsString::from(&agent), OsString::from(&identity_native)];
+                if located_session != session {
+                    native_selectors.push(OsString::from(format!("{located_session}/{agent}")));
                 }
-                NamedSession::None => located.into_owned(),
-                NamedSession::Unknown => {
-                    unread = true;
-                    located.into_owned()
-                }
-            };
-            let identity_native = format!("{session}/{}", native.to_string_lossy());
-            (families, native, identity_native, Some(session))
-        }
-        _ => {
-            let native = locator.file_stem().map_or_else(OsString::new, OsString::from);
-            (
-                vec![locator.with_extension("")],
-                native.clone(),
-                native.to_string_lossy().into_owned(),
-                None,
-            )
-        }
-    };
+                (native_selectors, identity_native, Some(session))
+            }
+            None => (vec![OsString::from(&located_session)], located_session.clone(), None),
+        };
+        entries.push(Entry {
+            source,
+            located_session,
+            native_selectors,
+            identity_native,
+            session,
+            unread,
+        });
+    }
+
+    let component_by_session = connected_components(&adjacency);
     let analytical_id = |native: &str| {
         derive_agent_thread_id(Agent::Claude, native)
             .map(|id| id.to_string())
             .map_err(|error| Failure::runtime(error.to_string()))
     };
-    let analytical_selector = analytical_id(&identity_native)?;
-    let session_selectors = match session {
-        Some(session) => {
-            let analytical = analytical_id(&session)?;
-            Some((OsString::from(session), analytical))
+
+    entries
+        .into_iter()
+        .map(|entry| {
+            let analytical_selector = analytical_id(&entry.identity_native)?;
+            let session_selectors = match entry.session {
+                Some(session) => {
+                    let analytical = analytical_id(&session)?;
+                    Some((OsString::from(session), analytical))
+                }
+                None => None,
+            };
+            let family = component_by_session
+                .get(&entry.located_session)
+                .cloned()
+                .unwrap_or(entry.located_session);
+            Ok(CatalogSource {
+                agent: Agent::Claude,
+                families: vec![SourceFamily::Claude(family)],
+                native_selectors: entry.native_selectors,
+                analytical_selector,
+                session_selectors,
+                paths: source_paths(entry.source),
+                unread: entry.unread,
+            })
+        })
+        .collect()
+}
+
+fn read_claude_standalone_subagent(
+    source: &DiscoveredSource,
+    admission: &MemoryAdmission,
+) -> Option<(String, Option<String>)> {
+    reader::peek(&source.files, admission, |lines| {
+        lines.set_window(CLAUDE_SINCE_PEEK_BYTES);
+        for _ in 0..CLAUDE_SINCE_PEEK_LINES {
+            match lines.next_line(MAX_CATALOG_LINE).ok()? {
+                PeekLine::Complete(line) => {
+                    if let Some(identity) = claude_project::line_sidechain_identity(line) {
+                        return Some(identity);
+                    }
+                    if claude_project::line_session(line).is_some() {
+                        // Normal main-session record appeared before any sidechain.
+                        return None;
+                    }
+                }
+                PeekLine::End | PeekLine::Pending(_) | PeekLine::Oversized => return None,
+            }
         }
-        None => None,
-    };
-    Ok(CatalogSource {
-        agent: Agent::Claude,
-        families: families
-            .into_iter()
-            .map(|family| SourceFamily::Claude(source.root.join(family)))
-            .collect(),
-        native_selector,
-        analytical_selector,
-        session_selectors,
-        paths: source_paths(source),
-        unread,
+        None
     })
 }
 
@@ -1688,16 +2118,23 @@ fn read_claude_named_session(
     .unwrap_or(NamedSession::None)
 }
 
-fn codex_catalog_sources(
+fn codex_catalog_sources_with_cache(
     discovery: &Discovery,
     admission: &MemoryAdmission,
+    cached: &HashMap<PathBuf, CachedSourceMeta>,
 ) -> Result<Vec<CatalogSource>, Failure> {
     let mut headers = Vec::with_capacity(discovery.sources.len());
     let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for source in &discovery.sources {
         let thread = codex_thread_from_locator(&source.locator);
         adjacency.entry(thread.clone()).or_default();
-        let links = read_codex_session_links(source, admission);
+        let links = if let Some(entry) = source.canonical_primary_path().and_then(|p| cached.get(p))
+            && !entry.may_have_external_copies
+        {
+            Some(entry.linked_threads.iter().cloned().collect::<BTreeSet<_>>())
+        } else {
+            read_codex_session_links(source, admission)
+        };
         for linked in links.iter().flatten() {
             adjacency.entry(thread.clone()).or_default().insert(linked.clone());
             adjacency.entry(linked.clone()).or_default().insert(thread.clone());
@@ -1718,7 +2155,7 @@ fn codex_catalog_sources(
                 families: vec![SourceFamily::Codex(
                     component_by_thread.get(&thread).cloned().unwrap_or_else(|| thread.clone()),
                 )],
-                native_selector: OsString::from(thread),
+                native_selectors: vec![OsString::from(thread)],
                 analytical_selector,
                 session_selectors: None,
                 paths: source_paths(source),
@@ -1758,7 +2195,7 @@ fn antigravity_catalog_sources(
                 families: vec![SourceFamily::Antigravity(
                     component_by_conv.get(&conv_id).cloned().unwrap_or_else(|| conv_id.clone()),
                 )],
-                native_selector: OsString::from(conv_id),
+                native_selectors: vec![OsString::from(conv_id)],
                 analytical_selector,
                 session_selectors: None,
                 paths: source_paths(source),
@@ -1766,6 +2203,943 @@ fn antigravity_catalog_sources(
             })
         })
         .collect()
+}
+
+/// Sound component-level `--since` pre-pruning (`uro-43ad`).
+///
+/// Prunes a connected component only when EVERY member in that component has verified
+/// metadata proving no usage at or after `since_ns` and no unverified cross-component copy
+/// or lineage edge.
+#[allow(clippy::too_many_arguments)]
+fn narrow_discoveries_by_since(
+    claude: &mut Discovery,
+    codex: &mut Discovery,
+    antigravity: &mut Discovery,
+    antigravity_roots: &[PathBuf],
+    since_ns: i128,
+    admission: &MemoryAdmission,
+    claude_cached: &HashMap<PathBuf, CachedSourceMeta>,
+    codex_cached: &HashMap<PathBuf, CachedSourceMeta>,
+    ag_cached: &HashMap<PathBuf, CachedSourceMeta>,
+) {
+    narrow_antigravity_by_since(antigravity, antigravity_roots, since_ns, ag_cached);
+    narrow_codex_by_since(codex, since_ns, admission, codex_cached);
+    narrow_claude_by_since(claude, since_ns, admission, claude_cached);
+}
+
+fn narrow_antigravity_by_since(
+    discovery: &mut Discovery,
+    app_data_roots: &[PathBuf],
+    since_ns: i128,
+    cached: &HashMap<PathBuf, CachedSourceMeta>,
+) {
+    if discovery.sources.is_empty() {
+        return;
+    }
+    let Some(summary) = antigravity::summary_project_index(app_data_roots, discovery) else {
+        return;
+    };
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (child, parent) in &summary.parent_links {
+        adjacency.entry(child.clone()).or_default().insert(parent.clone());
+        adjacency.entry(parent.clone()).or_default().insert(child.clone());
+    }
+    let mut items: Vec<(String, bool)> = Vec::with_capacity(discovery.sources.len());
+    let safe_mtime_cutoff = since_ns.saturating_sub(MTIME_SAFETY_MARGIN_NS);
+    for source in &discovery.sources {
+        let conv_id = antigravity::conversation_id_for_source(source);
+        adjacency.entry(conv_id.clone()).or_default();
+        let entry = source.canonical_primary_path().and_then(|p| cached.get(p));
+        if let Some(entry) = entry {
+            for linked in &entry.linked_threads {
+                if !linked.is_empty() && linked != &conv_id {
+                    adjacency.entry(conv_id.clone()).or_default().insert(linked.clone());
+                    adjacency.entry(linked.clone()).or_default().insert(conv_id.clone());
+                }
+            }
+        }
+        let pruneable = if let Some(entry) = entry
+            && entry.timestamps_complete
+        {
+            !entry.may_have_external_copies && entry.last_ts_ns.is_none_or(|last| last < since_ns)
+        } else {
+            source
+                .primary_meta
+                .map(|m| m.mtime_ns)
+                .filter(|&ns| ns != 0)
+                .is_some_and(|mtime| mtime < safe_mtime_cutoff)
+        };
+        items.push((conv_id, pruneable));
+    }
+    prune_by_component(discovery, &adjacency, items);
+}
+
+fn narrow_codex_by_since(
+    discovery: &mut Discovery,
+    since_ns: i128,
+    admission: &MemoryAdmission,
+    cached: &HashMap<PathBuf, CachedSourceMeta>,
+) {
+    if discovery.sources.is_empty() || cached.is_empty() {
+        return;
+    }
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut items: Vec<(String, bool)> = Vec::with_capacity(discovery.sources.len());
+    for source in &discovery.sources {
+        let thread = codex_thread_from_locator(&source.locator);
+        adjacency.entry(thread.clone()).or_default();
+        let entry = source.canonical_primary_path().and_then(|p| cached.get(p));
+        let links: Option<Vec<String>> = if let Some(entry) = entry {
+            Some(entry.linked_threads.clone())
+        } else {
+            read_codex_session_links(source, admission).map(|set| set.into_iter().collect())
+        };
+        let Some(links) = links else {
+            // Unreadable header: lineage is unknown, so bail out conservatively.
+            return;
+        };
+        for linked in links {
+            if !linked.is_empty() && linked != thread {
+                adjacency.entry(thread.clone()).or_default().insert(linked.clone());
+                adjacency.entry(linked).or_default().insert(thread.clone());
+            }
+        }
+        let pruneable = entry.is_some_and(|entry| {
+            entry.timestamps_complete
+                && !entry.may_have_external_copies
+                && match entry.last_ts_ns {
+                    Some(last) => last < since_ns,
+                    None => !entry.has_usage,
+                }
+        });
+        items.push((thread, pruneable));
+    }
+    prune_by_component(discovery, &adjacency, items);
+}
+
+fn narrow_claude_by_since(
+    discovery: &mut Discovery,
+    since_ns: i128,
+    admission: &MemoryAdmission,
+    cached: &HashMap<PathBuf, CachedSourceMeta>,
+) {
+    if discovery.sources.is_empty() || cached.is_empty() {
+        return;
+    }
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut items: Vec<(String, bool)> = Vec::with_capacity(discovery.sources.len());
+    for source in &discovery.sources {
+        let (located_session, _) = claude_project::source_location_ids(source);
+        adjacency.entry(located_session.clone()).or_default();
+        let entry = source.canonical_primary_path().and_then(|p| cached.get(p));
+        if let Some(entry) = entry
+            && entry.timestamps_complete
+        {
+            if let Some(native_sess) = &entry.native_session
+                && native_sess != &located_session
+            {
+                adjacency.entry(located_session.clone()).or_default().insert(native_sess.clone());
+                adjacency.entry(native_sess.clone()).or_default().insert(located_session.clone());
+            }
+            for linked in &entry.linked_threads {
+                if !linked.is_empty() && linked != &located_session {
+                    adjacency.entry(located_session.clone()).or_default().insert(linked.clone());
+                    adjacency.entry(linked.clone()).or_default().insert(located_session.clone());
+                }
+            }
+            let pruneable = !entry.may_have_external_copies
+                && match entry.last_ts_ns {
+                    Some(last) => last < since_ns,
+                    None => !entry.has_usage,
+                };
+            items.push((located_session, pruneable));
+        } else {
+            // For an uncached Claude file, peek its prefix for any referenced `sessionId`
+            // so a newly resumed/forked transcript pulls its original session into the
+            // same connected component. If unreadable/oversized, bail out conservatively.
+            let Some(referenced) = peek_claude_referenced_sessions(source, admission) else {
+                return;
+            };
+            for linked in referenced {
+                if !linked.is_empty() && linked != located_session {
+                    adjacency.entry(located_session.clone()).or_default().insert(linked.clone());
+                    adjacency.entry(linked).or_default().insert(located_session.clone());
+                }
+            }
+            items.push((located_session, false));
+        }
+    }
+    prune_by_component(discovery, &adjacency, items);
+}
+
+fn peek_claude_referenced_sessions(
+    source: &DiscoveredSource,
+    admission: &MemoryAdmission,
+) -> Option<BTreeSet<String>> {
+    reader::peek(&source.files, admission, |lines| {
+        lines.set_window(CLAUDE_SINCE_PEEK_BYTES);
+        let mut sessions = BTreeSet::new();
+        for _ in 0..CLAUDE_SINCE_PEEK_LINES {
+            match lines.next_line(MAX_CATALOG_LINE).ok()? {
+                PeekLine::Complete(line) => {
+                    if let Some(sess) = claude_project::line_session(line) {
+                        sessions.insert(sess);
+                    }
+                }
+                PeekLine::End | PeekLine::Pending(_) => break,
+                PeekLine::Oversized => return None,
+            }
+        }
+        Some(sessions)
+    })
+}
+
+/// Drops sources whose connected component consists exclusively of `pruneable == true` members.
+fn prune_by_component(
+    discovery: &mut Discovery,
+    adjacency: &BTreeMap<String, BTreeSet<String>>,
+    items: Vec<(String, bool)>,
+) {
+    let component_by_node = connected_components(adjacency);
+    let mut keep_components: BTreeSet<String> = BTreeSet::new();
+    for (node, pruneable) in &items {
+        if !*pruneable && let Some(family) = component_by_node.get(node) {
+            keep_components.insert(family.clone());
+        }
+    }
+    discovery.sources = std::mem::take(&mut discovery.sources)
+        .into_iter()
+        .zip(items)
+        .filter_map(|(source, (node, pruneable))| {
+            let keep = !pruneable
+                || component_by_node
+                    .get(&node)
+                    .is_some_and(|family| keep_components.contains(family));
+            keep.then_some(source)
+        })
+        .collect();
+}
+
+fn load_cache_for_discovery(
+    cache: Option<&DiscoveryCache>,
+    agent: Agent,
+    discovery: &Discovery,
+    cache_stats: Option<&mut CacheStats>,
+) -> HashMap<PathBuf, CachedSourceMeta> {
+    let Some(cache) = cache else {
+        return HashMap::new();
+    };
+    if discovery.sources.is_empty() {
+        return HashMap::new();
+    }
+    let keys: Vec<(&Path, SourceFileMeta)> = discovery
+        .sources
+        .iter()
+        .filter_map(|source| Some((source.canonical_primary_path()?, source.primary_meta?)))
+        .collect();
+    if keys.is_empty() {
+        return HashMap::new();
+    }
+    if let Ok(hits) = cache.get_many(agent, &keys) {
+        if let Some(cs) = cache_stats {
+            let hit_count = hits.len() as u64;
+            cs.hits = cs.hits.saturating_add(hit_count);
+            cs.misses = cs.misses.saturating_add((keys.len() as u64).saturating_sub(hit_count));
+        }
+        hits
+    } else {
+        if let Some(cs) = cache_stats {
+            cs.degraded = true;
+        }
+        HashMap::new()
+    }
+}
+
+struct SourceFingerprint {
+    primary_path: PathBuf,
+    canonical_path: PathBuf,
+    file_meta: SourceFileMeta,
+    locator: String,
+    is_single_file_root: bool,
+}
+
+fn snapshot_fingerprints(discovery: &Discovery) -> Vec<SourceFingerprint> {
+    discovery
+        .sources
+        .iter()
+        .filter_map(|source| {
+            let (primary_path, _) = source.files.primary()?;
+            let canonical_path = source.canonical_primary_path()?.to_owned();
+            let file_meta = source.primary_meta?;
+            Some(SourceFingerprint {
+                primary_path: primary_path.to_owned(),
+                canonical_path,
+                file_meta,
+                locator: source.locator.clone(),
+                is_single_file_root: source.root.is_file(),
+            })
+        })
+        .collect()
+}
+
+fn extract_cache_entries(
+    agent: Agent,
+    ingested: &Ingested,
+    fingerprints: &[SourceFingerprint],
+    out: &mut Vec<CacheEntry>,
+) {
+    if fingerprints.is_empty() {
+        return;
+    }
+    let fp_by_path: HashMap<&Path, &SourceFingerprint> =
+        fingerprints.iter().map(|fp| (fp.primary_path.as_path(), fp)).collect();
+
+    // Map each source slot in `source_table` to its fingerprint index.
+    let mut slot_to_fp: HashMap<u32, usize> = HashMap::new();
+    let mut fp_has_source_id: Vec<bool> = vec![false; fingerprints.len()];
+    let mut fp_to_snapshot_incomplete: Vec<bool> = vec![false; fingerprints.len()];
+    let fp_index_by_path: HashMap<&Path, usize> =
+        fingerprints.iter().enumerate().map(|(idx, fp)| (fp.primary_path.as_path(), idx)).collect();
+    for source in &ingested.sources {
+        let Some(&fp_idx) = fp_index_by_path.get(source.snapshot.file.path.as_path()) else {
+            continue;
+        };
+        let incomplete = !source.snapshot.failures.is_empty()
+            || !source.snapshot.changes.is_empty()
+            || source.snapshot.cutoff.pending_tail.is_some()
+            || source.snapshot.counters.malformed > 0;
+        if incomplete {
+            fp_to_snapshot_incomplete[fp_idx] = true;
+        }
+        if let Some(id) = &source.snapshot.source
+            && let Some(slot) = ingested.ledger.source_table.index_of(&id.id)
+        {
+            slot_to_fp.insert(slot, fp_idx);
+            fp_has_source_id[fp_idx] = true;
+        }
+    }
+
+    // Per-thread native IDs, session IDs, and projects.
+    let mut thread_native: HashMap<&urollup_core::ledger::identity::AnalyticalId, String> =
+        HashMap::with_capacity(ingested.threads.len());
+    let mut thread_session: HashMap<&urollup_core::ledger::identity::AnalyticalId, String> =
+        HashMap::with_capacity(ingested.threads.len());
+    let mut thread_project: HashMap<&urollup_core::ledger::identity::AnalyticalId, Option<String>> =
+        HashMap::with_capacity(ingested.threads.len());
+    let mut fp_threads: Vec<Vec<&urollup_core::ledger::identity::AnalyticalId>> =
+        vec![Vec::new(); fingerprints.len()];
+    let mut thread_to_fps: HashMap<&urollup_core::ledger::identity::AnalyticalId, Vec<usize>> =
+        HashMap::new();
+
+    for (id, thread) in &ingested.threads {
+        let (native, session) = match agent {
+            Agent::Claude => {
+                let sess = thread.native_key.get("session_id").cloned();
+                let nat = match (&sess, thread.native_key.get("agent_id")) {
+                    (Some(s), Some(a)) => Some(format!("{s}/{a}")),
+                    (Some(s), None) => Some(s.clone()),
+                    _ => None,
+                };
+                (nat, sess)
+            }
+            Agent::Codex => {
+                let t = thread.native_key.get("thread_id").cloned();
+                (t.clone(), t)
+            }
+            Agent::Antigravity => {
+                let c = thread.native_key.get("conversation_id").cloned();
+                (c.clone(), c)
+            }
+            Agent::Pi => (None, None),
+        };
+        if let Some(nat) = native {
+            thread_native.insert(id, nat);
+        }
+        if let Some(sess) = session {
+            thread_session.insert(id, sess);
+        }
+        thread_project.insert(id, thread.project.value().cloned());
+
+        let mut seen_fps = BTreeSet::new();
+        for ev in &thread.evidence {
+            if let Some(&fp_idx) = slot_to_fp.get(&ev.source)
+                && seen_fps.insert(fp_idx)
+            {
+                fp_threads[fp_idx].push(id);
+                thread_to_fps.entry(id).or_default().push(fp_idx);
+            }
+        }
+    }
+
+    // Per-fingerprint accumulated timestamps, usage, links, and safety flags.
+    let mut fp_first_ts: Vec<Option<i128>> = vec![None; fingerprints.len()];
+    let mut fp_last_ts: Vec<Option<i128>> = vec![None; fingerprints.len()];
+    let mut fp_has_usage: Vec<bool> = vec![false; fingerprints.len()];
+    let mut fp_links: Vec<BTreeSet<String>> = vec![BTreeSet::new(); fingerprints.len()];
+    let mut fp_parent: Vec<Option<String>> = vec![None; fingerprints.len()];
+    let mut fp_unsafe: Vec<bool> = fp_to_snapshot_incomplete;
+
+    // Link related threads across their owning files.
+    for rel in &ingested.relationships {
+        let from_key = thread_session.get(&rel.from).or_else(|| thread_native.get(&rel.from));
+        let to_key = thread_session.get(&rel.to).or_else(|| thread_native.get(&rel.to));
+        if let (Some(from_k), Some(to_k)) = (from_key, to_key)
+            && from_k != to_k
+        {
+            if let Some(fps) = thread_to_fps.get(&rel.from) {
+                for &fp_idx in fps {
+                    fp_links[fp_idx].insert(to_k.clone());
+                }
+            }
+            if let Some(fps) = thread_to_fps.get(&rel.to) {
+                for &fp_idx in fps {
+                    fp_links[fp_idx].insert(from_k.clone());
+                    if rel.kind.defines_descendants() && fp_parent[fp_idx].is_none() {
+                        fp_parent[fp_idx] = Some(from_k.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Accumulate request timestamps, usage flags, and cross-file shared-request links.
+    for request in ingested.ledger.requests.values() {
+        let mut cited_fps: BTreeSet<usize> = BTreeSet::new();
+        let records = match &request.records {
+            urollup_core::ledger::entities::RecordRefs::Empty => &[][..],
+            urollup_core::ledger::entities::RecordRefs::One(ev) => std::slice::from_ref(ev),
+            urollup_core::ledger::entities::RecordRefs::Many(evs) => evs,
+        };
+        for ev in records {
+            if let Some(&fp_idx) = slot_to_fp.get(&ev.source) {
+                cited_fps.insert(fp_idx);
+            }
+        }
+        if cited_fps.is_empty()
+            && let Ownership::Owned { thread } = &request.ownership
+            && let Some(fps) = thread_to_fps.get(thread)
+        {
+            cited_fps.extend(fps.iter().copied());
+        }
+        let first_ns = request.first_seen.map(|t| t.get().as_nanosecond());
+        let last_ns = request.last_seen.map(|t| t.get().as_nanosecond());
+        let has_usage = request.usage.is_some();
+        for &fp_idx in &cited_fps {
+            if let Some(ns) = first_ns {
+                fp_first_ts[fp_idx] = Some(fp_first_ts[fp_idx].map_or(ns, |cur| cur.min(ns)));
+            }
+            if let Some(ns) = last_ns {
+                fp_last_ts[fp_idx] = Some(fp_last_ts[fp_idx].map_or(ns, |cur| cur.max(ns)));
+            }
+            if has_usage {
+                fp_has_usage[fp_idx] = true;
+            }
+        }
+        // Any request observed across multiple source files links their sessions/threads so
+        // copy deduplication stays intact under `--since` pre-pruning.
+        if cited_fps.len() > 1 {
+            let mut shared_keys: BTreeSet<String> = BTreeSet::new();
+            for &fp_idx in &cited_fps {
+                for &tid in &fp_threads[fp_idx] {
+                    if let Some(k) = thread_session.get(tid).or_else(|| thread_native.get(tid)) {
+                        shared_keys.insert(k.clone());
+                    }
+                }
+            }
+            for &fp_idx in &cited_fps {
+                for k in &shared_keys {
+                    fp_links[fp_idx].insert(k.clone());
+                }
+            }
+        }
+    }
+
+    // Mark sources cited by copy/conflict/incomplete diagnostics conservatively.
+    for diag in &ingested.ledger.diagnostics {
+        let is_safety_diag = matches!(
+            diag.code,
+            DiagnosticCode::CopyWithoutOriginal
+                | DiagnosticCode::ClaudeNestedCopyWithoutOriginal
+                | DiagnosticCode::ConflictingSharedKey
+                | DiagnosticCode::IdentityKeyConflict
+                | DiagnosticCode::UnresolvedCandidate
+                | DiagnosticCode::SourceIncomplete
+                | DiagnosticCode::MalformedLine
+                | DiagnosticCode::PendingTail
+                | DiagnosticCode::CodexHistoryBoundaryUnverified
+        );
+        if !is_safety_diag {
+            continue;
+        }
+        for ev in &diag.evidence {
+            if let Some(&fp_idx) = slot_to_fp.get(&ev.source) {
+                fp_unsafe[fp_idx] = true;
+            }
+        }
+        if let Some(subject) = &diag.subject
+            && let Some(fps) = thread_to_fps.get(subject)
+        {
+            for &fp_idx in fps {
+                fp_unsafe[fp_idx] = true;
+            }
+        }
+    }
+
+    let _ = fp_by_path;
+    for (fp_idx, fp) in fingerprints.iter().enumerate() {
+        // Never cache sources that produced no readable snapshot identity (for example,
+        // damaged/truncated compressed files or vanished files): they must remain unread
+        // on future narrowed runs so ingest still reports them as `source-incomplete`.
+        if !fp_has_source_id[fp_idx] {
+            continue;
+        }
+        let (default_thread_id, default_session) = match agent {
+            Agent::Codex => {
+                let t = codex_thread_from_locator(&fp.locator);
+                (t.clone(), None)
+            }
+            Agent::Claude => {
+                let from_loc = if fp.is_single_file_root {
+                    let mut dummy = LogicalSource::default();
+                    dummy.insert(fp.primary_path.clone(), Representation::Plain);
+                    claude_project::source_location_ids(&DiscoveredSource {
+                        root: fp.primary_path.clone(),
+                        locator: fp.locator.clone(),
+                        files: dummy,
+                        primary_meta: None,
+                        canonical_primary: None,
+                    })
+                } else {
+                    claude_project::source_location_ids(&DiscoveredSource {
+                        root: PathBuf::new(),
+                        locator: fp.locator.clone(),
+                        files: LogicalSource::default(),
+                        primary_meta: None,
+                        canonical_primary: None,
+                    })
+                };
+                match from_loc {
+                    (sess, Some(ag)) => (format!("{sess}/{ag}"), Some(sess)),
+                    (sess, None) => (sess.clone(), Some(sess)),
+                }
+            }
+            Agent::Antigravity => {
+                let conv = antigravity::classify_transcript_path(&fp.primary_path)
+                    .map_or_else(|| fp.locator.clone(), |(c, _)| c);
+                (conv, None)
+            }
+            Agent::Pi => (fp.locator.clone(), None),
+        };
+
+        let primary_tid = fp_threads[fp_idx].first().copied();
+        let thread_id = primary_tid
+            .and_then(|tid| thread_native.get(tid).cloned())
+            .unwrap_or(default_thread_id);
+        let native_session =
+            primary_tid.and_then(|tid| thread_session.get(tid).cloned()).or(default_session);
+
+        // Conclusive project if every thread associated with this file agrees on one project.
+        let mut distinct_projects: BTreeSet<Option<String>> = BTreeSet::new();
+        for &tid in &fp_threads[fp_idx] {
+            if let Some(proj) = thread_project.get(tid) {
+                distinct_projects.insert(proj.clone());
+            }
+        }
+        let project =
+            if distinct_projects.len() == 1 { distinct_projects.into_iter().next() } else { None };
+
+        let mut links = std::mem::take(&mut fp_links[fp_idx]);
+        // Also link all distinct sessions mentioned inside this file (e.g. Claude resumes).
+        for &tid in &fp_threads[fp_idx] {
+            if let Some(sess) = thread_session.get(tid) {
+                links.insert(sess.clone());
+            }
+        }
+        links.remove(&thread_id);
+        if let Some(sess) = &native_session {
+            links.remove(sess);
+        }
+
+        out.push(CacheEntry {
+            canonical_path: fp.canonical_path.clone(),
+            file_meta: fp.file_meta,
+            data: CachedSourceMeta {
+                agent,
+                thread_id,
+                native_session,
+                parent_thread: fp_parent[fp_idx].clone(),
+                linked_threads: links.into_iter().collect(),
+                project,
+                first_ts_ns: fp_first_ts[fp_idx],
+                last_ts_ns: fp_last_ts[fp_idx],
+                has_usage: fp_has_usage[fp_idx],
+                may_have_external_copies: fp_unsafe[fp_idx],
+                timestamps_complete: true,
+            },
+        });
+    }
+}
+
+/// Validates that `selector` is a single safe path component (no slashes, `..`, or NUL),
+/// suitable for direct layout probing under `--current` (`uro-kxna`).
+fn safe_single_component(selector: &OsStr) -> Option<&str> {
+    let text = selector.to_str()?;
+    if text.is_empty()
+        || text == "."
+        || text == ".."
+        || text.starts_with("thr-")
+        || text.contains(['/', '\\', '\0'])
+    {
+        return None;
+    }
+    Some(text)
+}
+
+/// Fast direct probe for Antigravity `--current` (`uro-kxna`): probes
+/// `<brain>/<id>/.system_generated/logs/transcript*.jsonl*` directly (plus transitive
+/// descendants from `conversation_summaries.db` when `--scope descendants`), falling back
+/// to a full root walk if not found or if any metadata DB cannot be read.
+fn try_fast_discover_antigravity(
+    app_data_roots: &[PathBuf],
+    selector: &OsStr,
+    scope: Option<Scope>,
+) -> Option<Discovery> {
+    let conv_id = safe_single_component(selector)?;
+    let mut wanted_ids = BTreeSet::from([conv_id.to_owned()]);
+    if scope != Some(Scope::SelfOnly) {
+        let descendants = cache::antigravity_descendant_ids(app_data_roots, conv_id)?;
+        wanted_ids.extend(descendants);
+    }
+
+    let expanded = antigravity::transcript_roots(app_data_roots);
+    let mut discovery = Discovery::default();
+    let mut found_root_conv = false;
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for root in &expanded {
+        let canonical_root = match fs::canonicalize(root) {
+            Ok(c) => c,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                discovery.missing_roots.push(root.clone());
+                continue;
+            }
+            Err(_) => return None,
+        };
+        if canonical_root.is_file() {
+            return None;
+        }
+        for cid in &wanted_ids {
+            let logs_dir = root.join(cid).join(".system_generated").join("logs");
+            if !logs_dir.is_dir() {
+                continue;
+            }
+            let mut compact = LogicalSource::default();
+            let mut compact_meta: [Option<SourceFileMeta>; 3] = [None, None, None];
+            let mut compact_canon: [Option<PathBuf>; 3] = [None, None, None];
+            let mut full = LogicalSource::default();
+            let mut full_meta: [Option<SourceFileMeta>; 3] = [None, None, None];
+            let mut full_canon: [Option<PathBuf>; 3] = [None, None, None];
+            for (rep_idx, rep) in Representation::ALL.into_iter().enumerate() {
+                let c_path = logs_dir.join(format!("transcript{}", rep.suffix()));
+                if let Some((canon, meta)) = probe_regular_under_root(&c_path, &canonical_root)
+                    && seen_files.insert(canon.clone())
+                {
+                    compact_meta[rep_idx] = Some(meta);
+                    compact_canon[rep_idx] = (canon != c_path).then_some(canon);
+                    compact.insert(c_path, rep);
+                }
+                let f_path = logs_dir.join(format!("transcript_full{}", rep.suffix()));
+                if let Some((canon, meta)) = probe_regular_under_root(&f_path, &canonical_root)
+                    && seen_files.insert(canon.clone())
+                {
+                    full_meta[rep_idx] = Some(meta);
+                    full_canon[rep_idx] = (canon != f_path).then_some(canon);
+                    full.insert(f_path, rep);
+                }
+            }
+            let chosen = if compact.primary().is_some() {
+                let locator = format!("{cid}/.system_generated/logs/transcript.jsonl");
+                Some((locator, compact, compact_meta, compact_canon))
+            } else if full.primary().is_some() {
+                let locator = format!("{cid}/.system_generated/logs/transcript_full.jsonl");
+                Some((locator, full, full_meta, full_canon))
+            } else {
+                None
+            };
+            if let Some((locator, files, metas, canons)) = chosen {
+                if cid == conv_id {
+                    found_root_conv = true;
+                }
+                let slot = files.primary().map(|(_, rep)| match rep {
+                    Representation::Plain => 0,
+                    Representation::Zstd => 1,
+                    Representation::Gzip => 2,
+                });
+                discovery.sources.push(DiscoveredSource {
+                    root: root.clone(),
+                    locator,
+                    files,
+                    primary_meta: slot.and_then(|s| metas[s]),
+                    canonical_primary: slot.and_then(|s| canons[s].clone()),
+                });
+            }
+        }
+    }
+
+    if !found_root_conv {
+        return None;
+    }
+    discovery
+        .sources
+        .sort_by(|left, right| (&left.root, &left.locator).cmp(&(&right.root, &right.locator)));
+    Some(discovery)
+}
+
+/// Fast direct probe for Claude Code `--current` (`uro-kxna`): scans only top-level
+/// `<root>/*` project directories for `<id>.jsonl*` and `<id>/subagents/*.jsonl*`,
+/// falling back to a full root walk if not found or if any probed file names a foreign
+/// session (indicating a resumed/forked session whose original lives elsewhere).
+fn try_fast_discover_claude(
+    claude_roots: &[PathBuf],
+    selector: &OsStr,
+    admission: &MemoryAdmission,
+) -> Option<Discovery> {
+    let session_id = safe_single_component(selector)?;
+    let mut discovery = Discovery::default();
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut found_main = false;
+
+    for root in claude_roots {
+        let canonical_root = match fs::canonicalize(root) {
+            Ok(c) => c,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                discovery.missing_roots.push(root.clone());
+                continue;
+            }
+            Err(_) => return None,
+        };
+        if canonical_root.is_file() {
+            return None;
+        }
+        // Check both `<root>` directly (when `--source` names a single project dir) and
+        // each immediate child directory `<root>/<project>` (standard `~/.claude/projects`).
+        let mut candidate_dirs = vec![root.clone()];
+        let Ok(entries) = fs::read_dir(root) else { return None };
+        let mut child_dirs: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { return None };
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                child_dirs.push(path);
+            }
+        }
+        child_dirs.sort();
+        candidate_dirs.extend(child_dirs);
+
+        for dir in candidate_dirs {
+            let mut main_files = LogicalSource::default();
+            let mut main_meta: [Option<SourceFileMeta>; 3] = [None, None, None];
+            let mut main_canon: [Option<PathBuf>; 3] = [None, None, None];
+            for (rep_idx, rep) in Representation::ALL.into_iter().enumerate() {
+                let candidate = dir.join(format!("{session_id}{}", rep.suffix()));
+                if let Some((canon, meta)) = probe_regular_under_root(&candidate, &canonical_root)
+                    && seen_files.insert(canon.clone())
+                {
+                    main_meta[rep_idx] = Some(meta);
+                    main_canon[rep_idx] = (canon != candidate).then_some(canon);
+                    main_files.insert(candidate, rep);
+                }
+            }
+            if let Some((primary_path, rep)) = main_files.primary() {
+                let relative = primary_path.strip_prefix(root).ok()?;
+                let locator = roots::locator_for(relative);
+                let slot = match rep {
+                    Representation::Plain => 0,
+                    Representation::Zstd => 1,
+                    Representation::Gzip => 2,
+                };
+                found_main = true;
+                discovery.sources.push(DiscoveredSource {
+                    root: root.clone(),
+                    locator,
+                    files: main_files,
+                    primary_meta: main_meta[slot],
+                    canonical_primary: main_canon[slot].clone(),
+                });
+            }
+
+            let subagents_dir = dir.join(session_id).join("subagents");
+            if subagents_dir.is_dir() {
+                let sub_disc = roots::discover(std::slice::from_ref(&subagents_dir));
+                if !sub_disc.unreadable.is_empty() || !sub_disc.skipped_links.is_empty() {
+                    return None;
+                }
+                for sub_src in sub_disc.sources {
+                    let Some((primary_path, _)) = sub_src.files.primary() else { continue };
+                    let Ok(canon) = fs::canonicalize(primary_path) else { return None };
+                    if !canon.starts_with(&canonical_root) || !seen_files.insert(canon.clone()) {
+                        continue;
+                    }
+                    let relative = primary_path.strip_prefix(root).ok()?;
+                    discovery.sources.push(DiscoveredSource {
+                        root: root.clone(),
+                        locator: roots::locator_for(relative),
+                        files: sub_src.files,
+                        primary_meta: sub_src.primary_meta,
+                        canonical_primary: sub_src.canonical_primary,
+                    });
+                }
+            }
+        }
+    }
+
+    if !found_main {
+        return None;
+    }
+
+    // Verify no probed file references a foreign session (resumed/forked transcript or
+    // copied subagent); if any does, fall back to full walk so cross-session dedup is exact.
+    for source in &discovery.sources {
+        let referenced = peek_claude_referenced_sessions(source, admission)?;
+        if referenced.iter().any(|s| s != session_id) {
+            return None;
+        }
+    }
+    discovery
+        .sources
+        .sort_by(|left, right| (&left.root, &left.locator).cmp(&(&right.root, &right.locator)));
+    Some(discovery)
+}
+
+/// Fast cache-backed probe for Codex `--current` (`uro-kxna`): if the SQLite cache holds
+/// `selector` and its connected component under `codex_roots` and every file on disk still
+/// matches its cached staleness fingerprint, constructs `Discovery` directly without
+/// walking `codex_roots`. Otherwise returns `None` to fall back to a full walk.
+fn try_fast_discover_codex(
+    codex_roots: &[PathBuf],
+    selector: &OsStr,
+    cache: Option<&DiscoveryCache>,
+) -> Option<Discovery> {
+    let thread_id = safe_single_component(selector)?;
+    let cache = cache?;
+    let cached_entries = cache.entries_for_agent(Agent::Codex).ok()?;
+    if cached_entries.is_empty() {
+        return None;
+    }
+
+    let mut canonical_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut missing_roots = Vec::new();
+    for root in codex_roots {
+        match fs::canonicalize(root) {
+            Ok(canon) if canon.is_dir() => canonical_roots.push((root.clone(), canon)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => missing_roots.push(root.clone()),
+            Ok(_) | Err(_) => return None,
+        }
+    }
+    if canonical_roots.is_empty() {
+        return None;
+    }
+
+    let scoped: Vec<(&CacheEntry, usize)> = cached_entries
+        .iter()
+        .filter_map(|entry| {
+            let root_idx = canonical_roots
+                .iter()
+                .position(|(_, canon_root)| entry.canonical_path.starts_with(canon_root))?;
+            Some((entry, root_idx))
+        })
+        .collect();
+
+    if !scoped.iter().any(|(entry, _)| entry.data.thread_id == thread_id) {
+        return None;
+    }
+
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (entry, _) in &scoped {
+        adjacency.entry(entry.data.thread_id.clone()).or_default();
+        for linked in &entry.data.linked_threads {
+            if !linked.is_empty() && linked != &entry.data.thread_id {
+                adjacency.entry(entry.data.thread_id.clone()).or_default().insert(linked.clone());
+                adjacency.entry(linked.clone()).or_default().insert(entry.data.thread_id.clone());
+            }
+        }
+    }
+    let component_by_thread = connected_components(&adjacency);
+    let target_family = component_by_thread.get(thread_id)?;
+
+    let mut discovery = Discovery { missing_roots, ..Discovery::default() };
+    let mut seen_files = BTreeSet::new();
+    for (entry, root_idx) in scoped {
+        if component_by_thread.get(&entry.data.thread_id) != Some(target_family) {
+            continue;
+        }
+        if entry.data.may_have_external_copies {
+            return None;
+        }
+        let (declared_root, canonical_root) = &canonical_roots[root_idx];
+        let meta = fs::metadata(&entry.canonical_path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let current_meta = SourceFileMeta::from_metadata(&meta);
+        if current_meta != entry.file_meta {
+            // File grew or changed since caching (e.g. active session may have spawned a
+            // new subagent): fall back to full walk.
+            return None;
+        }
+        if !seen_files.insert(entry.canonical_path.clone()) {
+            continue;
+        }
+        let rep = Representation::of_path(&entry.canonical_path)?;
+        let relative = entry.canonical_path.strip_prefix(canonical_root).ok()?;
+        let declared_path = declared_root.join(relative);
+        let locator = roots::locator_for(relative);
+        let mut files = LogicalSource::default();
+        let canonical_primary =
+            (entry.canonical_path != declared_path).then(|| entry.canonical_path.clone());
+        files.insert(declared_path, rep);
+        discovery.sources.push(DiscoveredSource {
+            root: declared_root.clone(),
+            locator,
+            files,
+            primary_meta: Some(current_meta),
+            canonical_primary,
+        });
+    }
+    if discovery.sources.is_empty() {
+        return None;
+    }
+    discovery
+        .sources
+        .sort_by(|left, right| (&left.root, &left.locator).cmp(&(&right.root, &right.locator)));
+    Some(discovery)
+}
+
+fn probe_regular_under_root(
+    path: &Path,
+    canonical_root: &Path,
+) -> Option<(PathBuf, SourceFileMeta)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let (canon, file_meta) = if meta.file_type().is_symlink() {
+        let canon = fs::canonicalize(path).ok()?;
+        if !canon.starts_with(canonical_root) {
+            return None;
+        }
+        let target_meta = fs::metadata(&canon).ok()?;
+        if !target_meta.is_file() {
+            return None;
+        }
+        (canon, SourceFileMeta::from_metadata(&target_meta))
+    } else if meta.is_file() {
+        let canon = fs::canonicalize(path).ok()?;
+        if !canon.starts_with(canonical_root) {
+            return None;
+        }
+        (canon, SourceFileMeta::from_metadata(&meta))
+    } else {
+        return None;
+    };
+    Some((canon, file_meta))
 }
 
 fn source_paths(source: &DiscoveredSource) -> Vec<PathBuf> {
@@ -1826,6 +3200,45 @@ enum ExplicitDialect {
     Claude(PathBuf),
     Codex(PathBuf),
     Antigravity(PathBuf),
+    /// An explicit `--source` directory holding only usage-free legacy or unrecognized
+    /// files (e.g. 2025 usage-free legacy Codex JSON or message-only JSONL); emits a
+    /// non-fatal diagnostic and continues with no counted sources (`uro-gfl1`).
+    UsageFreeLegacy(PathBuf),
+}
+
+/// Bounded check for whether `dir` contains at least one file (regular file or symlink
+/// targeting a file), stopping at the first file found.
+fn dir_has_any_file(dir: &Path) -> bool {
+    const MAX_DIRS: usize = 10_000;
+    let Ok(canonical_root) = fs::canonicalize(dir) else { return false };
+    let mut stack = vec![dir.to_owned()];
+    let mut seen = BTreeSet::from([canonical_root]);
+    let mut visited = 0_usize;
+    while let Some(current) = stack.pop() {
+        visited += 1;
+        if visited > MAX_DIRS {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.is_file() {
+                return true;
+            }
+            if meta.file_type().is_symlink() {
+                if fs::metadata(&path).is_ok_and(|target| target.is_file()) {
+                    return true;
+                }
+            } else if meta.is_dir()
+                && let Ok(canon) = fs::canonicalize(&path)
+                && seen.insert(canon)
+            {
+                stack.push(path);
+            }
+        }
+    }
+    false
 }
 
 fn classify_explicit_source(
@@ -1899,6 +3312,9 @@ fn classify_explicit_source(
         Some(Agent::Codex) => Ok(vec![ExplicitDialect::Codex(source.to_owned())]),
         Some(Agent::Antigravity) => Ok(vec![ExplicitDialect::Antigravity(source.to_owned())]),
         Some(Agent::Pi) => Err(Failure::usage("Pi source input is not supported yet")),
+        None if source.is_dir() && (!discovery.sources.is_empty() || dir_has_any_file(source)) => {
+            Ok(vec![ExplicitDialect::UsageFreeLegacy(source.to_owned())])
+        }
         None => Err(Failure::runtime(format!(
             "source {} contains no readable Claude Code, Codex or Antigravity JSONL records",
             source.display()
@@ -2017,6 +3433,7 @@ impl Failure {
 struct CommandOutput {
     text: String,
     coverage_unmet: Option<String>,
+    warnings: Vec<String>,
 }
 
 fn execute_skill(
@@ -2172,9 +3589,19 @@ fn execute(
         }
         allowed_projects.insert(trimmed.to_owned());
     }
+    let mut excluded_projects = BTreeSet::new();
+    for raw in &args.exclude_projects {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Failure::usage("--exclude-project requires a non-empty project name"));
+        }
+        excluded_projects.insert(trimmed.to_owned());
+    }
     let explicit_selection = args.current || !args.sessions.is_empty() || args.all;
-    let defaults_to_all =
-        command.defaults_to_all() || !args.sources.is_empty() || !allowed_projects.is_empty();
+    let defaults_to_all = command.defaults_to_all()
+        || !args.sources.is_empty()
+        || !allowed_projects.is_empty()
+        || !excluded_projects.is_empty();
     let wants_current = args.current || (!explicit_selection && !defaults_to_all);
     let wants_all = args.all || (!explicit_selection && defaults_to_all);
     let current = if wants_current {
@@ -2219,24 +3646,29 @@ fn execute(
         sessions: args.sessions.clone(),
         all: wants_all,
         projects: allowed_projects.clone(),
+        exclude_projects: excluded_projects.clone(),
         scope: Some(scope),
         ..SelectionQuery::default()
     };
     let selection_name = selection_name(&query);
-    let corpus = Corpus::discover(args, &query, &allowed_agents, stats, progress)?;
+    let (corpus, warnings) =
+        Corpus::discover(args, &query, window, &allowed_agents, stats, progress)?;
     let started = Instant::now();
     let selected = corpus.index.select(&query).map_err(|error| Failure::selection(&error))?;
     let all = query.all
         && query.current.is_none()
         && query.sessions.is_empty()
-        && query.projects.is_empty();
+        && query.projects.is_empty()
+        && query.exclude_projects.is_empty();
     let sources = corpus.sources();
     let agent_tokens: Vec<String> =
         allowed_agents.iter().map(|agent| agent.token().to_owned()).collect();
     let project_tokens: Vec<String> = allowed_projects.into_iter().collect();
+    let exclude_project_tokens: Vec<String> = excluded_projects.into_iter().collect();
     let metadata = QueryMetadata::new(command.name(), selection_name, scope, &timezone)
         .with_agents(agent_tokens)
         .with_projects(project_tokens)
+        .with_exclude_projects(exclude_project_tokens)
         .with_time_window(args.since.clone(), args.until.clone(), window);
 
     let (mut output, pricing) = match command {
@@ -2384,7 +3816,7 @@ fn execute(
         None
     };
     stats.phase("query_render", started);
-    Ok(CommandOutput { text: output, coverage_unmet })
+    Ok(CommandOutput { text: output, coverage_unmet, warnings })
 }
 
 fn selection_name(query: &SelectionQuery) -> String {
@@ -3435,26 +4867,17 @@ mod tests {
         let roots = [root.path().join("projects")];
         let in_project = |path: &str| format!("{PROJECT}/{path}");
 
-        // The copy names the original session, so selecting that session reads it, and its
-        // directory's family with the resumed session's replay of the spawning record.
-        let selected = subagent_copy::narrowed_selection(
-            root.path(),
-            &roots,
-            ORIGINAL,
-            &[
-                in_project(&format!("{ORIGINAL}.jsonl")),
-                in_project(&format!("{RESUMED}.jsonl")),
-                in_project(COPY),
-                in_project(NEW),
-            ],
-        );
+        // `COPY` links `ORIGINAL` and `RESUMED` into one session-ID connected component
+        // (`uro-4v0g`), so selecting either session retains the full support family.
+        let family = [
+            in_project(&format!("{ORIGINAL}.jsonl")),
+            in_project(&format!("{RESUMED}.jsonl")),
+            in_project(COPY),
+            in_project(NEW),
+        ];
+        let selected = subagent_copy::narrowed_selection(root.path(), &roots, ORIGINAL, &family);
         assert_eq!(selected, subagent_copy::original_subtree());
-        subagent_copy::narrowed_selection(
-            root.path(),
-            &roots,
-            RESUMED,
-            &[in_project(&format!("{RESUMED}.jsonl")), in_project(COPY), in_project(NEW)],
-        );
+        subagent_copy::narrowed_selection(root.path(), &roots, RESUMED, &family);
     }
 
     #[test]
@@ -3496,18 +4919,38 @@ mod tests {
                 .unwrap();
         }
         fs::remove_dir_all(root.path().join(PROJECT).join(ORIGINAL)).unwrap();
-        let selected = subagent_copy::narrowed_selection(
-            root.path(),
-            &[root.path().join("projects")],
-            ORIGINAL,
-            &[
-                format!("{PROJECT}/{ORIGINAL}.jsonl"),
-                format!("{other}/{RESUMED}.jsonl"),
-                format!("{other}/{COPY}"),
-                format!("{other}/{NEW}"),
-            ],
-        );
-        assert_eq!(selected, subagent_copy::original_subtree());
+        let kept_other = [
+            format!("{PROJECT}/{ORIGINAL}.jsonl"),
+            format!("{other}/{RESUMED}.jsonl"),
+            format!("{other}/{COPY}"),
+            format!("{other}/{NEW}"),
+        ];
+        let orig_path = root.path().join(PROJECT).join(format!("{ORIGINAL}.jsonl"));
+        let orig_thr = subagent_copy::thread(ORIGINAL).to_string();
+        let sub_native = format!("{ORIGINAL}/a0000000000180001");
+        let sub_thr = subagent_copy::thread(&sub_native).to_string();
+        for selector in [ORIGINAL, orig_path.to_str().unwrap(), orig_thr.as_str()] {
+            let selected = subagent_copy::narrowed_selection(
+                root.path(),
+                &[root.path().join("projects")],
+                selector,
+                &kept_other,
+            );
+            assert_eq!(selected, subagent_copy::original_subtree(), "{selector}");
+        }
+        for selector in ["a0000000000180001", sub_native.as_str(), sub_thr.as_str()] {
+            let selected = subagent_copy::narrowed_selection(
+                root.path(),
+                &[root.path().join("projects")],
+                selector,
+                &kept_other,
+            );
+            assert_eq!(
+                selected,
+                std::collections::BTreeSet::from([subagent_copy::thread(&sub_native)]),
+                "{selector}"
+            );
+        }
 
         // The two sessions lie under different roots, as the two default roots allow: the
         // first holds only the original session's transcript, the second only the resumed
@@ -3521,18 +4964,35 @@ mod tests {
         fs::remove_dir_all(first.join(PROJECT).join(RESUMED)).unwrap();
         fs::remove_file(second.join(PROJECT).join(format!("{ORIGINAL}.jsonl"))).unwrap();
         fs::remove_dir_all(second.join(PROJECT).join(ORIGINAL)).unwrap();
-        let selected = subagent_copy::narrowed_selection(
-            base.path(),
-            &[first.join("projects"), second.join("projects")],
-            ORIGINAL,
-            &[
-                format!("first/{PROJECT}/{ORIGINAL}.jsonl"),
-                format!("second/{PROJECT}/{RESUMED}.jsonl"),
-                format!("second/{PROJECT}/{COPY}"),
-                format!("second/{PROJECT}/{NEW}"),
-            ],
-        );
-        assert_eq!(selected, subagent_copy::original_subtree());
+        let kept_roots = [
+            format!("first/{PROJECT}/{ORIGINAL}.jsonl"),
+            format!("second/{PROJECT}/{RESUMED}.jsonl"),
+            format!("second/{PROJECT}/{COPY}"),
+            format!("second/{PROJECT}/{NEW}"),
+        ];
+        let first_orig_path = first.join(PROJECT).join(format!("{ORIGINAL}.jsonl"));
+        for selector in [ORIGINAL, first_orig_path.to_str().unwrap(), orig_thr.as_str()] {
+            let selected = subagent_copy::narrowed_selection(
+                base.path(),
+                &[first.join("projects"), second.join("projects")],
+                selector,
+                &kept_roots,
+            );
+            assert_eq!(selected, subagent_copy::original_subtree(), "{selector}");
+        }
+        for selector in ["a0000000000180001", sub_native.as_str(), sub_thr.as_str()] {
+            let selected = subagent_copy::narrowed_selection(
+                base.path(),
+                &[first.join("projects"), second.join("projects")],
+                selector,
+                &kept_roots,
+            );
+            assert_eq!(
+                selected,
+                std::collections::BTreeSet::from([subagent_copy::thread(&sub_native)]),
+                "{selector}"
+            );
+        }
     }
 
     #[test]
@@ -3712,6 +5172,8 @@ mod tests {
                 root: root.path().to_owned(),
                 locator: name.to_owned(),
                 files,
+                primary_meta: None,
+                canonical_primary: None,
             }
         };
         let admission = unlimited();
@@ -3868,6 +5330,7 @@ mod tests {
                 limit_observations: 3,
                 diagnostics: 7,
             }],
+            ..Stats::default()
         };
         assert_eq!(
             stats.render(Duration::from_millis(11_250)),

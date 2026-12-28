@@ -349,6 +349,9 @@ pub struct QueryMetadata {
     /// Project filter when `--project` was specified; empty when every project is included.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    /// Excluded project filter when `--exclude-project` was specified; empty when none are excluded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_projects: Vec<String>,
     /// Recorded `--since` bound when specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
@@ -379,6 +382,7 @@ impl QueryMetadata {
             timezone: timezone.name().to_owned(),
             agents: Vec::new(),
             projects: Vec::new(),
+            exclude_projects: Vec::new(),
             since: None,
             until: None,
             window: TimeWindow::default(),
@@ -396,6 +400,13 @@ impl QueryMetadata {
     #[must_use]
     pub fn with_projects(mut self, projects: Vec<String>) -> Self {
         self.projects = projects;
+        self
+    }
+
+    /// Attaches an explicit excluded-project filter to this query metadata.
+    #[must_use]
+    pub fn with_exclude_projects(mut self, exclude_projects: Vec<String>) -> Self {
+        self.exclude_projects = exclude_projects;
         self
     }
 

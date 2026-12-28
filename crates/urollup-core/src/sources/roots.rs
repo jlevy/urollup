@@ -24,10 +24,61 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use jiff::Timestamp;
 
 use crate::progress::Progress;
 use crate::sources::manifest::{Representation, SkippedLink, SkippedLinkReason};
 use crate::sources::reader::LogicalSource;
+
+/// Filesystem staleness fingerprint captured during discovery with zero extra syscalls
+/// for regular files and resolved symlinks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SourceFileMeta {
+    /// File byte length.
+    pub len: u64,
+    /// Modification time as nanoseconds since the Unix epoch (0 if unavailable).
+    pub mtime_ns: i128,
+    /// Device identifier (`0` on non-Unix platforms).
+    pub dev: u64,
+    /// Inode identifier (`0` on non-Unix platforms).
+    pub ino: u64,
+}
+
+impl SourceFileMeta {
+    /// Extracts staleness metadata from an already-fetched [`fs::Metadata`].
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        let len = meta.len();
+        let mtime_ns = meta.modified().ok().map_or(0, system_time_to_unix_ns);
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        Self { len, mtime_ns, dev, ino }
+    }
+
+    /// Modification time as a [`Timestamp`], when available and representable.
+    pub fn mtime_timestamp(self) -> Option<Timestamp> {
+        if self.mtime_ns == 0 {
+            return None;
+        }
+        Timestamp::from_nanosecond(self.mtime_ns).ok()
+    }
+}
+
+fn system_time_to_unix_ns(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX),
+        Err(earlier) => {
+            let nanos = i128::try_from(earlier.duration().as_nanos()).unwrap_or(i128::MAX);
+            nanos.saturating_neg()
+        }
+    }
+}
 
 /// One logical source found under a root.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +89,18 @@ pub struct DiscoveredSource {
     pub locator: String,
     /// Its plain and compressed files.
     pub files: LogicalSource,
+    /// Filesystem metadata of the primary representation, captured during discovery.
+    pub primary_meta: Option<SourceFileMeta>,
+    /// Canonical path of the primary representation when it differs from `files.primary()`.
+    pub canonical_primary: Option<PathBuf>,
+}
+
+impl DiscoveredSource {
+    /// Returns the canonical path of the primary representation, falling back to the
+    /// discovered primary path when already canonical or unrecorded.
+    pub fn canonical_primary_path(&self) -> Option<&Path> {
+        self.canonical_primary.as_deref().or_else(|| self.files.primary().map(|(path, _)| path))
+    }
 }
 
 /// A path the walk could not read.
@@ -112,7 +175,7 @@ pub fn discover_pruning_with_progress(
     let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for (root, canonical_root) in declared.iter().zip(&canonical_roots) {
-        let mut found: BTreeMap<String, LogicalSource> = BTreeMap::new();
+        let mut found: BTreeMap<String, FoundSource> = BTreeMap::new();
         let mut state = Walk {
             discovery: &mut discovery,
             found: &mut found,
@@ -124,7 +187,9 @@ pub fn discover_pruning_with_progress(
         if canonical_root.is_file() {
             if Representation::of_path(root).is_some() {
                 let parent = root.parent().unwrap_or_else(|| Path::new(""));
-                record_file(root, canonical_root, parent, &mut state);
+                let meta =
+                    fs::metadata(canonical_root).ok().map(|m| SourceFileMeta::from_metadata(&m));
+                record_file(root, canonical_root, meta, parent, &mut state);
             } else {
                 state.discovery.unreadable.push(UnreadableEntry {
                     path: root.clone(),
@@ -134,16 +199,53 @@ pub fn discover_pruning_with_progress(
         } else {
             walk(root, canonical_root, &canonical_roots, &mut state);
         }
-        for (locator, files) in found {
-            discovery.sources.push(DiscoveredSource { root: root.clone(), locator, files });
+        for (locator, item) in found {
+            discovery.sources.push(item.into_discovered(root.clone(), locator));
         }
     }
     discovery
 }
 
+#[derive(Default)]
+struct FoundSource {
+    files: LogicalSource,
+    meta: [Option<SourceFileMeta>; 3],
+    canonical: [Option<PathBuf>; 3],
+}
+
+impl FoundSource {
+    const fn rep_slot(representation: Representation) -> usize {
+        match representation {
+            Representation::Plain => 0,
+            Representation::Zstd => 1,
+            Representation::Gzip => 2,
+        }
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        canonical: &Path,
+        meta: Option<SourceFileMeta>,
+        representation: Representation,
+    ) {
+        let slot = Self::rep_slot(representation);
+        self.meta[slot] = meta;
+        self.canonical[slot] = (canonical != path).then(|| canonical.to_owned());
+        self.files.insert(path, representation);
+    }
+
+    fn into_discovered(mut self, root: PathBuf, locator: String) -> DiscoveredSource {
+        let slot = self.files.primary().map(|(_, rep)| Self::rep_slot(rep));
+        let primary_meta = slot.and_then(|s| self.meta[s]);
+        let canonical_primary = slot.and_then(|s| self.canonical[s].take());
+        DiscoveredSource { root, locator, files: self.files, primary_meta, canonical_primary }
+    }
+}
+
 struct Walk<'a> {
     discovery: &'a mut Discovery,
-    found: &'a mut BTreeMap<String, LogicalSource>,
+    found: &'a mut BTreeMap<String, FoundSource>,
     seen_files: &'a mut BTreeSet<PathBuf>,
     seen_dirs: &'a mut BTreeSet<PathBuf>,
     skip_dir: &'a dyn Fn(&std::ffi::OsStr) -> bool,
@@ -163,8 +265,8 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
                 progress.add_discovered(1, 0);
             }
             for path in read_sorted(&directory, state) {
-                let file_type = match fs::symlink_metadata(&path) {
-                    Ok(metadata) => metadata.file_type(),
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
                     // A file or directory removed between `read_dir` and `symlink_metadata`
                     // is a benign race (`uro-57db`), not an unreadable path.
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -176,6 +278,7 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
                         continue;
                     }
                 };
+                let file_type = metadata.file_type();
                 if file_type.is_symlink() {
                     links.push(path);
                 } else if file_type.is_dir() {
@@ -202,8 +305,9 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
                     if Representation::of_path(&path).is_none() {
                         continue;
                     }
+                    let file_meta = Some(SourceFileMeta::from_metadata(&metadata));
                     match fs::canonicalize(&path) {
-                        Ok(canonical) => record_file(&path, &canonical, root, state),
+                        Ok(canonical) => record_file(&path, &canonical, file_meta, root, state),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => {
                             state
@@ -242,7 +346,8 @@ fn walk(root: &Path, canonical_root: &Path, canonical_roots: &[PathBuf], state: 
             } else if target_meta.is_file() {
                 // Only regular files are recorded (`uro-zd3m`); symlinks to FIFOs, sockets,
                 // or devices are never opened.
-                record_file(&path, &target, root, state);
+                let file_meta = Some(SourceFileMeta::from_metadata(&target_meta));
+                record_file(&path, &target, file_meta, root, state);
             }
         }
     }
@@ -307,7 +412,13 @@ fn resolve_link(path: &Path, canonical_roots: &[PathBuf], state: &mut Walk<'_>) 
     }
 }
 
-fn record_file(path: &Path, canonical: &Path, root: &Path, state: &mut Walk<'_>) {
+fn record_file(
+    path: &Path,
+    canonical: &Path,
+    meta: Option<SourceFileMeta>,
+    root: &Path,
+    state: &mut Walk<'_>,
+) {
     let Some(representation) = Representation::of_path(path) else { return };
     if !state.seen_files.insert(canonical.to_owned()) {
         state.discovery.duplicate_paths.push(path.to_owned());
@@ -321,9 +432,9 @@ fn record_file(path: &Path, canonical: &Path, root: &Path, state: &mut Walk<'_>)
         .entry(locator)
         .or_insert_with(|| {
             is_new = true;
-            LogicalSource::default()
+            FoundSource::default()
         })
-        .insert(path.to_owned(), representation);
+        .insert(path.to_owned(), canonical, meta, representation);
     if is_new && let Some(progress) = state.progress {
         progress.add_discovered(0, 1);
     }
