@@ -530,7 +530,8 @@ impl DeepSize for CoverageFailure {
                 fields([decoded_offset.heap(), message.heap()])
             }
             Self::TwinFingerprintMismatch { path, locator }
-            | Self::UnreadableTwin { path, locator } => fields([path.heap(), locator.heap()]),
+            | Self::UnreadableTwin { path, locator }
+            | Self::TwinExtentMismatch { path, locator } => fields([path.heap(), locator.heap()]),
             Self::Oversized { .. }
             | Self::IncompleteCompressedFrame { .. }
             | Self::ReadError { .. } => 0,

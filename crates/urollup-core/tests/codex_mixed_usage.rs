@@ -1199,3 +1199,272 @@ fn a_modern_subagent_whose_first_own_counter_is_a_fill_counts_its_usage_records(
     assert_eq!(ingested.ledger.coverage.copies, 1);
     assert!(ingested.ledger.diagnostics.is_empty(), "{:?}", ingested.ledger.diagnostics);
 }
+
+/// `uro-d5g9`: a `token_usage_record` omitting `cache_write_input_tokens` pairs with its
+/// adjacent `token_count` carrying `cache_write_input_tokens: 0` in either order.
+#[test]
+fn usage_record_omitting_cache_write_pairs_with_zero_counter_twin_in_either_order() {
+    let record_usage = json!({
+        "input_tokens": 1_000,
+        "cached_input_tokens": 200,
+        "output_tokens": 100,
+        "reasoning_output_tokens": 10,
+        "total_tokens": 1_100
+    });
+    let record = json!({
+        "type": "token_usage_record",
+        "payload": {
+            "thread_id": SESSION,
+            "turn_id": "t1",
+            "response_id": "r1",
+            "usage": record_usage
+        }
+    })
+    .to_string();
+    let twin = counter([1_000, 200, 100, 10], [1_000, 200, 100, 10]);
+
+    for (name, pair) in [
+        ("record then counter", [record.clone(), twin.clone()]),
+        ("counter then record", [twin, record]),
+    ] {
+        let lines = [vec![meta(SESSION, None), turn("t1")], pair.to_vec()].concat();
+        let ingested = ingest_session(&lines);
+        let (requests, total) = counted(&ingested);
+        assert_eq!(requests, 1, "{name}: twin must not double-count");
+        assert_tokens(&total, &tokens(800, 200, 100, 10));
+        assert!(
+            ingested.ledger.diagnostics.is_empty(),
+            "{name}: {:?}",
+            ingested.ledger.diagnostics
+        );
+    }
+}
+
+/// `uro-273d`: a pre-0.100 `turn_context` without `turn_id` preserves model and effort for
+/// subsequent counters, and overrides a prior ID-bearing `turn_context` for counters while
+/// leaving ID-based `token_usage_record` lookup intact.
+#[test]
+fn id_less_turn_context_preserves_and_overrides_counter_model_and_effort() {
+    let id_less = |model: &str, effort: &str| {
+        json!({
+            "type": "turn_context",
+            "payload": {"model": model, "effort": effort}
+        })
+        .to_string()
+    };
+    let with_id = |turn_id: &str, model: &str, effort: &str| {
+        json!({
+            "type": "turn_context",
+            "payload": {"turn_id": turn_id, "model": model, "effort": effort}
+        })
+        .to_string()
+    };
+
+    // Pure pre-0.100 ID-less turn_context preserves model and effort.
+    let pure = ingest_session(&[
+        meta(SESSION, None),
+        id_less("gpt-old", "high"),
+        counter([1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+    ]);
+    let (requests, _) = counted(&pure);
+    assert_eq!(requests, 1);
+    let req = pure.ledger.requests.values().next().expect("one request");
+    assert_eq!(req.model.as_ref().map(|m| m.name.as_str()), Some("gpt-old"));
+    assert_eq!(req.effort.map(urollup_core::ledger::names::Name::as_str), Some("high"));
+
+    // ID-less turn_context overrides an earlier ID-bearing turn_context for counters.
+    let overridden = ingest_session(&[
+        meta(SESSION, None),
+        with_id("t1", "gpt-first", "low"),
+        counter([1_000, 0, 100, 0], [1_000, 0, 100, 0]),
+        id_less("gpt-second", "medium"),
+        counter([2_500, 0, 250, 0], [1_500, 0, 150, 0]),
+        // A delayed direct record naming `t1` still resolves `t1` from `turns`.
+        direct(SESSION, Some("t1"), "resp-t1", [500, 0, 50, 0]),
+    ]);
+    let (requests, _) = counted(&overridden);
+    assert_eq!(requests, 3);
+    let mut observed: Vec<(Option<&str>, Option<&str>, Option<u64>)> = overridden
+        .ledger
+        .requests
+        .values()
+        .filter(|r| r.counting == Counting::Counted)
+        .map(|r| {
+            let tokens = r
+                .usage
+                .as_ref()
+                .and_then(|u| TokenMeasures::from(u.revision.usage).total().expect("sum"));
+            (
+                r.model.as_ref().map(|m| m.name.as_str()),
+                r.effort.map(urollup_core::ledger::names::Name::as_str),
+                tokens,
+            )
+        })
+        .collect();
+    observed.sort();
+    assert_eq!(
+        observed,
+        vec![
+            (Some("gpt-first"), Some("low"), Some(550)),
+            (Some("gpt-first"), Some("low"), Some(1_100)),
+            (Some("gpt-second"), Some("medium"), Some(1_650)),
+        ]
+    );
+}
+
+/// `uro-px9o`: `token_count` events that omit `last_token_usage` still count advancing
+/// deltas and handle epoch resets without silently dropping steps.
+#[test]
+fn token_count_without_last_token_usage_counts_advancing_deltas_and_handles_resets() {
+    let counter_no_last = |total: Usage| {
+        json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": usage(total)
+                }
+            }
+        })
+        .to_string()
+    };
+    let counter_null_last = |total: Usage| {
+        json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": usage(total),
+                    "last_token_usage": null
+                }
+            }
+        })
+        .to_string()
+    };
+
+    for (label, make) in [
+        ("omitted last_token_usage", counter_no_last as fn(Usage) -> String),
+        ("null last_token_usage", counter_null_last as fn(Usage) -> String),
+    ] {
+        let ingested = ingest_session(&[
+            meta(SESSION, None),
+            turn("t1"),
+            make([1_000, 200, 100, 10]),
+            make([2_500, 500, 250, 30]),
+            // Repeated total adds nothing.
+            make([2_500, 500, 250, 30]),
+            // Reset without last_token_usage opens a new epoch without emitting a request.
+            make([600, 100, 60, 5]),
+            // Next advance after reset counts delta from the reset baseline.
+            make([900, 150, 90, 10]),
+        ]);
+
+        let (requests, total) = counted(&ingested);
+        assert_eq!(requests, 3, "{label}: two advances before reset + one after reset");
+        // 1_000 + 1_500 + 300 = 2_800 input (cached 200 + 300 + 50 = 550 -> 2_250 uncached),
+        // 100 + 150 + 30 = 280 output, 10 + 20 + 5 = 35 reasoning.
+        assert_tokens(&total, &tokens(2_250, 550, 280, 35));
+        assert_eq!(
+            diagnostics(&ingested),
+            [(DiagnosticCode::CodexCounterEpochReset, 1)],
+            "{label}"
+        );
+    }
+}
+
+/// `uro-q43u`: a proven parent turn clears `unended_foreign_turn`, and `compacted` /
+/// `token_usage_record` returning to `file_thread` clears pending foreign-prefix state.
+#[test]
+fn foreign_prefix_state_resets_on_known_parent_turn_and_compacted_return() {
+    // Path 1: pre-0.100 ID-less turn inside a foreign prefix sets `unended_foreign_turn`,
+    // then a proven parent turn resets it so a subsequent counter in that parent turn does
+    // not flush as an unverified boundary gap at EOF.
+    let home = tempfile::tempdir().expect("temporary Codex home");
+    write_rollout(
+        home.path(),
+        PARENT,
+        0,
+        &[
+            meta(PARENT, None),
+            turn("p1"),
+            counter([900, 0, 100, 0], [900, 0, 100, 0]),
+            turn("p2"),
+            counter([1_800, 0, 200, 0], [900, 0, 100, 0]),
+        ],
+    );
+    write_rollout(
+        home.path(),
+        CHILD,
+        1,
+        &[
+            meta(CHILD, Some(PARENT)),
+            meta(PARENT, None),
+            turn_without_id(),
+            counter([900, 0, 100, 0], [900, 0, 100, 0]),
+            turn("p2"),
+            // Intermediate counter inside proven parent turn `p2` whose total is not in
+            // `parent_totals` (parent only kept the final 2,000 total).
+            counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+        ],
+    );
+    let ingested = ingest_on_any_worker_count_and_order(home.path());
+    assert_eq!(thread_total(&ingested, PARENT), (2, Some(2_000)));
+    assert_eq!(thread_total(&ingested, CHILD), (0, None));
+    assert_eq!(summary(&ingested).2, Completeness::Complete);
+    assert!(
+        !ingested
+            .ledger
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::CodexHistoryBoundaryUnverified),
+        "{:?}",
+        ingested.ledger.diagnostics
+    );
+
+    // Path 2: `compacted` naming `file_thread` returns `active_thread` to `file_thread`
+    // and clears `pending_unended` buffered during an earlier foreign prefix whose parent
+    // is absent. Even if another foreign header appears later, the cleared buffer does not
+    // leak into an unverified gap at EOF.
+    let compacted_child = json!({
+        "type": "compacted",
+        "payload": {
+            "message": "",
+            "latest_token_usage_record": {
+                "thread_id": CHILD,
+                "response_id": "resp-child-compact",
+                "usage": usage([180, 0, 20, 0])
+            }
+        }
+    })
+    .to_string();
+    let home = tempfile::tempdir().expect("temporary Codex home");
+    write_rollout(
+        home.path(),
+        CHILD,
+        1,
+        &[
+            meta(CHILD, Some(PARENT)),
+            meta(PARENT, None),
+            counter([900, 0, 100, 0], [900, 0, 100, 0]),
+            // Buffers into `pending_unended` because PARENT is absent.
+            counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+            // Returns to CHILD and must clear `pending_unended` / foreign-prefix flags.
+            compacted_child,
+            // A later foreign header with a single baseline counter must not flush the
+            // cleared `pending_unended` from before `compacted_child`.
+            meta(OTHER, None),
+            counter([1_530, 0, 170, 0], [180, 0, 20, 0]),
+        ],
+    );
+    let ingested = ingest_on_any_worker_count_and_order(home.path());
+    assert_eq!(thread_total(&ingested, CHILD), (1, Some(200)));
+    assert!(
+        !ingested
+            .ledger
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::CodexHistoryBoundaryUnverified),
+        "{:?}",
+        ingested.ledger.diagnostics
+    );
+}

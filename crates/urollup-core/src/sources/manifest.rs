@@ -208,6 +208,15 @@ pub enum CoverageFailure {
         /// The locator both files claim.
         locator: String,
     },
+    /// A twin whose first record matches the file read, but whose completeness disagrees
+    /// because one representation is truncated or damaged (`uro-wwrr`). The reader always
+    /// reads the more complete representation so usage is not silently undercounted.
+    TwinExtentMismatch {
+        /// The truncated or damaged representation's path.
+        path: PathBuf,
+        /// The locator both files claim.
+        locator: String,
+    },
     /// An I/O error ended the scan early.
     ReadError {
         /// Decoded bytes read before the error.
@@ -270,6 +279,7 @@ impl CoverageFailure {
             Self::IncompleteCompressedFrame { .. } => "incomplete-compressed-frame",
             Self::TwinFingerprintMismatch { .. } => "twin-fingerprint-mismatch",
             Self::UnreadableTwin { .. } => "unreadable-twin",
+            Self::TwinExtentMismatch { .. } => "twin-extent-mismatch",
             Self::ReadError { .. } => "read-error",
         }
     }

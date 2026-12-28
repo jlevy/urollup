@@ -127,7 +127,8 @@ where
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             handles.push(scope.spawn(move || {
-                let mut done = Vec::new();
+                let mut done: Vec<(usize, U)> = Vec::new();
+                let mut earliest_err: Option<(usize, E)> = None;
                 while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if index > first_failure.load(Ordering::Relaxed) {
                         continue;
@@ -135,52 +136,61 @@ where
                     let Some(item) = items.get(index) else {
                         continue;
                     };
-                    let result = read(item);
-                    if result.is_err() {
-                        first_failure.fetch_min(index, Ordering::Relaxed);
+                    match read(item) {
+                        Ok(value) => {
+                            if first_failure.load(Ordering::Relaxed) == usize::MAX {
+                                done.push((index, value));
+                            } else {
+                                done.clear();
+                                done.shrink_to_fit();
+                            }
+                        }
+                        Err(error) => {
+                            first_failure.fetch_min(index, Ordering::Relaxed);
+                            done.clear();
+                            done.shrink_to_fit();
+                            if earliest_err.as_ref().is_none_or(|(seen, _)| index < *seen) {
+                                earliest_err = Some((index, error));
+                            }
+                        }
                     }
-                    done.push((index, result));
                 }
-                done
+                (done, earliest_err)
             }));
         }
         let mut finished = Vec::with_capacity(handles.len());
+        let mut earliest: Option<(usize, E)> = None;
         let mut panicked = false;
         for handle in handles {
             match handle.join() {
-                Ok(done) => finished.push(done),
+                Ok((done, worker_err)) => {
+                    if let Some((index, error)) = worker_err
+                        && earliest.as_ref().is_none_or(|(seen, _)| index < *seen)
+                    {
+                        earliest = Some((index, error));
+                    }
+                    if earliest.is_none() {
+                        finished.push(done);
+                    }
+                }
                 Err(_) => panicked = true,
             }
         }
         if panicked {
             return Err(ParallelReadError.into());
         }
-        // Check for failures before allocating the ordered result vector so an aborted
-        // run returns the earliest error without allocating slots for every item.
+        if let Some((_, error)) = earliest {
+            return Err(error);
+        }
         if first_failure.load(Ordering::Relaxed) != usize::MAX {
-            let mut earliest: Option<(usize, E)> = None;
-            for done in finished {
-                for (index, result) in done {
-                    if let Err(error) = result
-                        && earliest.as_ref().is_none_or(|(seen, _)| index < *seen)
-                    {
-                        earliest = Some((index, error));
-                    }
-                }
-            }
-            return Err(earliest.map_or_else(|| ParallelReadError.into(), |(_, error)| error));
+            return Err(ParallelReadError.into());
         }
         let mut results: Vec<Option<U>> = Vec::new();
         results.resize_with(items.len(), || None);
         for done in finished {
-            for (index, result) in done {
-                match result {
-                    Ok(value) => {
-                        if let Some(slot) = results.get_mut(index) {
-                            *slot = Some(value);
-                        }
-                    }
-                    Err(error) => return Err(error),
+            for (index, value) in done {
+                if let Some(slot) = results.get_mut(index) {
+                    *slot = Some(value);
                 }
             }
         }
@@ -443,6 +453,40 @@ mod tests {
             )
             .unwrap();
             assert_eq!(values, (1..=64).collect::<Vec<_>>(), "worker count {count}");
+        }
+    }
+
+    #[test]
+    fn ascending_weight_multi_worker_failure_returns_earliest_and_drops_ok_values() {
+        use std::sync::Arc;
+
+        struct Tracked(Arc<AtomicUsize>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        let items: Vec<usize> = (0..128).collect();
+        for count in [2, 4, 8] {
+            let live = Arc::new(AtomicUsize::new(0));
+            // Ascending weights mean heaviest-first runs highest indices first: item 120
+            // fails first, then earlier items run to find item 15 while dropping `Ok` values.
+            let result = try_read_in_parallel(
+                &items,
+                workers(count),
+                |item| u64::try_from(*item + 1).unwrap(),
+                |item| {
+                    if matches!(*item, 15 | 40 | 80 | 120) {
+                        Err(Failure::Item(*item))
+                    } else {
+                        live.fetch_add(1, Ordering::Relaxed);
+                        Ok(Tracked(Arc::clone(&live)))
+                    }
+                },
+            );
+            assert!(matches!(result, Err(Failure::Item(15))), "workers={count}");
+            assert_eq!(live.load(Ordering::Relaxed), 0, "workers={count}: all Ok values dropped");
         }
     }
 

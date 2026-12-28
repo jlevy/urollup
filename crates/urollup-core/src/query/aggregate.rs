@@ -1,6 +1,5 @@
 //! Aggregation implementation for the public query records.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
@@ -15,7 +14,7 @@ use crate::accounting::totals::{
     Completeness, PartialReason, ledger_totals_filtered, selection_totals_filtered,
 };
 use crate::adapters::Ingested;
-use crate::ledger::diagnostics::{Diagnostic, DiagnosticCode};
+use crate::ledger::diagnostics::DiagnosticCode;
 use crate::ledger::entities::{Counting, Ownership, Request};
 use crate::ledger::identity::AnalyticalId;
 use crate::ledger::names::Name;
@@ -1305,8 +1304,9 @@ fn gap_summaries(
 /// One row per diagnostic code over the selected subjects, in code order.
 ///
 /// Diagnostics are filtered by subject first and then aggregated: `count` sums their
-/// occurrences and `detail` is the detail of the code's first diagnostic in canonical
-/// order, so neither depends on how many sources or ledger rows reported the code.
+/// occurrences and `detail` joins all distinct detail strings for that code in sorted
+/// order with `"; "`, so neither multi-agent nor multi-cause diagnostics drop details
+/// (`uro-h6m9`).
 ///
 /// Under an explicit thread selection (`!all`), diagnostics whose subject is a selected
 /// thread OR a request owned/claimed by any selected thread (`uro-1vg5`) are kept, along
@@ -1315,7 +1315,7 @@ fn diagnostic_summaries(
     sources: &[QuerySource<'_>],
     scope: SelectionScope<'_>,
 ) -> Result<Vec<DiagnosticSummary>, QueryError> {
-    let mut by_code: BTreeMap<DiagnosticCode, (u64, &Diagnostic)> = BTreeMap::new();
+    let mut by_code: BTreeMap<DiagnosticCode, (u64, BTreeSet<&str>)> = BTreeMap::new();
     for source in sources {
         let relevant_requests: BTreeSet<&AnalyticalId> = if scope.all {
             BTreeSet::new()
@@ -1348,27 +1348,17 @@ fn diagnostic_summaries(
             }
         });
         for diagnostic in relevant {
-            match by_code.entry(diagnostic.code) {
-                Entry::Vacant(entry) => {
-                    entry.insert((diagnostic.occurrences, diagnostic));
-                }
-                Entry::Occupied(mut entry) => {
-                    let (count, first) = entry.get_mut();
-                    *count =
-                        checked_count(*count, diagnostic.occurrences, "diagnostic occurrences")?;
-                    if diagnostic < *first {
-                        *first = diagnostic;
-                    }
-                }
-            }
+            let (count, details) = by_code.entry(diagnostic.code).or_default();
+            *count = checked_count(*count, diagnostic.occurrences, "diagnostic occurrences")?;
+            details.insert(diagnostic.detail.as_str());
         }
     }
     Ok(by_code
-        .into_values()
-        .map(|(count, first)| DiagnosticSummary {
-            code: first.code.token().to_owned(),
+        .into_iter()
+        .map(|(code, (count, details))| DiagnosticSummary {
+            code: code.token().to_owned(),
             count,
-            detail: first.detail.clone(),
+            detail: details.into_iter().collect::<Vec<_>>().join("; "),
         })
         .collect())
 }
@@ -3262,5 +3252,80 @@ mod tests {
             }
         }
         assert_eq!(sum_cache, report_doc.cache);
+    }
+
+    #[test]
+    fn diagnostic_summaries_preserve_all_distinct_details_deterministically() {
+        use crate::ledger::diagnostics::Diagnostic;
+        use crate::ledger::reconcile::ReconcileInput;
+
+        let mut claude_ingested = reconciled(ReconcileInput {
+            requests: vec![observation(0, "claude-t", true)],
+            ..ReconcileInput::default()
+        });
+        claude_ingested.ledger.diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::SourceIncomplete,
+                None,
+                Vec::new(),
+                "1 Claude subagent metadata sidecar(s) could not be read: /tmp/a.meta.json",
+            )
+            .with_occurrences(2),
+        );
+
+        let mut codex_ingested = reconciled(ReconcileInput {
+            requests: vec![observation(10, "codex-t", true)],
+            ..ReconcileInput::default()
+        });
+        codex_ingested.ledger.diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::SourceIncomplete,
+                None,
+                Vec::new(),
+                "1 Codex session root(s) are dangling or unmounted symlinks and could not be read: /tmp/archived_sessions",
+            )
+            .with_occurrences(3),
+        );
+
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let selected = BTreeSet::new();
+        let forward = [
+            QuerySource { agent: Agent::Claude, ingested: &claude_ingested },
+            QuerySource { agent: Agent::Codex, ingested: &codex_ingested },
+        ];
+        let reversed = [
+            QuerySource { agent: Agent::Codex, ingested: &codex_ingested },
+            QuerySource { agent: Agent::Claude, ingested: &claude_ingested },
+        ];
+
+        let doc_forward = report(
+            &forward,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &tz),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let doc_reversed = report(
+            &reversed,
+            &SessionIndex::default(),
+            &selected,
+            true,
+            QueryMetadata::new("report", "all", Scope::SelfOnly, &tz),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        assert_eq!(doc_forward.diagnostics.len(), 1);
+        assert_eq!(doc_forward.diagnostics, doc_reversed.diagnostics);
+        let summary = &doc_forward.diagnostics[0];
+        assert_eq!(summary.code, "source-incomplete");
+        assert_eq!(summary.count, 5);
+        assert_eq!(
+            summary.detail,
+            "1 Claude subagent metadata sidecar(s) could not be read: /tmp/a.meta.json; \
+             1 Codex session root(s) are dangling or unmounted symlinks and could not be read: /tmp/archived_sessions"
+        );
     }
 }

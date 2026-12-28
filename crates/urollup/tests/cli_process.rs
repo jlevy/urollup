@@ -424,14 +424,18 @@ fn a_damaged_compressed_rollout_is_reported_without_stopping_any_report() {
         );
         let report = parse(&damaged);
         assert_eq!(report["coverage"]["complete"], false, "{view:?} {under}");
-        assert_eq!(
-            report["diagnostics"],
-            serde_json::json!([{
-                "code": "source-incomplete",
-                "count": 1,
-                "detail": "a Codex rollout could not be read completely: incomplete-compressed-frame",
-            }]),
-            "{view:?} {under}"
+        let diagnostics = report["diagnostics"].as_array().expect("diagnostics array");
+        assert_eq!(diagnostics.len(), 1, "{view:?} {under}: {diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], "source-incomplete", "{view:?} {under}");
+        assert_eq!(diagnostics[0]["count"], 1, "{view:?} {under}");
+        let detail = diagnostics[0]["detail"].as_str().expect("detail string");
+        assert!(
+            detail.starts_with(
+                "a Codex rollout could not be read completely: incomplete-compressed-frame ("
+            ) && detail.contains(
+                "rollout-2026-09-04T10-00-00-019f0000-0000-7000-8000-00ee00000001.jsonl.gz"
+            ),
+            "{view:?} {under}: unexpected detail: {detail}"
         );
         let expected = parse(&json_view(view, &clean.join(under)));
         assert_eq!(report["totals"], expected["totals"], "{view:?} {under}: readable totals");

@@ -298,14 +298,42 @@ where
         return Err(SourceReadError::NoFile);
     };
     let mut changes = Vec::new();
-    let Some((path, representation, opened)) =
+    let Some((mut path, mut representation, mut opened)) =
         open_source(files, (primary, primary_representation), options, hooks, &mut changes)?
     else {
         return Ok(vanished_entry(spec, primary, primary_representation));
     };
     let reading = Reading { spec, options, admission };
-    let mut read = reading.scan_file(path, representation, opened, &mut visit, hooks)?;
     let mut skipped = None;
+    let mut pre_failures = Vec::new();
+    // When multiple representations of one logical source coexist and share the same
+    // first-record fingerprint, prefer the more complete one before streaming records to
+    // `visit` so a truncated plain file never silently undercounts its compressed twin
+    // (`uro-wwrr`).
+    if files.files().any(|(other, _)| other != path)
+        && let Some(better) = reading.more_complete_twin(files, &path, representation, &opened)?
+    {
+        let orig_path = path;
+        path = better.path;
+        representation = better.representation;
+        opened = better.opened;
+        changes
+            .retain(|change| !matches!(change, SourceChange::ReadFromOtherRepresentation { .. }));
+        changes.push(SourceChange::ReadFromOtherRepresentation {
+            primary: primary.to_owned(),
+            representation,
+        });
+        pre_failures.push(CoverageFailure::TwinExtentMismatch {
+            path: orig_path.clone(),
+            locator: spec.locator.to_owned(),
+        });
+        skipped = Some(orig_path);
+    }
+    let mut read = reading.scan_file(path, representation, opened, &mut visit, hooks)?;
+    if !pre_failures.is_empty() {
+        pre_failures.append(&mut read.scan.failures);
+        read.scan.failures = pre_failures;
+    }
     if read.scan.fingerprint.is_none()
         && let Some(mut substitute) =
             reading.read_twin_with_record(files, &read.file.path, &mut visit, hooks)?
@@ -336,7 +364,7 @@ where
         skipped.as_deref(),
         scan.fingerprint,
         &mut scan.failures,
-    );
+    )?;
     reading.detect_changes(
         &file.path,
         representation,
@@ -432,6 +460,8 @@ impl Reading<'_> {
             lines: 0,
             pending: None,
         };
+        let mut opened = opened;
+        let _ = opened.seek(SeekFrom::Start(0));
         let mut reader = reader_for(&opened, snapshot_len, representation, self.admission);
         scan.run(&mut reader, self, visit, representation)?;
         drop(reader);
@@ -1204,11 +1234,13 @@ impl Reading<'_> {
     /// Checks each other discovered file of the source against the file read, except a
     /// primary read in place of which `skipped` names, whose own failures were kept.
     ///
-    /// A twin whose first record matches is recorded as verified, one whose first record
-    /// differs is a different logical source this scan did not read, and one whose first
-    /// record cannot be read is unreadable; both are coverage failures. A twin with no
-    /// complete record yet is neither: it is gone with the primary, empty, or a
-    /// compressor's unfinished output, which ends early rather than failing to decode.
+    /// A twin whose first record matches is recorded as verified when its stream is clean,
+    /// or as [`CoverageFailure::TwinExtentMismatch`] when its stream ended mid-frame or
+    /// with corrupt compressed data after matching the first record (`uro-wwrr`). One
+    /// whose first record differs is a different logical source this scan did not read, and
+    /// one whose first record cannot be read is unreadable; both are coverage failures. A
+    /// twin with no complete record yet is neither: it is gone with the primary, empty, or
+    /// a compressor's unfinished output, which ends early rather than failing to decode.
     fn twin_identities(
         self,
         files: &LogicalSource,
@@ -1216,21 +1248,24 @@ impl Reading<'_> {
         skipped: Option<&Path>,
         fingerprint: Option<Fingerprint>,
         failures: &mut Vec<CoverageFailure>,
-    ) -> Vec<FileIdentity> {
+    ) -> Result<Vec<FileIdentity>, SourceReadError> {
         let mut identities = Vec::new();
         for (twin, representation) in
             files.files().filter(|(path, _)| *path != read && Some(*path) != skipped)
         {
-            let theirs = self.first_record_fingerprint(twin, representation);
+            let probe = self.probe_path(twin, representation)?;
             let path = twin.to_owned();
             let locator = self.spec.locator.to_owned();
-            match theirs {
+            match probe.first {
                 FirstRecord::NotYet => {}
                 FirstRecord::Unreadable => {
                     failures.push(CoverageFailure::UnreadableTwin { path, locator });
                 }
                 FirstRecord::Record(theirs) if fingerprint != Some(theirs) => {
                     failures.push(CoverageFailure::TwinFingerprintMismatch { path, locator });
+                }
+                FirstRecord::Record(_) if probe.incomplete_stream || probe.corrupt_stream => {
+                    failures.push(CoverageFailure::TwinExtentMismatch { path, locator });
                 }
                 FirstRecord::Record(_) => {
                     let metadata = std::fs::metadata(twin).ok();
@@ -1242,7 +1277,160 @@ impl Reading<'_> {
                 }
             }
         }
-        identities
+        Ok(identities)
+    }
+
+    /// Probes `path` in `representation`, returning its first-record classification and
+    /// decoded completeness extent.
+    fn probe_path(
+        self,
+        path: &Path,
+        representation: Representation,
+    ) -> Result<TwinProbe, SourceReadError> {
+        match File::open(path) {
+            Ok(file) => self.probe_file(&file, representation),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(TwinProbe::not_yet()),
+            Err(_) => Ok(TwinProbe::unreadable()),
+        }
+    }
+
+    /// Streams `file` through [`decode`] using the scan's bounded [`LineBuffer`] to
+    /// measure its first-record fingerprint, complete decoded extent, and stream health.
+    fn probe_file(
+        self,
+        mut file: &File,
+        representation: Representation,
+    ) -> Result<TwinProbe, SourceReadError> {
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return Ok(TwinProbe::unreadable());
+        }
+        let Ok(mut reader) = decode(file, representation, self.admission) else {
+            let _ = file.seek(SeekFrom::Start(0));
+            return Ok(TwinProbe::unreadable());
+        };
+        let mut buffer = LineBuffer::new(self.admission);
+        let mut first_fp = None;
+        let mut passed_oversized = false;
+        let mut complete_records = 0_u64;
+        let mut complete_bytes = 0_u64;
+        let mut incomplete_stream = false;
+        let mut corrupt_stream = false;
+        loop {
+            buffer.reset();
+            match read_line(&mut reader, &mut buffer, self.options.max_record_bytes) {
+                Ok(Line::Complete { length }) => {
+                    if !buffer.bytes().iter().all(u8::is_ascii_whitespace) {
+                        if first_fp.is_none() {
+                            first_fp = Some(Fingerprint::of(buffer.bytes()));
+                        }
+                        complete_records = complete_records.saturating_add(1);
+                        complete_bytes = complete_bytes.saturating_add(length).saturating_add(1);
+                    }
+                }
+                Ok(Line::Oversized { .. }) => passed_oversized = true,
+                Ok(Line::Pending { oversized, .. }) => {
+                    passed_oversized |= oversized;
+                    break;
+                }
+                Ok(Line::Eof) => break,
+                Err(error) if is_stopped(&error) => return Err(SourceReadError::Stopped),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    incomplete_stream = true;
+                    break;
+                }
+                Err(_) => {
+                    corrupt_stream = true;
+                    break;
+                }
+            }
+        }
+        drop(reader);
+        let _ = file.seek(SeekFrom::Start(0));
+        let first = match first_fp {
+            Some(fp) => FirstRecord::Record(fp),
+            None if corrupt_stream || passed_oversized => FirstRecord::Unreadable,
+            None => FirstRecord::NotYet,
+        };
+        Ok(TwinProbe { first, complete_records, complete_bytes, incomplete_stream, corrupt_stream })
+    }
+
+    /// Returns a discovered twin that shares the opened file's first-record fingerprint
+    /// and holds strictly more complete decoded content (or is clean while the opened file
+    /// has a stream error at the same extent).
+    fn more_complete_twin(
+        self,
+        files: &LogicalSource,
+        opened_path: &Path,
+        opened_representation: Representation,
+        opened: &File,
+    ) -> Result<Option<OpenedTwin>, SourceReadError> {
+        let primary_probe = self.probe_file(opened, opened_representation)?;
+        let FirstRecord::Record(fp) = primary_probe.first else {
+            return Ok(None);
+        };
+        let mut best_probe = primary_probe;
+        let mut best: Option<OpenedTwin> = None;
+        for (twin, twin_representation) in files.files().filter(|(path, _)| *path != opened_path) {
+            let Some(twin_file) = open_once(twin)? else { continue };
+            let twin_probe = self.probe_file(&twin_file, twin_representation)?;
+            if twin_probe.first != FirstRecord::Record(fp) {
+                continue;
+            }
+            let twin_clean = !twin_probe.corrupt_stream && !twin_probe.incomplete_stream;
+            let best_clean = !best_probe.corrupt_stream && !best_probe.incomplete_stream;
+            let is_better = (twin_probe.complete_bytes, twin_probe.complete_records)
+                > (best_probe.complete_bytes, best_probe.complete_records)
+                || (!best_clean
+                    && twin_clean
+                    && (twin_probe.complete_bytes, twin_probe.complete_records)
+                        >= (best_probe.complete_bytes, best_probe.complete_records));
+            if is_better {
+                best_probe = twin_probe;
+                best = Some(OpenedTwin {
+                    path: twin.to_owned(),
+                    representation: twin_representation,
+                    opened: twin_file,
+                });
+            }
+        }
+        Ok(best)
+    }
+}
+
+struct OpenedTwin {
+    path: PathBuf,
+    representation: Representation,
+    opened: File,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TwinProbe {
+    first: FirstRecord,
+    complete_records: u64,
+    complete_bytes: u64,
+    incomplete_stream: bool,
+    corrupt_stream: bool,
+}
+
+impl TwinProbe {
+    const fn not_yet() -> Self {
+        Self {
+            first: FirstRecord::NotYet,
+            complete_records: 0,
+            complete_bytes: 0,
+            incomplete_stream: false,
+            corrupt_stream: false,
+        }
+    }
+
+    const fn unreadable() -> Self {
+        Self {
+            first: FirstRecord::Unreadable,
+            complete_records: 0,
+            complete_bytes: 0,
+            incomplete_stream: false,
+            corrupt_stream: true,
+        }
     }
 }
 

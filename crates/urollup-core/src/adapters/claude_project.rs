@@ -778,8 +778,8 @@ pub fn ingest_discovery_with_admission(
         return Err(refusal.into());
     }
     let decoded = decoded?;
-    let sidecar_failures: u64 =
-        decoded.iter().filter(|source| source.sidecar_unreadable).count() as u64;
+    let sidecar_failures: Vec<PathBuf> =
+        decoded.iter().filter_map(|source| source.sidecar_failure.clone()).collect();
     decoding.charge_shared_versions(
         decoded
             .iter()
@@ -790,7 +790,7 @@ pub fn ingest_discovery_with_admission(
     let skipped_links = discovery.skipped_links;
     decoding.admission.scope(|| {
         let (corpus, manifest) = Corpus::merge(decoded, skipped_links, decoding.admission)?;
-        normalize(corpus, manifest, decoding, unreadable_diag, unreadable_gaps, sidecar_failures)
+        normalize(corpus, manifest, decoding, unreadable_diag, unreadable_gaps, &sidecar_failures)
     })
 }
 
@@ -799,7 +799,7 @@ struct DecodedSource {
     entry: ManifestEntry,
     facts: SourceFacts,
     subagent_meta: Option<SubagentMeta>,
-    sidecar_unreadable: bool,
+    sidecar_failure: Option<PathBuf>,
     records: Vec<ParsedRecord>,
     /// Tool-use IDs in record order, each with the index of the record that reports it.
     tool_uses: Vec<(Digest, usize)>,
@@ -851,9 +851,41 @@ fn decode_scoped(
         decoder.decode_with_admission(raw, Some(admission))
     })
     .map_err(|source| AdapterError::Read { path: path.clone(), source })?;
-    let SourceDecoder { mut strings, mut facts, mut records, mut tool_uses, rows, .. } = decoder;
+    let SourceDecoder {
+        mut strings,
+        mut facts,
+        mut records,
+        mut tool_uses,
+        rows,
+        stem_seen,
+        last_session,
+        ..
+    } = decoder;
     if let Some(identity) = &entry.source {
         facts.source_id = Some(identity.id.clone());
+    }
+    // A renamed main transcript (non-UUID filename that does not match any line's
+    // `sessionId`) adopts the last non-progress session ID it recorded (`uro-2teg`), so
+    // single-session exports count their requests and renamed resumed transcripts keep
+    // the older prefix as foreign copies while counting the resumed session's turns.
+    // Normal UUID-named transcripts keep their filename identity even when all lines so
+    // far are replayed from a parent session.
+    if facts.thread.agent.is_none()
+        && !stem_seen
+        && let Some(session) = last_session
+    {
+        facts.thread.session = session;
+        if let Some(inline) = &mut facts.active_inline {
+            inline.session = session;
+        }
+        for (child, _, _) in &mut facts.inline_threads {
+            child.session = session;
+        }
+        for record in &mut records {
+            if record.thread.agent.is_none() {
+                record.thread.session = session;
+            }
+        }
     }
     // Decoding grows the vectors by doubling; release the unused tails and the intern
     // map before the source waits for the other workers.
@@ -861,7 +893,7 @@ fn decode_scoped(
     tool_uses.shrink_to_fit();
     strings.freeze();
     let mut subagent_meta = None;
-    let mut sidecar_unreadable = false;
+    let mut sidecar_failure = None;
     if facts.thread.agent.is_some()
         && let Some(identity) = entry.source.as_ref()
     {
@@ -881,11 +913,22 @@ fn decode_scoped(
             }
             Ok(None) => {}
             // An unreadable, truncated, or oversized sidecar loses only subagent linkage
-            // (`uro-7zb0`); the transcript itself still counts.
+            // (`uro-7zb0`, `uro-svyd`); the transcript itself still counts.
             Err(_) => {
-                sidecar_unreadable = true;
+                sidecar_failure = Some(sidecar_path(&path));
             }
         }
+    }
+    // A forked subagent transcript replays its parent's prefix up to and including its
+    // own spawning `tool_use_id`. Drop tool uses at or before that cutoff so sibling
+    // forks never claim to have spawned each other when the parent transcript is deleted
+    // (`uro-x146`).
+    if let Some(own_tool) = subagent_meta.as_ref().and_then(|meta| meta.tool_use)
+        && let Some(cutoff) =
+            tool_uses.iter().filter(|&&(tool, _)| tool == own_tool).map(|&(_, index)| index).max()
+    {
+        tool_uses.retain(|&(_, index)| index > cutoff);
+        tool_uses.shrink_to_fit();
     }
     decoding.charge_source_rows(&entry, facts.version.as_deref(), &path)?;
     let threads = transcript_rows(&facts, &records, &strings, subagent_meta.as_ref(), &entry)?;
@@ -894,7 +937,7 @@ fn decode_scoped(
         entry,
         facts,
         subagent_meta,
-        sidecar_unreadable,
+        sidecar_failure,
         records,
         tool_uses,
         strings,
@@ -937,23 +980,13 @@ fn transcript_rows(
     entry: &ManifestEntry,
 ) -> Result<TranscriptRows, AdapterError> {
     use model::{allocation, btree_entry, diagnostic, grown_vec, sizes};
-    let key = |thread: &NativeThread| {
-        (
-            thread.session.0.get(),
-            thread.agent.map_or(0, |agent| agent.0.get()),
-            thread.inline_digest.map_or(0, |digest| digest.0.get()),
-        )
-    };
-    let mut threads: Vec<NativeThread> =
-        Vec::with_capacity(1 + 2 * records.len() + facts.inline_threads.len());
-    threads.push(facts.thread);
+    let mut threads: HashSet<NativeThread> = HashSet::new();
+    threads.insert(facts.thread);
     for record in records {
-        threads.push(record.thread);
-        threads.push(NativeThread::main(record.recorded_session()));
+        threads.insert(record.thread);
+        threads.insert(NativeThread::main(record.recorded_session()));
     }
     threads.extend(facts.inline_threads.iter().map(|(inline, _, _)| *inline));
-    threads.sort_unstable_by_key(key);
-    threads.dedup();
     let paths = std::iter::once(&entry.file).chain(&entry.twins).fold(0, |total, file| {
         total
             + grown_vec(1, count(size_of::<PathBuf>()))
@@ -1003,7 +1036,10 @@ fn transcript_rows(
             3 * count(size_of::<CoverageGap>())
                 + allocation(count(size_of::<EvidenceRef>()))
                 + losses * btree_entry(sizes::STR, count(size_of::<u64>()))
-                + diagnostic(LOSS_DETAIL + losses * LOSS_ITEM, 1)
+                + diagnostic(
+                    LOSS_DETAIL + losses * LOSS_ITEM + super::snapshot_loss_path_bytes(entry),
+                    1,
+                )
         } else {
             0
         };
@@ -1015,6 +1051,16 @@ fn transcript_rows(
 const LOSS_DETAIL: u64 = 64;
 const LOSS_ITEM: u64 = 48;
 
+fn sidecar_path(transcript: &Path) -> PathBuf {
+    // `agent-x.jsonl.zst` and `agent-x.jsonl.gz` share `agent-x.meta.json` with
+    // `agent-x.jsonl`; sidecars stay uncompressed.
+    let transcript = match Representation::of_path(transcript) {
+        Some(Representation::Zstd | Representation::Gzip) => transcript.with_extension(""),
+        Some(Representation::Plain) | None => transcript.to_owned(),
+    };
+    transcript.with_extension("meta.json")
+}
+
 fn read_subagent_meta(transcript: &Path) -> Result<Option<SubagentMetadata>, AdapterError> {
     read_subagent_meta_with_limit(transcript, MAX_SUBAGENT_META_BYTES)
 }
@@ -1023,13 +1069,7 @@ fn read_subagent_meta_with_limit(
     transcript: &Path,
     max_sidecar_bytes: u64,
 ) -> Result<Option<SubagentMetadata>, AdapterError> {
-    // `agent-x.jsonl.zst` and `agent-x.jsonl.gz` share `agent-x.meta.json` with
-    // `agent-x.jsonl`; sidecars stay uncompressed.
-    let transcript = match Representation::of_path(transcript) {
-        Some(Representation::Zstd | Representation::Gzip) => transcript.with_extension(""),
-        Some(Representation::Plain) | None => transcript.to_owned(),
-    };
-    let path = transcript.with_extension("meta.json");
+    let path = sidecar_path(transcript);
     // Distinguish absent sidecar (`NotFound` -> `Ok(None)`) from non-regular/symlink
     // sidecars (`Err` -> `source-incomplete` diagnostic without blocking on FIFOs, `uro-zd3m`, `uro-7zb0`).
     match std::fs::symlink_metadata(&path) {
@@ -1080,6 +1120,10 @@ struct SourceDecoder {
     thread: NativeThread,
     /// Whether a line of this subagent transcript has named its session yet.
     session_named: bool,
+    /// For main transcripts, whether any line's `sessionId` matched the file stem (`uro-2teg`).
+    stem_seen: bool,
+    /// For main transcripts, the last non-progress `sessionId` seen before `stem_seen` (`uro-2teg`).
+    last_session: Option<Sym>,
     strings: Strings,
     facts: SourceFacts,
     records: Vec<ParsedRecord>,
@@ -1099,9 +1143,16 @@ impl SourceDecoder {
     fn new(locator: &str) -> Self {
         let mut strings = Strings::default();
         let thread = thread_from_path(locator, &mut strings);
+        // Normal UUID-named main transcripts keep their filename session identity even
+        // when they contain only a foreign resumed prefix; only non-UUID renamed files
+        // may adopt `last_session` (`uro-2teg`).
+        let stem_seen =
+            thread.agent.is_none() && super::looks_like_uuid(strings.resolve(thread.session));
         Self {
             thread,
             session_named: false,
+            stem_seen,
+            last_session: None,
             strings,
             facts: SourceFacts {
                 thread,
@@ -1173,19 +1224,28 @@ impl SourceDecoder {
             facts.evidence = Some(*raw.evidence);
         }
         let subagent = self.thread.agent.is_some();
+        let want_session = (subagent && !self.session_named) || (!subagent && !self.stem_seen);
         let Ok(head) = LineHead::read(
             raw.bytes,
             facts.version.is_none(),
             facts.project.is_none(),
-            subagent && !self.session_named,
+            want_session,
         ) else {
             return RecordDisposition::Malformed;
         };
         if let Some(session) = head.session.as_deref() {
-            // A copy of a subagent transcript under another session's directory still names
-            // the session that ran it, so it is that session's subagent (design §3.4).
-            facts.thread.session = self.strings.intern(session);
-            self.session_named = true;
+            if subagent {
+                // A copy of a subagent transcript under another session's directory still names
+                // the session that ran it, so it is that session's subagent (design §3.4).
+                facts.thread.session = self.strings.intern(session);
+                self.session_named = true;
+            } else if !session.is_empty() {
+                if session == self.strings.resolve(self.thread.session) {
+                    self.stem_seen = true;
+                } else if head.line_type != LineType::Progress {
+                    self.last_session = Some(self.strings.intern(session));
+                }
+            }
         }
         if facts.version.is_none() {
             facts.version = head.version.as_deref().map(str::to_owned);
@@ -1593,7 +1653,7 @@ impl Corpus {
                 tool_uses,
                 strings,
                 rows: _,
-                sidecar_unreadable: _,
+                sidecar_failure: _,
                 child_threads: _,
                 project_cost: _,
             } = source;
@@ -1821,7 +1881,7 @@ fn normalize(
     decoding: &Decoding<'_>,
     unreadable_diag: Option<Diagnostic>,
     unreadable_gaps: Vec<CoverageGap>,
-    sidecar_failures: u64,
+    sidecar_failures: &[PathBuf],
 ) -> Result<Ingested, AdapterError> {
     let mut source_versions: BTreeMap<AnalyticalId, String> = BTreeMap::new();
     for facts in &corpus.facts {
@@ -1864,16 +1924,18 @@ fn normalize(
         charge_diag(&diag)?;
         input.diagnostics.push(diag);
     }
-    if sidecar_failures > 0 {
+    if !sidecar_failures.is_empty() {
+        let count = u64::try_from(sidecar_failures.len()).unwrap_or(u64::MAX);
+        let paths = super::format_offending_paths(sidecar_failures.iter().map(PathBuf::as_path));
         let diag = Diagnostic::new(
             DiagnosticCode::SourceIncomplete,
             None,
             Vec::new(),
             format!(
-                "{sidecar_failures} Claude subagent metadata sidecar(s) could not be read; subagent linkage was omitted while transcripts were still counted"
+                "{count} Claude subagent metadata sidecar(s) could not be read; subagent linkage was omitted while transcripts were still counted: {paths}"
             ),
         )
-        .with_occurrences(sidecar_failures);
+        .with_occurrences(count);
         charge_diag(&diag)?;
         input.diagnostics.push(diag);
     }
@@ -1922,6 +1984,7 @@ fn normalize(
         charge_diag(&diag)?;
         input.diagnostics.push(diag);
     }
+    super::merge_source_incomplete(&mut input.diagnostics);
     for gap in unreadable_gaps {
         charge_gap(&gap)?;
         input.gaps.push(gap);
@@ -2317,13 +2380,58 @@ fn thread_graph(corpus: &Corpus, sources: &SourceTable) -> Result<ThreadGraph, A
     for meta in &metas {
         sidecars.entry(meta.child).or_default().push(meta);
     }
+    let resolved_parent: HashMap<NativeThread, NativeThread> = sidecars
+        .iter()
+        .map(|(&child, list)| {
+            let session = NativeThread::main(child.session);
+            let parent = list.iter().find_map(|meta| issuer(meta)).unwrap_or(session);
+            (child, parent)
+        })
+        .collect();
+    // Break any cycle in sidecar spawn edges by re-parenting cycle members to their
+    // session's main thread (`uro-x146`).
+    let mut in_cycle: HashSet<NativeThread> = HashSet::new();
+    if resolved_parent.len() >= 2 {
+        let mut state: HashMap<NativeThread, u8> = HashMap::with_capacity(resolved_parent.len());
+        let mut path = Vec::new();
+        for &start in resolved_parent.keys() {
+            if state.contains_key(&start) {
+                continue;
+            }
+            path.clear();
+            let mut current = start;
+            loop {
+                match state.get(&current).copied() {
+                    Some(2) => break,
+                    Some(1) => {
+                        if let Some(pos) = path.iter().position(|&node| node == current) {
+                            in_cycle.extend(&path[pos..]);
+                        }
+                        break;
+                    }
+                    _ => {
+                        state.insert(current, 1);
+                        path.push(current);
+                        match resolved_parent.get(&current).copied() {
+                            Some(next) => current = next,
+                            None => break,
+                        }
+                    }
+                }
+            }
+            for &node in &path {
+                state.insert(node, 2);
+            }
+        }
+    }
     let mut spawned = HashSet::new();
     for (child, sidecars) in sidecars {
         let session = NativeThread::main(child.session);
-        let parent = sidecars.iter().find_map(|meta| issuer(meta)).unwrap_or(session);
+        let cyclic = in_cycle.contains(&child);
+        let parent = if cyclic { session } else { resolved_parent[&child] };
         spawned.insert(child);
         for meta in sidecars {
-            if issuer(meta).unwrap_or(session) == parent {
+            if cyclic || issuer(meta).unwrap_or(session) == parent {
                 relationships.push((RelationshipKind::Spawn, parent, child, meta.evidence));
             }
         }
@@ -2655,12 +2763,7 @@ fn append_limits(
     if extras.quota.is_none() && extras.limit_text.is_none() {
         return Ok(());
     }
-    let owner_thread = record
-        .native_owner()
-        .identity(strings)
-        .ok()
-        .map(|identity| identity.id)
-        .filter(|id| known_threads.values().any(|known| known == id));
+    let owner_thread = known_threads.get(&record.native_owner()).cloned();
     let observed_at = record.timestamp.map(RecordTime::get).map_or(Basis::Unknown, Basis::Observed);
     if let Some(quota) = &extras.quota {
         let owner_request = record

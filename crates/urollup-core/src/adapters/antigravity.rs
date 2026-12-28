@@ -623,6 +623,7 @@ pub fn ingest_discovery_with_admission(
         extra_diagnostics.push(diag);
     }
     extra_gaps.extend(loss_gaps);
+    super::merge_source_incomplete(&mut extra_diagnostics);
     let (link_diag, link_gaps) = super::skipped_link_losses(&manifest.skipped_links, "Antigravity");
     if let Some(diag) = link_diag {
         decoding.admission.try_charge(Component::Payloads, model::diagnostic_of(&diag))?;
@@ -943,7 +944,7 @@ fn load_summary_metadata(
     let mut summaries = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut gaps = Vec::new();
-    let mut failed_dbs: u64 = 0;
+    let mut failed_dbs: Vec<PathBuf> = Vec::new();
 
     for db_path in db_paths {
         match read_summary_db(
@@ -956,23 +957,25 @@ fn load_summary_metadata(
             Ok(()) => {}
             Err(SummaryDbError::Capacity(error)) => return Err(error.into()),
             Err(SummaryDbError::Sqlite) => {
-                failed_dbs = failed_dbs.saturating_add(1);
+                failed_dbs.push(db_path);
                 gaps.push(CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new()));
             }
         }
     }
 
-    if failed_dbs > 0 {
+    if !failed_dbs.is_empty() {
+        let count = u64::try_from(failed_dbs.len()).unwrap_or(u64::MAX);
+        let paths = super::format_offending_paths(failed_dbs.iter().map(PathBuf::as_path));
         diagnostics.push(
             Diagnostic::new(
                 DiagnosticCode::SourceIncomplete,
                 None,
                 Vec::new(),
                 format!(
-                    "{failed_dbs} Antigravity conversation_summaries.db metadata store(s) could not be read; transcript usage was still counted"
+                    "{count} Antigravity conversation_summaries.db metadata store(s) could not be read; transcript usage was still counted: {paths}"
                 ),
             )
-            .with_occurrences(failed_dbs),
+            .with_occurrences(count),
         );
     }
 
