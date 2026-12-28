@@ -1,0 +1,18 @@
+---
+type: is
+id: is-01mayjaf0nsdh1pepzvynvdhr7
+title: Add make alpha-accept privacy-safe local acceptance runner
+kind: feature
+status: open
+priority: 1
+version: 2
+spec_path: docs/project/specs/active/plan-2026-12-28-v0.1.0-release-readiness.md
+labels: []
+dependencies:
+  - type: blocks
+    target: is-01mayjavdj11wazb5428kh5nb3
+parent_id: is-01mayja2cb04xe72m1csyn70ee
+created_at: 2026-12-28T14:54:23.764Z
+updated_at: 2026-12-28T14:54:36.465Z
+---
+Add scripts/alpha-accept.mjs (and unit tests) wired to make alpha-accept requiring explicit local-log consent, verifying warm-cache vs --no-cache equivalence, --jobs 1 vs parallel determinism, and running make e2e-local / make parity-local, writing a privacy-redacted summary outside tracked paths.
