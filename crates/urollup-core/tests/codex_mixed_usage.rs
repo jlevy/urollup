@@ -1571,3 +1571,132 @@ fn foreign_prefix_state_resets_on_known_parent_turn_and_compacted_return() {
         ingested.ledger.diagnostics
     );
 }
+
+/// PR #69 Review A3: when `GRANDCHILD` embeds only `PARENT`'s header (so `CHILD` is not on
+/// `foreign_stack`), a missing `CHILD` must return `Unknown` (never claim `c1` as
+/// `GRANDCHILD`'s own), and a present `CHILD` must own `c1` and unwind cleanly to `g1`.
+#[test]
+fn nested_legacy_chain_without_intermediate_header_handles_missing_and_present_parent() {
+    let grandchild_lines = vec![
+        fork_meta(GRANDCHILD, CHILD),
+        meta(PARENT, None),
+        turn("p1"),
+        counter([900, 0, 100, 0], [900, 0, 100, 0]),
+        turn("c1"),
+        counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+        turn("g1"),
+        counter([1_530, 0, 170, 0], [180, 0, 20, 0]),
+    ];
+
+    // Missing direct parent `CHILD`: must not double-count `c1` as `GRANDCHILD`'s own.
+    let home = tempfile::tempdir().expect("temporary Codex home");
+    write_rollout(
+        home.path(),
+        PARENT,
+        0,
+        &[meta(PARENT, None), turn("p1"), counter([900, 0, 100, 0], [900, 0, 100, 0])],
+    );
+    write_rollout(home.path(), GRANDCHILD, 2, &grandchild_lines);
+    let ingested = ingest_on_any_worker_count_and_order(home.path());
+    assert_eq!(thread_total(&ingested, PARENT), (1, Some(1_000)));
+    assert_eq!(thread_total(&ingested, GRANDCHILD), (0, None));
+    assert!(
+        ingested
+            .ledger
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::CodexHistoryBoundaryUnverified),
+        "{:?}",
+        ingested.ledger.diagnostics
+    );
+
+    // Present direct parent `CHILD`: `c1` stays copied under `CHILD` and `g1` counts once.
+    let home = tempfile::tempdir().expect("temporary Codex home");
+    write_rollout(
+        home.path(),
+        PARENT,
+        0,
+        &[meta(PARENT, None), turn("p1"), counter([900, 0, 100, 0], [900, 0, 100, 0])],
+    );
+    write_rollout(
+        home.path(),
+        CHILD,
+        1,
+        &[
+            fork_meta(CHILD, PARENT),
+            meta(PARENT, None),
+            turn("p1"),
+            counter([900, 0, 100, 0], [900, 0, 100, 0]),
+            turn("c1"),
+            counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+        ],
+    );
+    write_rollout(home.path(), GRANDCHILD, 2, &grandchild_lines);
+    let ingested = ingest_on_any_worker_count_and_order(home.path());
+    assert_eq!(
+        chain_totals(&ingested),
+        [(1, Some(1_000)), (1, Some(500)), (1, Some(200)), (3, Some(1_700))]
+    );
+}
+
+/// PR #69 Review A6: a record-free `compacted` line (`Compacted(None)`) breaks twin pairing
+/// in both orders, and a foreign counter inside a copied `turn_context` never pairs with a
+/// subsequent own usage record that lacks that turn's ID.
+#[test]
+fn record_free_compacted_and_foreign_turn_counters_never_pair_wrong_twins() {
+    let record_free_compacted =
+        json!({"type": "compacted", "payload": {"message": ""}}).to_string();
+    let same = [1_000, 0, 100, 0];
+
+    // Record-free compacted between a usage record and an equal-usage counter: both count.
+    let forward = ingest_session(&[
+        meta(SESSION, None),
+        turn("t1"),
+        direct(SESSION, Some("t1"), "r1", same),
+        record_free_compacted.clone(),
+        counter(same, same),
+    ]);
+    assert_eq!(summary(&forward), (2, Some(2_200), Completeness::Complete));
+
+    let reverse = ingest_session(&[
+        meta(SESSION, None),
+        turn("t1"),
+        counter(same, same),
+        record_free_compacted,
+        direct(SESSION, Some("t1"), "r2", same),
+    ]);
+    assert_eq!(summary(&reverse), (2, Some(2_200), Completeness::Complete));
+
+    // Foreign counter after `turn("p1")` followed by own usage record (no matching turn ID)
+    // and own twin counter: foreign counter must stay copied and NOT steal own record.
+    for child_turn in [None, Some("c1")] {
+        let home = tempfile::tempdir().expect("temporary Codex home");
+        write_rollout(
+            home.path(),
+            PARENT,
+            0,
+            &[meta(PARENT, None), turn("p1"), counter([900, 0, 100, 0], [900, 0, 100, 0])],
+        );
+        write_rollout(
+            home.path(),
+            CHILD,
+            1,
+            &[
+                fork_meta(CHILD, PARENT),
+                meta(PARENT, None),
+                turn("p1"),
+                counter([900, 0, 100, 0], [900, 0, 100, 0]),
+                direct(CHILD, child_turn, "resp-c1", [900, 0, 100, 0]),
+                counter([1_800, 0, 200, 0], [900, 0, 100, 0]),
+            ],
+        );
+        let ingested = ingest_on_any_worker_count_and_order(home.path());
+        assert_eq!(thread_total(&ingested, PARENT), (1, Some(1_000)), "turn={child_turn:?}");
+        assert_eq!(thread_total(&ingested, CHILD), (1, Some(1_000)), "turn={child_turn:?}");
+        assert_eq!(
+            summary(&ingested),
+            (2, Some(2_000), Completeness::Complete),
+            "turn={child_turn:?}"
+        );
+    }
+}

@@ -242,7 +242,8 @@ mod charges {
             + 2 * hash_base(string + size::<std::collections::HashSet<TurnDigest>>())
             + hash_base(string + size::<Vec<RollbackWindow>>())
             + hash_base(string)
-            + 3 * hash_base(sizes::STR)
+            + hash_base(sizes::STR + size::<(bool, u32)>())
+            + 2 * hash_base(sizes::STR)
     };
 }
 
@@ -477,7 +478,7 @@ impl DeepSize for SessionMeta {
 
 impl DeepSize for SourceMetas {
     fn heap(&self) -> u64 {
-        let Self { cli_version, root: _, own, foreign: _, lineage: _, spawn_parent: _ } = self;
+        let Self { cli_version, root: _, own, parent_sym: _, foreign: _, lineage: _ } = self;
         let own = own.as_ref().map_or(0, |own| {
             crate::ledger::admission::model::allocation(count(
                 size_of::<(SessionMeta, EvidenceRef)>(),
@@ -495,22 +496,22 @@ struct SourceMetas {
     /// The first `cli_version` any session meta reports.
     cli_version: Option<String>,
     /// Whether the first session meta names the rollout's own thread with neither a parent
-    /// nor a fork origin; `None` before any session meta.
+    /// (top-level or nested `source.subagent.thread_spawn.parent_thread_id`) nor a fork
+    /// origin; `None` before any session meta.
     root: Option<bool>,
     /// The first session meta that names the rollout's own thread, with its evidence.
     own: Option<Box<(SessionMeta, EvidenceRef)>>,
+    /// The rollout's own direct parent thread (`parent_thread_id`, nested `thread_spawn`
+    /// parent, or `forked_from_id`), interned in the rollout's string table so
+    /// [`resolve_foreign_turn`] can return and track it as a [`Sym`].
+    parent_sym: Option<Sym>,
     /// Whether any session meta names another thread.
     foreign: bool,
-    /// Whether any session meta is not the rollout's own, names a top-level parent or fork
-    /// origin, or declares `subagent_history_start_ordinal`: the rollout can hold another
-    /// thread's history.
+    /// Whether any session meta is not the rollout's own, names a parent (top-level
+    /// `parent_thread_id` or nested `source.subagent.thread_spawn.parent_thread_id`) or
+    /// fork origin, or declares `subagent_history_start_ordinal`: the rollout is not a
+    /// complete root and can hold another thread's history or parent-seeded totals.
     lineage: bool,
-    /// Whether any session meta names a parent only in
-    /// `source.subagent.thread_spawn.parent_thread_id`, as an old-format subagent written
-    /// before Codex's top-level `parent_thread_id` does. Such a rollout never decides a
-    /// child's turns, but it is not lineage: without a header or boundary it holds no copy,
-    /// so its own counters keep the root rules.
-    spawn_parent: bool,
 }
 
 /// Native Codex usage counters, each `None` when missing, null or not a count.
@@ -836,7 +837,15 @@ fn counter_total_digests(source: &ParsedSource) -> Vec<TotalDigest> {
 /// Rollback windows in a root rollout: advancing `token_count` steps whose delta strictly
 /// exceeds `last_token_usage`, skipping resets/compactions, silent estimates and steps
 /// immediately after an unreadable total (`uro-eh0d`).
-fn counter_rollback_windows(records: &[ParsedRecord], counts: &[u8]) -> Vec<RollbackWindow> {
+///
+/// A rollout declaring `history_base` continues an earlier rollout of the same thread, so
+/// its first counter starts from an inherited baseline rather than zero and must never
+/// emit a `(0, prior_total]` window.
+fn counter_rollback_windows(
+    records: &[ParsedRecord],
+    counts: &[u8],
+    has_history_base: bool,
+) -> Vec<RollbackWindow> {
     let mut reader = CountReader::new(counts);
     let mut tracker: Option<RunningTotal> = None;
     let mut broken_epoch = false;
@@ -872,10 +881,11 @@ fn counter_rollback_windows(records: &[ParsedRecord], counts: &[u8]) -> Vec<Roll
             && !same_usage(&excess, &TokenMeasures::default())
             && let Some(high) = checked_sub_measures(&total_usage, &last_usage)
         {
-            windows.push(RollbackWindow {
-                low: measures_array(&prev_total),
-                high: measures_array(&high),
-            });
+            let low = measures_array(&prev_total);
+            if has_history_base && low == [0; 5] {
+                continue;
+            }
+            windows.push(RollbackWindow { low, high: measures_array(&high) });
         }
     }
     windows.shrink_to_fit();
@@ -923,7 +933,7 @@ enum ForeignTurn {
 fn resolve_foreign_turn(
     foreign_stack: &mut Vec<Sym>,
     active_thread: Sym,
-    parent_thread: Option<&str>,
+    parent_thread: Option<Sym>,
     turn: Sym,
     strings: &Strings,
     known_turns: &KnownTurns,
@@ -942,11 +952,15 @@ fn resolve_foreign_turn(
         }
         foreign_stack.pop();
     }
-    if let Some(parent) = parent_thread
-        && known_turns.get(parent).is_some_and(|turns| turns.contains(&digest))
-    {
-        foreign_stack.push(active_thread);
-        return ForeignTurn::Copied(active_thread);
+    if let Some(parent) = parent_thread {
+        let Some(turns) = known_turns.get(strings.resolve(parent)) else {
+            foreign_stack.push(parent);
+            return ForeignTurn::Unknown(parent);
+        };
+        if turns.contains(&digest) {
+            foreign_stack.push(parent);
+            return ForeignTurn::Copied(parent);
+        }
     }
     ForeignTurn::Own
 }
@@ -1313,8 +1327,9 @@ impl SourceDecoder {
         let counter_scope = classify_counters(&mut records, &counts, &metas, file_thread);
         let strings = interner.finish();
         let turns = turn_digests(&records, &strings);
+        let has_history_base = metas.own.as_deref().is_some_and(|(meta, _)| meta.history_base);
         let rollback_windows = if metas.root == Some(true) {
-            counter_rollback_windows(&records, &counts)
+            counter_rollback_windows(&records, &counts, has_history_base)
         } else {
             Vec::new()
         };
@@ -1549,26 +1564,25 @@ impl SourceDecoder {
     fn session_meta(&mut self, payload: Payload<'_>, evidence: &EvidenceRef) -> RecordKind {
         let id = self.interner.intern_some(payload.id.as_deref());
         let provider = payload.model_provider.as_deref().map(Name::new);
-        let metas = &mut self.metas;
-        if metas.cli_version.is_none() {
-            metas.cli_version = payload.cli_version.map(Cow::into_owned);
-        }
         let own = id == Some(self.file_thread);
-        metas.lineage |= !own
+        if self.metas.cli_version.is_none() {
+            self.metas.cli_version = payload.cli_version.map(Cow::into_owned);
+        }
+        self.metas.lineage |= !own
             || payload.parent_thread_id.is_some()
+            || payload.spawn_parent.is_some()
             || payload.forked_from_id.is_some()
             || !matches!(payload.subagent_history_start_ordinal, HistoryBoundary::Missing);
-        metas.spawn_parent |= payload.spawn_parent.is_some();
-        if metas.root.is_none() {
-            metas.root = Some(
+        if self.metas.root.is_none() {
+            self.metas.root = Some(
                 own && payload.parent_thread_id.is_none()
                     && payload.spawn_parent.is_none()
                     && payload.forked_from_id.is_none(),
             );
         }
         if !own {
-            metas.foreign |= id.is_some();
-        } else if metas.own.is_none() {
+            self.metas.foreign |= id.is_some();
+        } else if self.metas.own.is_none() {
             let meta = SessionMeta {
                 source: payload.source.map(Cow::into_owned),
                 thread_source: payload.thread_source.map(Cow::into_owned),
@@ -1587,7 +1601,8 @@ impl SourceDecoder {
                 history_base: payload.history_base,
                 subagent_source: payload.subagent_source,
             };
-            metas.own = Some(Box::new((meta, *evidence)));
+            self.metas.parent_sym = meta.parent().map(|parent| self.interner.intern(parent));
+            self.metas.own = Some(Box::new((meta, *evidence)));
         }
         RecordKind::SessionMeta { id, provider }
     }
@@ -1687,44 +1702,47 @@ fn thread_ids_from_locators<'a>(
 ///
 /// From `rust-v0.153.0` Codex writes a `token_usage_record` for each response that
 /// reports usage, beside the `token_count` it still writes for that response: the record
-/// first, then the counter. A root rollout ([`is_root_rollout`]) can also hold
+/// first, then the counter. Any rollout — root, fork, or subagent — can also hold
 /// counter-only usage beside its usage records: a session that a release before 0.153
 /// started and a later one resumed, or one that an earlier release appended turns to after
-/// a later one wrote it. [`classify_counters`] decides the [`CounterRole`] of each of its
-/// counters once, when it decodes. In any other rollout with usage records, the usage
-/// records account for its usage.
+/// a later one wrote it (`uro-r8si`). [`classify_counters`] decides the [`CounterRole`] of
+/// each of its counters once, when it decodes; non-root mixed rollouts wait for
+/// `normalize` so [`observe_parsed_source`] has [`ParentEvidence`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CounterScope {
     /// Every one: the rollout has no `token_usage_record`.
     All,
-    /// None: the rollout has usage records, and is not a root rollout or reports through
-    /// its counters no response that its usage records do not.
+    /// None: the rollout has usage records, and every usage-event counter is the twin of
+    /// an adjacent same-thread usage record.
     Direct,
-    /// Those whose role is [`CounterRole::Counted`]: a root rollout with usage records,
-    /// at least one of whose counters reports usage that no usage record reports.
+    /// Those whose role is [`CounterRole::Counted`]: the rollout has usage records, and at
+    /// least one usage-event counter reports usage that no adjacent same-thread usage
+    /// record reports.
     Mixed,
 }
 
-/// How the accounting treats one `token_count` of a root rollout with usage records.
+/// How the accounting treats one `token_count` of a rollout with usage records.
 ///
 /// A counter is a *usage event* when its total differs from the previous counter's and
 /// its `last_token_usage` reports input or output; a usage record is always one. Read in
-/// order, a usage-event counter is the twin of the usage record just before it (the order
-/// Codex writes) or, failing that, of the one just after it (the reverse order, accepted
-/// too), when that record has exactly the counter's usage, no earlier counter took it, and
-/// no `turn_context` lies between them.
+/// order, a usage-event counter is the twin of the adjacent same-thread usage record just
+/// before it (the order Codex writes) or, failing that, of the one just after it (the
+/// reverse order, accepted too), when that record has exactly the counter's usage, no
+/// earlier counter took it, and no `turn_context`, `session_meta`, thread-naming
+/// `thread_settings_applied`, `compacted` record, or declared history boundary lies
+/// between them.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum CounterRole {
     /// The cumulative-counter rules account for it: every counter of a rollout without
-    /// usage records; in a root rollout with them, a usage-event counter that is not a
-    /// twin, and a counter that reports no new usage after one (or before the first usage
-    /// event, when that is one).
+    /// usage records; in a rollout with them, a usage-event counter that is not a twin,
+    /// and a counter that reports no new usage after one (or before the first usage event
+    /// in its thread segment, when that is one).
     #[default]
     Counted,
-    /// The twin of an adjacent usage record, which accounts for its response.
+    /// The twin of an adjacent same-thread usage record, which accounts for its response.
     Twin,
     /// A counter that reports no new usage after a usage record or a twin, or before the
-    /// first usage event when that is one.
+    /// first usage event in its thread segment when that is one.
     Covered,
 }
 
@@ -1734,8 +1752,17 @@ enum UsageEvent {
     /// A usage record with its usage, thread (when known), and whether a counter already
     /// took it as its twin.
     Record { usage: Option<CodexUsage>, thread: Option<Sym>, taken: bool },
-    /// A usage-event counter, its last usage, thread (when known), and whether it is a twin.
-    Counter { index: usize, last: CodexUsage, thread: Option<Sym>, twin: bool },
+    /// A usage-event counter, its last usage, active thread (when known), current turn ID
+    /// (when opened by a `turn_context`), whether the active thread was explicitly set
+    /// since the latest `turn_context`, and whether it is a twin.
+    Counter {
+        index: usize,
+        last: CodexUsage,
+        thread: Option<Sym>,
+        turn: Option<Sym>,
+        explicit: bool,
+        twin: bool,
+    },
 }
 
 fn threads_compatible(left: Option<Sym>, right: Option<Sym>) -> bool {
@@ -1759,7 +1786,8 @@ fn is_usage_event(
 
 /// Whether a rollout cannot hold another thread's history, so every counter and usage
 /// record in it is its own thread's: every `session_meta` names its own thread, with
-/// neither a parent nor a fork origin and no `subagent_history_start_ordinal`, and no
+/// neither a parent (top-level or nested `source.subagent.thread_spawn.parent_thread_id`)
+/// nor a fork origin and no `subagent_history_start_ordinal`, and no
 /// `thread_settings_applied` or usage record names another thread.
 fn is_root_rollout(metas: &SourceMetas, records: &[ParsedRecord], file_thread: Sym) -> bool {
     !metas.lineage
@@ -1789,7 +1817,7 @@ fn set_role(records: &mut [ParsedRecord], index: usize, role: CounterRole) {
 /// Decides which counters the counter rules account for, and, in any rollout with usage
 /// records, each counter's [`CounterRole`] (`uro-r8si`). Twin pairing stays strictly within
 /// the same thread and turn/segment, never crossing `turn_context`, `session_meta`,
-/// thread-naming `thread_settings_applied`, or a declared history boundary.
+/// thread-naming `thread_settings_applied`, `compacted`, or a declared history boundary.
 fn classify_counters(
     records: &mut [ParsedRecord],
     counts: &[u8],
@@ -1808,6 +1836,8 @@ fn classify_counters(
     let mut previous_total = None;
     let mut previous = None;
     let mut turn_owner: Option<Sym> = None;
+    let mut current_turn: Option<Sym> = None;
+    let mut explicit_in_turn = false;
     for index in 0..records.len() {
         if let NativeBoundary::At(ordinal) = boundary
             && !at_or_past_boundary
@@ -1816,6 +1846,8 @@ fn classify_counters(
             at_or_past_boundary = true;
             previous = None;
             turn_owner = Some(file_thread);
+            current_turn = None;
+            explicit_in_turn = true;
         }
         let [first, second] = reader.record(&records[index].kind);
         match records[index].kind {
@@ -1826,8 +1858,13 @@ fn classify_counters(
                         index: counter,
                         last,
                         thread: counter_thread,
+                        turn: counter_turn,
+                        explicit: counter_explicit,
                         twin: false,
-                    }) if threads_compatible(counter_thread, record_thread)
+                    }) if (threads_compatible(counter_thread, record_thread)
+                        || (!counter_explicit
+                            && counter_turn.is_some()
+                            && usage.turn == counter_turn))
                         && first.is_some_and(|usage| same_counts(&usage, &last)) =>
                     {
                         set_role(records, counter, CounterRole::Twin);
@@ -1837,6 +1874,7 @@ fn classify_counters(
                 };
                 if let Some(thread) = record_thread {
                     turn_owner = Some(thread);
+                    explicit_in_turn = true;
                 }
                 previous = Some(UsageEvent::Record {
                     usage: first,
@@ -1866,31 +1904,47 @@ fn classify_counters(
                 if twin {
                     set_role(records, index, CounterRole::Twin);
                 }
-                previous = Some(UsageEvent::Counter { index, last, thread: turn_owner, twin });
+                previous = Some(UsageEvent::Counter {
+                    index,
+                    last,
+                    thread: turn_owner,
+                    turn: current_turn,
+                    explicit: explicit_in_turn,
+                    twin,
+                });
             }
             // Codex writes a turn's `turn_context` before any of its responses, never
-            // between a response's record and its counter, so no pair spans one. A legacy
-            // response before a resumed turn then never pairs with that turn's record.
-            RecordKind::TurnContext { .. } => {
+            // between a response's record and its counter, so no pair spans one. Preserve
+            // `turn_owner` across `turn_context` so a foreign counter in a copied turn
+            // never pairs with an own usage record that lacks that turn's ID.
+            RecordKind::TurnContext { turn_id, .. } => {
                 previous = None;
-                turn_owner = None;
+                current_turn = turn_id;
+                explicit_in_turn = false;
             }
             RecordKind::SessionMeta { id, .. } => {
                 previous = None;
                 turn_owner = id;
+                current_turn = None;
+                explicit_in_turn = id.is_some();
             }
             RecordKind::ThreadSettingsApplied { thread_id: Some(id), .. } => {
                 previous = None;
                 turn_owner = Some(id);
+                current_turn = None;
+                explicit_in_turn = true;
             }
             RecordKind::Compacted(Some(usage)) => {
                 previous = None;
                 if let Some(thread) = usage.thread_id {
                     turn_owner = Some(thread);
+                    explicit_in_turn = true;
                 }
             }
-            RecordKind::Compacted(None)
-            | RecordKind::ThreadSettingsApplied { thread_id: None, .. } => {}
+            RecordKind::Compacted(None) => {
+                previous = None;
+            }
+            RecordKind::ThreadSettingsApplied { thread_id: None, .. } => {}
         }
     }
     // A counter that reports no new usage follows the nearest usage event before it within
@@ -2140,6 +2194,10 @@ fn first_counter_seeded(
         if let (RecordKind::TokenCount { .. }, Some(total), Some(last)) =
             (&record.kind, total, last)
         {
+            let silent = last.input.unwrap_or(0) == 0 && last.output.unwrap_or(0) == 0;
+            if silent && total.input.unwrap_or(0) == 0 && total.output.unwrap_or(0) == 0 {
+                continue;
+            }
             return !same_counts(&total, &last)
                 && !parent_totals.is_some_and(|totals| totals.contains(&total_digest(&total)));
         }
@@ -2445,8 +2503,10 @@ fn observe_parsed_source(
     let scope = source.counter_scope;
     let own_meta = source.metas.own.as_deref().map(|(meta, _)| meta);
     let parent_thread = own_meta.and_then(SessionMeta::parent);
+    let parent_sym = source.metas.parent_sym.filter(|&parent| parent != file_thread);
     let complete_parent = parent_thread.filter(|parent| parents.complete.contains(*parent));
     let parent_turns = complete_parent.and_then(|parent| parents.turns.get(parent));
+    let legacy_parent_turns = parent_thread.and_then(|parent| parents.turns.get(parent));
     let parent_totals = complete_parent.and_then(|parent| parents.totals.get(parent));
     let parent_rollbacks = complete_parent.and_then(|parent| parents.rollbacks.get(parent));
     let native_boundary =
@@ -2458,7 +2518,7 @@ fn observe_parsed_source(
         .as_deref()
         .and_then(super::parse_semver_prefix)
         .is_some_and(|version| version >= (0, 152, 0));
-    let seeded_fork = scope == CounterScope::All
+    let seeded_fork = scope != CounterScope::Direct
         && native_boundary == NativeBoundary::Absent
         && !has_foreign_meta
         && own_meta.is_some_and(|meta| meta.paginated && meta.parent().is_some());
@@ -2499,6 +2559,11 @@ fn observe_parsed_source(
     } else {
         HashSet::new()
     };
+    // Only pure counter-only legacy rollouts (`CounterScope::All`) emit
+    // `CodexCopiedHistoryInferred` and count a legacy foreign-header prefix as a
+    // `copied_regions` entry without a declared boundary (design §3.4): rollouts with
+    // `token_usage_record` lines (`Direct` and `Mixed`) already carry explicit thread
+    // ownership on their usage records and count their copied observations individually.
     if parent_thread.is_some()
         && has_foreign_meta
         && (scope == CounterScope::All || native_boundary.is_declared())
@@ -2635,6 +2700,7 @@ fn observe_parsed_source(
         {
             reached_boundary = true;
             active_thread = file_thread;
+            legacy_contradicted = false;
             foreign_stack.clear();
             foreign_prefix.clear();
             pending_settings = None;
@@ -2655,6 +2721,55 @@ fn observe_parsed_source(
                 RecordKind::ThreadSettingsApplied { thread_id: Some(thread), .. }
                     if thread == file_thread
             );
+        // A line naming another thread is copied history, which never follows the child's
+        // own lines.
+        let names_other = match &record.kind {
+            RecordKind::SessionMeta { id, .. } => id.is_some_and(|thread| thread != file_thread),
+            RecordKind::ThreadSettingsApplied { thread_id, .. } => {
+                thread_id.is_some_and(|thread| thread != file_thread)
+            }
+            RecordKind::UsageRecord(usage) | RecordKind::Compacted(Some(usage)) => {
+                usage.thread_id.is_some_and(|thread| thread != file_thread)
+            }
+            RecordKind::TurnContext { .. }
+            | RecordKind::Compacted(None)
+            | RecordKind::TokenCount { .. } => false,
+        };
+        let total_contradiction = |baseline: Option<&TokenMeasures>| -> (bool, bool) {
+            match (&record.kind, first_usage.as_ref()) {
+                (RecordKind::TokenCount { .. }, Some(total)) => {
+                    let parsed_total = codex_measures(total).ok();
+                    let repeats_baseline = match (baseline, &parsed_total) {
+                        (Some(baseline), Some(total)) => same_usage(total, baseline),
+                        _ => false,
+                    };
+                    let reported = !repeats_baseline
+                        && parent_totals
+                            .is_some_and(|totals| totals.contains(&total_digest(total)));
+                    let rollback = !repeats_baseline
+                        && parsed_total
+                            .as_ref()
+                            .is_some_and(|total| in_rollback_window(parent_rollbacks, total));
+                    (reported, rollback)
+                }
+                (_, _) => (false, false),
+            }
+        };
+        let turn_recorded_by = |turns_set: Option<&HashSet<TurnDigest>>| -> bool {
+            match &record.kind {
+                RecordKind::TurnContext { turn_id: Some(turn), .. } => {
+                    turns_set.is_some_and(|recorded| {
+                        recorded.contains(&turn_digest(strings.resolve(*turn)))
+                    })
+                }
+                RecordKind::TurnContext { turn_id: None, .. }
+                | RecordKind::SessionMeta { .. }
+                | RecordKind::UsageRecord(_)
+                | RecordKind::Compacted(_)
+                | RecordKind::TokenCount { .. }
+                | RecordKind::ThreadSettingsApplied { .. } => false,
+            }
+        };
         let mut voided_by_total = false;
         if let Some(start) = inferred.take() {
             // The window stays open until a line at or past the boundary, or a line naming
@@ -2669,53 +2784,8 @@ fn observe_parsed_source(
                 NativeBoundary::Unmarked => false,
                 NativeBoundary::Absent | NativeBoundary::Invalid => true,
             };
-            // A line naming another thread is copied history, which never follows the
-            // child's own lines.
-            let names_other = match &record.kind {
-                RecordKind::SessionMeta { id, .. } => {
-                    id.is_some_and(|thread| thread != file_thread)
-                }
-                RecordKind::ThreadSettingsApplied { thread_id, .. } => {
-                    thread_id.is_some_and(|thread| thread != file_thread)
-                }
-                RecordKind::UsageRecord(usage) | RecordKind::Compacted(Some(usage)) => {
-                    usage.thread_id.is_some_and(|thread| thread != file_thread)
-                }
-                RecordKind::TurnContext { .. }
-                | RecordKind::Compacted(None)
-                | RecordKind::TokenCount { .. } => false,
-            };
-            let (reported_total, in_parent_rollback) = match (&record.kind, first_usage.as_ref()) {
-                (RecordKind::TokenCount { .. }, Some(total)) => {
-                    let parsed_total = codex_measures(total).ok();
-                    let repeats_baseline = match (&start.baseline, &parsed_total) {
-                        (Some(baseline), Some(total)) => same_usage(total, baseline),
-                        _ => false,
-                    };
-                    let reported = !repeats_baseline
-                        && parent_totals
-                            .is_some_and(|totals| totals.contains(&total_digest(total)));
-                    let rollback = !repeats_baseline
-                        && parsed_total
-                            .as_ref()
-                            .is_some_and(|total| in_rollback_window(parent_rollbacks, total));
-                    (reported, rollback)
-                }
-                (_, _) => (false, false),
-            };
-            let recorded_turn = match &record.kind {
-                RecordKind::TurnContext { turn_id: Some(turn), .. } => {
-                    parent_turns.is_some_and(|recorded| {
-                        recorded.contains(&turn_digest(strings.resolve(*turn)))
-                    })
-                }
-                RecordKind::TurnContext { turn_id: None, .. }
-                | RecordKind::SessionMeta { .. }
-                | RecordKind::UsageRecord(_)
-                | RecordKind::Compacted(_)
-                | RecordKind::TokenCount { .. }
-                | RecordKind::ThreadSettingsApplied { .. } => false,
-            };
+            let (reported_total, in_parent_rollback) = total_contradiction(start.baseline.as_ref());
+            let recorded_turn = turn_recorded_by(parent_turns);
             if is_first_own_settings_0152 {
                 // Review E3: a 0.152+ child writes its fork-time `thread_settings_applied`
                 // before any own turn, so an inferred start opened before it belongs to
@@ -2756,20 +2826,13 @@ fn observe_parsed_source(
             }
         }
         if let Some(start) = legacy_inferred.take() {
-            let in_parent_rollback = match (&record.kind, first_usage.as_ref()) {
-                (RecordKind::TokenCount { .. }, Some(total)) if cumulative => {
-                    let parsed_total = codex_measures(total).ok();
-                    let repeats_baseline = match (&start.baseline, &parsed_total) {
-                        (Some(baseline), Some(total)) => same_usage(total, baseline),
-                        _ => false,
-                    };
-                    !repeats_baseline
-                        && parsed_total
-                            .as_ref()
-                            .is_some_and(|total| in_rollback_window(parent_rollbacks, total))
-                }
-                _ => false,
-            };
+            let past_boundary = matches!(
+                native_boundary,
+                NativeBoundary::At(boundary)
+                    if record.ordinal.is_some_and(|ordinal| ordinal >= boundary)
+            );
+            let (reported_total, in_parent_rollback) = total_contradiction(start.baseline.as_ref());
+            let recorded_turn = turn_recorded_by(legacy_parent_turns);
             if is_first_own_settings_0152 {
                 void_start(
                     start,
@@ -2781,7 +2844,9 @@ fn observe_parsed_source(
                 );
                 counter = None;
                 inherited_total = last_total.or(inherited_total);
-            } else if in_parent_rollback {
+            } else if !past_boundary
+                && (reported_total || in_parent_rollback || recorded_turn || names_other)
+            {
                 void_start(
                     start,
                     &mut observations,
@@ -2793,8 +2858,8 @@ fn observe_parsed_source(
                 legacy_contradicted = true;
                 counter = None;
                 inherited_total = last_total.or(inherited_total);
-                voided_by_total = true;
-            } else {
+                voided_by_total |= reported_total || in_parent_rollback;
+            } else if !past_boundary {
                 legacy_inferred = Some(start);
             }
         }
@@ -2927,7 +2992,7 @@ fn observe_parsed_source(
                         Some(turn) => match resolve_foreign_turn(
                             &mut foreign_stack,
                             active_thread,
-                            parent_thread,
+                            parent_sym,
                             turn,
                             strings,
                             &parents.turns,
@@ -3381,29 +3446,36 @@ fn observe_parsed_source(
                         continue;
                     };
                     last_total = Some(total_usage);
-                    // A counter-only native paginated fork with no boundary may have its
-                    // running total seeded from its parent (`uro-p12c`). When its first
-                    // own counter does not start from zero, verify `total - last` against
-                    // the parent's totals; if verified, seed `inherited_total`, otherwise
-                    // force the first-step check so the unverified seed becomes a gap.
+                    // A counter-only or mixed native paginated fork with no boundary may
+                    // have its running total seeded from its parent (`uro-p12c`). Defer
+                    // the check across leading estimates and zero-delta silent counters
+                    // without initializing `counter`; on the first real counter whose
+                    // total does not start from zero, verify `total - last` against the
+                    // parent's totals to seed `inherited_total`, or force the first-step
+                    // check so an unverified seed becomes a gap.
                     let mut unverified_seed = false;
+                    let defer_seeded_check = seeded_fork
+                        && !checked_seeded_fork
+                        && copy_owner.is_none()
+                        && counter.is_none()
+                        && inherited_total.is_none()
+                        && (estimated
+                            || (silent && same_usage(&total_usage, &TokenMeasures::default())));
                     if seeded_fork
                         && !checked_seeded_fork
                         && copy_owner.is_none()
                         && counter.is_none()
                         && inherited_total.is_none()
-                        && !estimated
+                        && !defer_seeded_check
                     {
                         checked_seeded_fork = true;
                         if silent {
-                            if !same_usage(&total_usage, &TokenMeasures::default()) {
-                                if parent_totals
-                                    .is_some_and(|totals| totals.contains(&total_digest(total)))
-                                {
-                                    inherited_total = Some(total_usage);
-                                } else {
-                                    unverified_seed = true;
-                                }
+                            if parent_totals
+                                .is_some_and(|totals| totals.contains(&total_digest(total)))
+                            {
+                                inherited_total = Some(total_usage);
+                            } else {
+                                unverified_seed = true;
                             }
                         } else if let Some(last) = last {
                             if !same_counts(total, last) {
@@ -3563,6 +3635,28 @@ fn observe_parsed_source(
                                     },
                                 )?);
                             }
+                        }
+                        continue;
+                    }
+
+                    if defer_seeded_check {
+                        if estimated {
+                            let context_fill = total.input.unwrap_or(0) == 0
+                                && total.output.unwrap_or(0) == 0
+                                && total.total.unwrap_or(0) > 0;
+                            push(
+                                &mut diagnostics,
+                                Diagnostic::new(
+                                    if context_fill {
+                                        DiagnosticCode::CodexEstimateContextWindowFill
+                                    } else {
+                                        DiagnosticCode::CodexEstimateCompaction
+                                    },
+                                    thread_ids.get(file_thread_text).cloned(),
+                                    [view.evidence],
+                                    "Codex emitted an estimate with zero input and output tokens",
+                                ),
+                            )?;
                         }
                         continue;
                     }
@@ -3855,7 +3949,8 @@ fn normalized_rows(source: &ParsedSource, entry: &ManifestEntry) -> Result<u64, 
         + 2 * (hash_entry(string + digest_set) + text + hash_base(size(size_of::<TurnDigest>())))
         + hash_entry(string + size(size_of::<Vec<RollbackWindow>>()))
         + hash_entry(string)
-        + 3 * hash_entry(sizes::STR)
+        + hash_entry(sizes::STR + size(size_of::<(bool, u32)>()))
+        + 2 * hash_entry(sizes::STR)
         + 5 * text
         + if parent { diagnostic(size(ORPHAN_DETAIL.len()), 1) } else { 0 };
 
@@ -4227,27 +4322,31 @@ fn normalize(
     let mut copied_regions = 0_u64;
     let mut limit_observations = Vec::new();
     let mut known_turns = KnownTurns::new();
-    let mut root_threads: HashSet<&str> = HashSet::new();
+    // Per discovered thread: whether any rollout is a root (`metas.root == Some(true)`),
+    // and how many rollouts without `history_base` belong to it. Multi-file root threads
+    // suppress initial-from-zero rollback windows so a continuation file starting at a
+    // prior file's cumulative total never fabricates a `(0, prior_total]` window.
+    let mut root_threads: HashMap<&str, (bool, u32)> = HashMap::new();
     for rollout in &rollouts {
-        let (is_root, file_thread, turns) = match rollout {
+        let (metas, file_thread, turns) = match rollout {
             DecodedRollout::Observed(observed) => {
-                (observed.metas.root == Some(true), observed.file_thread.as_str(), &observed.turns)
+                (&observed.metas, observed.file_thread.as_str(), &observed.turns)
             }
-            DecodedRollout::Pending(source) => (
-                source.metas.root == Some(true),
-                source.strings.resolve(source.file_thread),
-                &source.turns,
-            ),
+            DecodedRollout::Pending(source) => {
+                (&source.metas, source.strings.resolve(source.file_thread), &source.turns)
+            }
         };
-        if is_root {
-            root_threads.insert(file_thread);
+        let entry = root_threads.entry(file_thread).or_insert((false, 0));
+        entry.0 |= metas.root == Some(true);
+        if !metas.own.as_deref().is_some_and(|(meta, _)| meta.history_base) {
+            entry.1 = entry.1.saturating_add(1);
         }
         known_turns.entry(file_thread.to_owned()).or_default().extend(turns.iter().copied());
     }
-    // A root decides a child's migrated prefix only when none of its rollouts holds lineage
-    // or a nested spawn parent: a parent link (top-level, or nested in an old-format
-    // subagent's `source`), a boundary or another thread's header means its rollout may lack
-    // turns the child copied.
+    // A root decides a child's migrated prefix only when none of its rollouts holds
+    // lineage: a parent link (top-level, or nested in an old-format subagent's `source`),
+    // a boundary or another thread's header means its rollout may lack turns the child
+    // copied.
     let mut lineage_threads: HashSet<&str> = HashSet::new();
     for rollout in &rollouts {
         let (thread, metas) = match rollout {
@@ -4256,14 +4355,14 @@ fn normalize(
                 (source.strings.resolve(source.file_thread), &source.metas)
             }
         };
-        if metas.lineage || metas.spawn_parent {
+        if metas.lineage {
             lineage_threads.insert(thread);
         }
     }
     let complete: HashSet<String> = root_threads
         .iter()
-        .filter(|thread| !lineage_threads.contains(**thread))
-        .map(|thread| (*thread).to_owned())
+        .filter(|&(thread, &(is_root, _))| is_root && !lineage_threads.contains(*thread))
+        .map(|(thread, _)| (*thread).to_owned())
         .collect();
     // Collect complete roots whose cumulative totals and rollback windows are needed:
     // parents of migrated/unmarked forks deciding prefixes by turns, bounded-migrated
@@ -4308,11 +4407,16 @@ fn normalize(
                         .entry(thread.to_owned())
                         .or_default()
                         .extend(counter_totals(source));
-                    if !source.rollback_windows.is_empty() {
-                        parent_rollbacks
-                            .entry(thread.to_owned())
-                            .or_default()
-                            .extend(source.rollback_windows.iter().copied());
+                    let allow_initial =
+                        root_threads.get(thread).is_some_and(|&(_, non_base)| non_base == 1);
+                    let mut windows = source
+                        .rollback_windows
+                        .iter()
+                        .copied()
+                        .filter(|window| allow_initial || window.low != [0; 5])
+                        .peekable();
+                    if windows.peek().is_some() {
+                        parent_rollbacks.entry(thread.to_owned()).or_default().extend(windows);
                     }
                 }
             }
@@ -4323,11 +4427,16 @@ fn normalize(
                         .entry(thread.to_owned())
                         .or_default()
                         .extend(observed.counter_totals.iter().copied());
-                    if !observed.rollback_windows.is_empty() {
-                        parent_rollbacks
-                            .entry(thread.to_owned())
-                            .or_default()
-                            .extend(observed.rollback_windows.iter().copied());
+                    let allow_initial =
+                        root_threads.get(thread).is_some_and(|&(_, non_base)| non_base == 1);
+                    let mut windows = observed
+                        .rollback_windows
+                        .iter()
+                        .copied()
+                        .filter(|window| allow_initial || window.low != [0; 5])
+                        .peekable();
+                    if windows.peek().is_some() {
+                        parent_rollbacks.entry(thread.to_owned()).or_default().extend(windows);
                     }
                 }
             }
@@ -4502,7 +4611,7 @@ fn unnamed_settings_stays_foreign_cached(
 fn legacy_copied_evidence(source: &ParsedSource, parents: &ParentEvidence) -> CopiedEvidence {
     let strings = &source.strings;
     let file_thread = source.file_thread;
-    let parent_thread = source.metas.own.as_deref().and_then(|(meta, _)| meta.parent());
+    let parent_sym = source.metas.parent_sym.filter(|&parent| parent != file_thread);
     let mut active_thread = file_thread;
     let mut foreign_stack: Vec<Sym> = Vec::new();
     let mut evidence = Vec::new();
@@ -4529,7 +4638,7 @@ fn legacy_copied_evidence(source: &ParsedSource, parents: &ParentEvidence) -> Co
                 match resolve_foreign_turn(
                     &mut foreign_stack,
                     active_thread,
-                    parent_thread,
+                    parent_sym,
                     *turn,
                     strings,
                     &parents.turns,
@@ -5461,6 +5570,36 @@ mod tests {
                     fork.to_owned(),
                     r#"{"type":"session_meta","payload":{"id":"parent"}}"#.to_owned(),
                     counter_line(&one, &one),
+                    record.clone(),
+                    counter_line(&usage_json(2_000, 200, 20, 0), &one),
+                ],
+                (CounterScope::Mixed, vec![Counted, Twin]),
+            ),
+            (
+                "record-free compacted breaks twin pairing in Codex order",
+                vec![
+                    record.clone(),
+                    r#"{"type":"compacted","payload":{}}"#.to_owned(),
+                    counter_line(&usage_json(2_000, 200, 20, 0), &one),
+                ],
+                (CounterScope::Mixed, vec![Counted]),
+            ),
+            (
+                "record-free compacted breaks twin pairing in reverse order",
+                vec![
+                    twin.clone(),
+                    r#"{"type":"compacted","payload":{}}"#.to_owned(),
+                    record.clone(),
+                ],
+                (CounterScope::Mixed, vec![Counted]),
+            ),
+            (
+                "turn_context preserves foreign owner so a foreign counter never steals an own record",
+                vec![
+                    fork.to_owned(),
+                    r#"{"type":"session_meta","payload":{"id":"parent"}}"#.to_owned(),
+                    r#"{"type":"turn_context","payload":{"turn_id":"p1"}}"#.to_owned(),
+                    counter_line(&one, &one),
                     record,
                     counter_line(&usage_json(2_000, 200, 20, 0), &one),
                 ],
@@ -5499,6 +5638,13 @@ mod tests {
             ),
             ("a session_meta without an ID", vec![meta(r#""cwd":"/work""#)], false),
             ("a parent", vec![meta(r#""id":"thread","parent_thread_id":"other""#)], false),
+            (
+                "a nested thread_spawn parent",
+                vec![meta(
+                    r#""id":"thread","source":{"subagent":{"thread_spawn":{"parent_thread_id":"other","depth":1}}}"#,
+                )],
+                false,
+            ),
             ("a fork origin", vec![meta(r#""id":"thread","forked_from_id":"other""#)], false),
             (
                 "a history boundary on a later session_meta",
@@ -5544,6 +5690,7 @@ mod tests {
         let lines = |prefix: &[&str], counters: &[String]| -> Vec<String> {
             prefix.iter().map(|line| (*line).to_owned()).chain(counters.iter().cloned()).collect()
         };
+        let spawn_meta = r#"{"type":"session_meta","payload":{"id":"thread","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent","depth":1}}}}}"#;
         let cases = [
             ("counter-only", lines(&[], std::slice::from_ref(&legacy)), CounterScope::All, true),
             ("every counter a twin", lines(&[], &recorded), CounterScope::Direct, false),
@@ -5557,8 +5704,14 @@ mod tests {
                 "a resumed legacy subagent",
                 lines(
                     &[own_meta, parent_meta, parent_turn],
-                    &[[legacy].as_slice(), &recorded].concat(),
+                    &[[legacy.clone()].as_slice(), &recorded].concat(),
                 ),
+                CounterScope::Mixed,
+                true,
+            ),
+            (
+                "a mixed old-format thread_spawn subagent without boundary or foreign header",
+                lines(&[spawn_meta], &[[legacy].as_slice(), &recorded].concat()),
                 CounterScope::Mixed,
                 true,
             ),
@@ -5568,6 +5721,72 @@ mod tests {
             assert_eq!(parsed.counter_scope, scope, "{name}");
             assert_eq!(super::needs_parent_evidence(&parsed), waits, "{name}");
         }
+    }
+
+    #[test]
+    fn resolve_foreign_turn_handles_missing_parent_and_nested_stack_unwinding() {
+        use std::collections::{HashMap, HashSet};
+
+        use super::{ForeignTurn, KnownTurns, resolve_foreign_turn, turn_digest};
+
+        let mut interner = Interner::default();
+        let grandparent = interner.intern("grandparent");
+        let parent = interner.intern("parent");
+        let g1 = interner.intern("g1");
+        let p1 = interner.intern("p1");
+        let c1 = interner.intern("c1");
+        let strings = interner.finish();
+
+        // Missing direct parent not on foreign_stack: must return Unknown(parent), never Own.
+        let mut known_missing: KnownTurns = HashMap::new();
+        known_missing.insert("grandparent".to_owned(), HashSet::from([turn_digest("g1")]));
+        let mut stack = vec![grandparent];
+        assert!(matches!(
+            resolve_foreign_turn(&mut stack, grandparent, Some(parent), g1, &strings, &known_missing),
+            ForeignTurn::Copied(sym) if sym == grandparent
+        ));
+        assert!(matches!(
+            resolve_foreign_turn(&mut stack, grandparent, Some(parent), p1, &strings, &known_missing),
+            ForeignTurn::Unknown(sym) if sym == parent
+        ));
+        assert_eq!(stack, vec![parent]);
+        assert!(matches!(
+            resolve_foreign_turn(&mut stack, parent, Some(parent), c1, &strings, &known_missing),
+            ForeignTurn::Unknown(sym) if sym == parent
+        ));
+
+        // Present direct parent not on foreign_stack: pushes and returns parent (not grandparent),
+        // then unwinds cleanly to Own on c1.
+        let mut known_present = known_missing;
+        known_present.insert("parent".to_owned(), HashSet::from([turn_digest("p1")]));
+        let mut stack = vec![grandparent];
+        assert!(matches!(
+            resolve_foreign_turn(&mut stack, grandparent, Some(parent), p1, &strings, &known_present),
+            ForeignTurn::Copied(sym) if sym == parent
+        ));
+        assert_eq!(stack, vec![parent]);
+        assert!(matches!(
+            resolve_foreign_turn(&mut stack, parent, Some(parent), c1, &strings, &known_present),
+            ForeignTurn::Own
+        ));
+        assert!(stack.is_empty());
+
+        // Nested stack [parent, grandparent]: unwinds grandparent -> parent -> Own.
+        let mut stack = vec![parent, grandparent];
+        assert!(matches!(
+            resolve_foreign_turn(&mut stack, grandparent, Some(parent), g1, &strings, &known_present),
+            ForeignTurn::Copied(sym) if sym == grandparent
+        ));
+        assert!(matches!(
+            resolve_foreign_turn(&mut stack, grandparent, Some(parent), p1, &strings, &known_present),
+            ForeignTurn::Copied(sym) if sym == parent
+        ));
+        assert_eq!(stack, vec![parent]);
+        assert!(matches!(
+            resolve_foreign_turn(&mut stack, parent, Some(parent), c1, &strings, &known_present),
+            ForeignTurn::Own
+        ));
+        assert!(stack.is_empty());
     }
 
     fn usage() -> impl Strategy<Value = Option<CodexUsage>> {

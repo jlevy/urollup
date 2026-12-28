@@ -130,12 +130,13 @@ declares a `history_base`, has a subagent `thread_source` or `source`, or has a 
 first counter, whose total is neither its own last usage nor a total its parent root
 reported; its parent’s turns and totals then decide its lines from the first
 (`uro-p9ua`, fixed in PR #33).
-For a counter-only native paginated fork with no boundary whose first own counter does
-not start from zero (`total != last`), `total - last` is verified against the complete
-parent root’s cumulative totals (retained from both counter-only and usage-record
-roots): a verified seed establishes `inherited_total` so only `last` counts, while an
-absent or unmatched parent excludes the unverified seeded step as a coverage gap
-(`uro-p12c`).
+For a counter-only or mixed native paginated fork with no boundary whose first
+usage-bearing own counter does not start from zero (`total != last`), `total - last` is
+verified against the complete parent root’s cumulative totals (retained from both
+counter-only and usage-record roots): a verified seed establishes `inherited_total` so
+only `last` counts, while an absent or unmatched parent excludes the unverified seeded
+step as a coverage gap (`uro-p12c`). Leading silent estimates and zero-delta silent
+counters defer this check without initializing the running counter.
 Similarly, after a bounded-migrated child’s self-naming `compacted` original, a running
 total exceeding the child’s own records discounts `total - accounted` when it matches a
 cumulative total of the complete parent root instead of filing a dropped-response gap
