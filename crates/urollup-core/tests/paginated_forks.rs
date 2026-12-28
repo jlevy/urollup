@@ -3252,3 +3252,83 @@ fn a_mixed_old_format_thread_spawn_subagent_normalizes_with_parent_evidence() {
     assert_excluded_as_gap(&ingested, CHILD);
     assert_eq!(undecided_steps(&ingested), 1);
 }
+
+#[test]
+fn a_native_paginated_subagent_copying_a_rolled_back_parent_turn_before_boundary_stays_complete() {
+    // PR #69 Review B2: a native paginated subagent carries both an explicit
+    // `subagent_history_start_ordinal` (`NativeBoundary::At(10)`) and its parent's
+    // embedded `session_meta(PARENT)` (`has_foreign_meta = true`). When the parent later
+    // rolls back copied turn `t2` and runs `t3` (creating a rollback window `(100, 150]`),
+    // lines strictly before ordinal 10 are already placed in the copied prefix by the
+    // declared boundary and must never run `resolve_foreign_turn` or open `legacy_inferred`
+    // to emit a false `CodexHistoryBoundaryUnverified` gap.
+    let parent = [
+        turn(1, Some("t1")),
+        counter(2, 90, 10, 90, 10),
+        turn(6, Some("t3")),
+        counter(7, 180, 20, 45, 5),
+    ];
+    let child_meta = json!({
+        "parent_thread_id": PARENT,
+        "history_mode": "paginated",
+        "thread_source": "subagent",
+        "subagent_history_start_ordinal": 10,
+    });
+    let embedded_parent_meta = json!({
+        "ordinal": 1,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "type": "session_meta",
+        "payload": {"id": PARENT, "cwd": "/work/project"},
+    })
+    .to_string();
+
+    for with_own_settings in [true, false] {
+        let mut records = vec![
+            embedded_parent_meta.clone(),
+            turn(2, Some("t1")),
+            counter(3, 90, 10, 90, 10),
+            // Rolled-back parent turn `t2` + counter inside parent's rollback window,
+            // strictly before declared `subagent_history_start_ordinal: 10`.
+            turn(4, Some("t2")),
+            counter(5, 135, 15, 45, 5),
+        ];
+        if with_own_settings {
+            records.push(settings(10, CHILD));
+            records.push(turn(11, Some("c1")));
+            records.push(counter(12, 153, 17, 18, 2));
+        } else {
+            records.push(turn(10, Some("c1")));
+            records.push(counter(11, 153, 17, 18, 2));
+        }
+
+        let root = fork_root(Some(&parent), &[]);
+        write_child(&root, child_meta.clone(), &records);
+        let ingested = ingest_every_way(&root);
+        assert_eq!(
+            own_usage(&ingested, PARENT),
+            (2, Some(200), Completeness::Complete),
+            "with_own_settings={with_own_settings}"
+        );
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (1, Some(20), Completeness::Complete),
+            "with_own_settings={with_own_settings}"
+        );
+        assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 220);
+        assert!(
+            boundary_diagnostics(&ingested).is_empty(),
+            "with_own_settings={with_own_settings}: {:?}",
+            ingested.ledger.diagnostics
+        );
+        assert!(
+            ingested.ledger.gaps.is_empty(),
+            "with_own_settings={with_own_settings}: {:?}",
+            ingested.ledger.gaps
+        );
+        assert_eq!(
+            ledger_totals(&ingested.ledger).expect("totals").completeness,
+            Completeness::Complete,
+            "with_own_settings={with_own_settings}"
+        );
+    }
+}

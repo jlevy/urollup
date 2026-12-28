@@ -2645,7 +2645,7 @@ fn observe_parsed_source(
     let mut previous_limits = BTreeMap::new();
     let mut counts = CountReader::new(&source.counts);
     let mut foreign_prefix = ForeignPrefixState::default();
-    let mut stays_foreign_cache: Option<(Sym, usize, bool)> = None;
+    let mut stays_foreign_cache: Option<StaysForeignCache> = None;
     let void_start = |start: InferredStart,
                       observations: &mut Vec<RequestObservation>,
                       diagnostics: &mut Vec<Diagnostic>,
@@ -2987,7 +2987,17 @@ fn observe_parsed_source(
                 }
             }
             RecordKind::TurnContext { turn_id, model, effort } => {
-                if scope != CounterScope::Direct && active_thread != file_thread {
+                // In a native paginated subagent (`has_foreign_meta`), lines strictly before
+                // a declared ordinal boundary belong to the copied prefix by boundary alone,
+                // so never run foreign-prefix turn resolution or open `legacy_inferred` there
+                // (even when the parent later rolled back a copied turn). In migrated rollouts
+                // (`!has_foreign_meta`) with a copied foreign settings event, `infers_turns`
+                // below owns turn-inferred starts before the boundary (`inferred`), so
+                // `legacy_inferred` never opens while `before_boundary` is true.
+                if scope != CounterScope::Direct
+                    && active_thread != file_thread
+                    && !(native_boundary.is_declared() && before_boundary && has_foreign_meta)
+                {
                     match *turn_id {
                         Some(turn) => match resolve_foreign_turn(
                             &mut foreign_stack,
@@ -3001,7 +3011,10 @@ fn observe_parsed_source(
                                 active_thread = file_thread;
                                 foreign_stack.clear();
                                 foreign_prefix.clear();
-                                if legacy_inferred.is_none() && !legacy_contradicted {
+                                if !before_boundary
+                                    && legacy_inferred.is_none()
+                                    && !legacy_contradicted
+                                {
                                     legacy_inferred = Some(InferredStart {
                                         observations: observations.len(),
                                         diagnostics: diagnostics.len(),
@@ -3091,14 +3104,18 @@ fn observe_parsed_source(
                 }
                 // An unnamed `thread_settings_applied` event inside a foreign copied prefix
                 // names no owner (`uro-lk0l`): keep `active_thread` foreign if any later
-                // record before an unrecorded child turn matches a parent turn or total.
+                // record before an unrecorded child turn matches an enclosing foreign thread.
                 let stays_foreign = thread_id.is_none()
                     && active_thread != file_thread
                     && unnamed_settings_stays_foreign_cached(
                         source,
                         record_index.saturating_add(1),
                         counts.clone(),
-                        active_thread,
+                        ForeignLookahead {
+                            active_thread,
+                            foreign_stack: &foreign_stack,
+                            parent_sym,
+                        },
                         parents,
                         &mut stays_foreign_cache,
                     );
@@ -4537,31 +4554,59 @@ fn normalize(
     Ok(ingested)
 }
 
+/// Enclosing foreign-prefix state passed to [`unnamed_settings_stays_foreign_cached`].
+#[derive(Clone, Copy)]
+struct ForeignLookahead<'a> {
+    active_thread: Sym,
+    foreign_stack: &'a [Sym],
+    parent_sym: Option<Sym>,
+}
+
+impl<'a> ForeignLookahead<'a> {
+    fn threads(self, file_thread: Sym) -> impl Iterator<Item = Sym> + 'a {
+        self.foreign_stack
+            .iter()
+            .copied()
+            .chain(std::iter::once(self.active_thread))
+            .chain(self.parent_sym)
+            .filter(move |&thread| thread != file_thread)
+    }
+}
+
+/// Cached lookahead result for [`unnamed_settings_stays_foreign_cached`].
+#[derive(Clone, Copy)]
+struct StaysForeignCache {
+    active_thread: Sym,
+    stack_len: usize,
+    until_index: usize,
+    result: bool,
+}
+
 /// Returns `true` when an unnamed `thread_settings_applied` event inside a foreign copied
-/// prefix is followed (before the first unrecorded turn or another thread's line) by a
-/// turn, header, settings event, or cumulative total recorded by `active_thread`, proving
-/// the settings event itself was part of the copied parent prefix (`uro-lk0l`).
+/// prefix is followed (before the first unrecorded turn or this rollout's own named line)
+/// by a turn, header, settings event, usage record, compacted record, or cumulative total
+/// belonging to any enclosing foreign thread, proving the settings event itself was part
+/// of the copied prefix (`uro-lk0l`, `uro-r8si`).
 ///
-/// Memoizes the decisive index in `cache` so repeated unnamed settings events inside one
-/// foreign prefix scan the rollout in O(N) total time rather than O(N^2) (`A5`).
+/// Memoizes the decisive index in `cache` keyed by `(active_thread, foreign_stack.len())`
+/// so repeated unnamed settings events inside one foreign prefix scan the rollout in O(N)
+/// total time rather than O(N^2) (`A5`).
 fn unnamed_settings_stays_foreign_cached(
     source: &ParsedSource,
     start: usize,
     mut reader: CountReader<'_>,
-    active_thread: Sym,
+    lookahead: ForeignLookahead<'_>,
     parents: &ParentEvidence,
-    cache: &mut Option<(Sym, usize, bool)>,
+    cache: &mut Option<StaysForeignCache>,
 ) -> bool {
-    if let Some((cached_thread, until_index, cached_result)) = *cache
-        && cached_thread == active_thread
-        && start <= until_index
+    if let Some(cached) = *cache
+        && cached.active_thread == lookahead.active_thread
+        && cached.stack_len == lookahead.foreign_stack.len()
+        && start <= cached.until_index
     {
-        return cached_result;
+        return cached.result;
     }
     let strings = &source.strings;
-    let active_text = strings.resolve(active_thread);
-    let active_turns = parents.turns.get(active_text);
-    let active_totals = parents.totals.get(active_text);
     let mut decisive_index = source.records.len();
     let mut result = false;
     for (offset, record) in source.records.iter().skip(start).enumerate() {
@@ -4571,30 +4616,59 @@ fn unnamed_settings_stays_foreign_cached(
             RecordKind::SessionMeta { id: Some(id), .. }
             | RecordKind::ThreadSettingsApplied { thread_id: Some(id), .. } => {
                 decisive_index = index;
-                result = *id == active_thread;
+                result = *id != source.file_thread;
                 break;
             }
             RecordKind::UsageRecord(usage) | RecordKind::Compacted(Some(usage))
                 if usage.thread_id.is_some() =>
             {
                 decisive_index = index;
-                result = usage.thread_id == Some(active_thread);
+                result = usage.thread_id != Some(source.file_thread);
                 break;
             }
             RecordKind::TurnContext { turn_id: Some(turn), .. } => {
-                if let Some(turns) = active_turns {
+                let digest = turn_digest(strings.resolve(*turn));
+                let mut any_recorded = false;
+                let mut any_discovered = false;
+                let mut all_discovered = true;
+                for thread in lookahead.threads(source.file_thread) {
+                    match parents.turns.get(strings.resolve(thread)) {
+                        Some(turns) => {
+                            any_discovered = true;
+                            if turns.contains(&digest) {
+                                any_recorded = true;
+                                break;
+                            }
+                        }
+                        None => {
+                            all_discovered = false;
+                        }
+                    }
+                }
+                if any_recorded {
                     decisive_index = index;
-                    result = turns.contains(&turn_digest(strings.resolve(*turn)));
+                    result = true;
+                    break;
+                }
+                if any_discovered && all_discovered {
+                    decisive_index = index;
+                    result = false;
                     break;
                 }
             }
             RecordKind::TokenCount { .. } => {
-                if let (Some(totals), Some(total)) = (active_totals, first_usage.as_ref())
-                    && totals.contains(&total_digest(total))
-                {
-                    decisive_index = index;
-                    result = true;
-                    break;
+                if let Some(total) = first_usage.as_ref() {
+                    let digest = total_digest(total);
+                    if lookahead.threads(source.file_thread).any(|thread| {
+                        parents
+                            .totals
+                            .get(strings.resolve(thread))
+                            .is_some_and(|totals| totals.contains(&digest))
+                    }) {
+                        decisive_index = index;
+                        result = true;
+                        break;
+                    }
                 }
             }
             RecordKind::SessionMeta { id: None, .. }
@@ -4604,7 +4678,12 @@ fn unnamed_settings_stays_foreign_cached(
             | RecordKind::Compacted(_) => {}
         }
     }
-    *cache = Some((active_thread, decisive_index, result));
+    *cache = Some(StaysForeignCache {
+        active_thread: lookahead.active_thread,
+        stack_len: lookahead.foreign_stack.len(),
+        until_index: decisive_index,
+        result,
+    });
     result
 }
 
@@ -4617,7 +4696,7 @@ fn legacy_copied_evidence(source: &ParsedSource, parents: &ParentEvidence) -> Co
     let mut evidence = Vec::new();
     let mut occurrences = 0_u64;
     let mut counts = CountReader::new(&source.counts);
-    let mut stays_foreign_cache: Option<(Sym, usize, bool)> = None;
+    let mut stays_foreign_cache: Option<StaysForeignCache> = None;
     for (record_index, record) in source.records.iter().enumerate() {
         let _ = counts.record(&record.kind);
         if active_thread != file_thread {
@@ -4659,7 +4738,11 @@ fn legacy_copied_evidence(source: &ParsedSource, parents: &ParentEvidence) -> Co
                         source,
                         record_index.saturating_add(1),
                         counts.clone(),
-                        active_thread,
+                        ForeignLookahead {
+                            active_thread,
+                            foreign_stack: &foreign_stack,
+                            parent_sym,
+                        },
                         parents,
                         &mut stays_foreign_cache,
                     );

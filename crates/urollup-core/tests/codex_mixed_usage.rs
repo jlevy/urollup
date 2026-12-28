@@ -1700,3 +1700,143 @@ fn record_free_compacted_and_foreign_turn_counters_never_pair_wrong_twins() {
         );
     }
 }
+
+/// PR #69 Review B1 (`uro-lk0l`, `uro-r8si`): in a nested pre-0.152 legacy chain
+/// (`PARENT -> CHILD -> GRANDCHILD`), `CHILD`'s copied unnamed `thread_settings_applied`
+/// before `c1` must stay foreign via `foreign_stack` / `parent_sym` (and when followed by
+/// a 0.152+ named foreign record), so `c1` counts once under `CHILD` and `CHILD`'s
+/// `service_tier` never leaks into `GRANDCHILD`.
+#[test]
+fn nested_pre_0152_legacy_chain_keeps_child_unnamed_settings_foreign() {
+    use urollup_core::ledger::entities::Ownership;
+
+    let unnamed_priority = json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "thread_settings_applied",
+            "thread_settings": {"service_tier": "priority"}
+        }
+    })
+    .to_string();
+    let owned_tiers = |ingested: &Ingested, native: &str| -> Vec<Option<&'static str>> {
+        let owner = agent_thread_identity(Agent::Codex, native).expect("thread identity").id;
+        ingested
+            .ledger
+            .requests
+            .values()
+            .filter(|req| req.counting == Counting::Counted)
+            .filter(|req| matches!(&req.ownership, Ownership::Owned { thread } if *thread == owner))
+            .map(|req| req.pricing.and_then(|p| p.service_tier.map(|t| t.name.as_str())))
+            .collect()
+    };
+
+    // Case 1: pure pre-0.152 chain, both with `CHILD`'s header embedded (`foreign_stack`)
+    // and with only `PARENT`'s header embedded (`parent_sym`).
+    for embed_child_header in [true, false] {
+        let home = tempfile::tempdir().expect("temporary Codex home");
+        write_rollout(
+            home.path(),
+            PARENT,
+            0,
+            &[meta(PARENT, None), turn("r1"), counter([900, 0, 100, 0], [900, 0, 100, 0])],
+        );
+        let child = vec![
+            fork_meta(CHILD, PARENT),
+            meta(PARENT, None),
+            turn("r1"),
+            counter([900, 0, 100, 0], [900, 0, 100, 0]),
+            unnamed_priority.clone(),
+            turn("c1"),
+            counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+        ];
+        write_rollout(home.path(), CHILD, 1, &child);
+        let copied_prefix = if embed_child_header { child.clone() } else { child[1..].to_vec() };
+        let grandchild = [
+            vec![fork_meta(GRANDCHILD, CHILD)],
+            copied_prefix,
+            vec![turn("g1"), counter([1_530, 0, 170, 0], [180, 0, 20, 0])],
+        ]
+        .concat();
+        write_rollout(home.path(), GRANDCHILD, 2, &grandchild);
+
+        let ingested = ingest_on_any_worker_count_and_order(home.path());
+        assert_eq!(
+            chain_totals(&ingested),
+            [(1, Some(1_000)), (1, Some(500)), (1, Some(200)), (3, Some(1_700))],
+            "embed_child_header={embed_child_header}"
+        );
+        assert_eq!(
+            owned_tiers(&ingested, CHILD),
+            [Some("priority")],
+            "embed_child_header={embed_child_header}"
+        );
+        assert_eq!(
+            owned_tiers(&ingested, GRANDCHILD),
+            [None],
+            "CHILD's copied unnamed priority tier must not leak into GRANDCHILD \
+             (embed_child_header={embed_child_header})"
+        );
+        // `legacy_copied_evidence` covers the full copied prefix of GRANDCHILD (7 records
+        // with CHILD's header, 6 without) plus CHILD's 3-record copy of PARENT.
+        let expected_gc_copied = if embed_child_header { 7 } else { 6 };
+        let mut inferred_counts: Vec<u64> = ingested
+            .ledger
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::CodexCopiedHistoryInferred)
+            .map(|d| d.occurrences)
+            .collect();
+        inferred_counts.sort_unstable();
+        assert_eq!(
+            inferred_counts,
+            vec![3, expected_gc_copied],
+            "embed_child_header={embed_child_header}"
+        );
+    }
+
+    // Case 2: `CHILD` wrote an unnamed settings event on pre-0.152 then resumed on 0.152+
+    // (emitting named `settings(CHILD)` / `direct(CHILD, ...)`). Lookahead must recognize
+    // any foreign thread (`*id != file_thread`) rather than only `active_thread` (`PARENT`).
+    let home = tempfile::tempdir().expect("temporary Codex home");
+    write_rollout(
+        home.path(),
+        PARENT,
+        0,
+        &[meta(PARENT, None), turn("r1"), counter([900, 0, 100, 0], [900, 0, 100, 0])],
+    );
+    let child_resumed = vec![
+        fork_meta(CHILD, PARENT),
+        meta(PARENT, None),
+        turn("r1"),
+        counter([900, 0, 100, 0], [900, 0, 100, 0]),
+        unnamed_priority,
+        settings(CHILD),
+        turn("c1"),
+        direct(CHILD, Some("c1"), "rc1", [450, 0, 50, 0]),
+        counter([1_350, 0, 150, 0], [450, 0, 50, 0]),
+    ];
+    write_rollout(home.path(), CHILD, 1, &child_resumed);
+    let grandchild_resumed = [
+        vec![fork_meta(GRANDCHILD, CHILD)],
+        child_resumed,
+        vec![
+            settings(GRANDCHILD),
+            turn("g1"),
+            direct(GRANDCHILD, Some("g1"), "rg1", [180, 0, 20, 0]),
+            counter([1_530, 0, 170, 0], [180, 0, 20, 0]),
+        ],
+    ]
+    .concat();
+    write_rollout(home.path(), GRANDCHILD, 2, &grandchild_resumed);
+
+    let ingested = ingest_on_any_worker_count_and_order(home.path());
+    assert_eq!(
+        chain_totals(&ingested),
+        [(1, Some(1_000)), (1, Some(500)), (1, Some(200)), (3, Some(1_700))]
+    );
+    assert_eq!(
+        owned_tiers(&ingested, GRANDCHILD),
+        [None],
+        "CHILD's unnamed priority tier before named settings(CHILD) must not leak into GRANDCHILD"
+    );
+}
