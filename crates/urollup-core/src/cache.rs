@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use sha2::{Digest as _, Sha256};
 
 use crate::selection::Agent;
 use crate::sources::roots::SourceFileMeta;
@@ -91,12 +92,41 @@ pub struct CachedSourceMeta {
 /// One complete cache row combining key, staleness fingerprint, and cached metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CacheEntry {
+    /// Stable fingerprint of the canonicalized discovery root set under which this entry
+    /// was reconciled, preventing partial `--source` directory subsets from poisoning
+    /// full-corpus cache rows.
+    pub roots_fingerprint: String,
     /// Canonical filesystem path of the primary source file.
     pub canonical_path: PathBuf,
     /// Filesystem staleness fingerprint captured during discovery.
     pub file_meta: SourceFileMeta,
     /// Cached metadata associated with that exact fingerprint.
     pub data: CachedSourceMeta,
+}
+
+/// Computes a stable, order-independent SHA-256 hex fingerprint over the canonicalized
+/// set of discovery roots so cache rows written under one `--source` root set (for
+/// example, a single-project or single-conversation directory subset) can never be
+/// mistaken for a full-corpus reconciliation under a different root set.
+pub fn roots_fingerprint(roots: &[PathBuf]) -> String {
+    let mut canonical: BTreeSet<PathBuf> = BTreeSet::new();
+    for root in roots {
+        canonical.insert(fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"urollup-roots-v1\0");
+    for path in canonical {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Resolves the default cache SQLite path from the process environment.
@@ -155,7 +185,8 @@ pub struct DiscoveryCache {
 
 const CREATE_SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS discovery_cache (
-    canonical_path TEXT PRIMARY KEY NOT NULL,
+    roots_fingerprint TEXT NOT NULL,
+    canonical_path TEXT NOT NULL,
     file_len INTEGER NOT NULL,
     mtime_ns TEXT NOT NULL,
     dev INTEGER NOT NULL,
@@ -173,13 +204,15 @@ CREATE TABLE IF NOT EXISTS discovery_cache (
     last_ts_ns TEXT,
     has_usage INTEGER NOT NULL,
     may_have_external_copies INTEGER NOT NULL,
-    timestamps_complete INTEGER NOT NULL
+    timestamps_complete INTEGER NOT NULL,
+    PRIMARY KEY (roots_fingerprint, canonical_path)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_discovery_cache_agent_thread
-    ON discovery_cache (agent, thread_id);
+CREATE INDEX IF NOT EXISTS idx_discovery_cache_agent_roots_thread
+    ON discovery_cache (agent, roots_fingerprint, thread_id);
 ";
 
-const EXPECTED_COLUMNS: [&str; 19] = [
+const EXPECTED_COLUMNS: [&str; 20] = [
+    "roots_fingerprint",
     "canonical_path",
     "file_len",
     "mtime_ns",
@@ -203,19 +236,19 @@ const EXPECTED_COLUMNS: [&str; 19] = [
 
 const UPSERT_SQL: &str = "\
 INSERT INTO discovery_cache (
-    canonical_path, file_len, mtime_ns, dev, ino,
+    roots_fingerprint, canonical_path, file_len, mtime_ns, dev, ino,
     adapter_version, schema_version, agent, thread_id,
     native_session, parent_thread, linked_threads_json,
     project_known, project, first_ts_ns, last_ts_ns,
     has_usage, may_have_external_copies, timestamps_complete
 ) VALUES (
-    ?1, ?2, ?3, ?4, ?5,
-    ?6, ?7, ?8, ?9,
-    ?10, ?11, ?12,
-    ?13, ?14, ?15, ?16,
-    ?17, ?18, ?19
+    ?1, ?2, ?3, ?4, ?5, ?6,
+    ?7, ?8, ?9, ?10,
+    ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17,
+    ?18, ?19, ?20
 )
-ON CONFLICT(canonical_path) DO UPDATE SET
+ON CONFLICT(roots_fingerprint, canonical_path) DO UPDATE SET
     file_len = excluded.file_len,
     mtime_ns = excluded.mtime_ns,
     dev = excluded.dev,
@@ -237,17 +270,17 @@ ON CONFLICT(canonical_path) DO UPDATE SET
 
 const PUT_IF_ABSENT_SQL: &str = "\
 INSERT OR IGNORE INTO discovery_cache (
-    canonical_path, file_len, mtime_ns, dev, ino,
+    roots_fingerprint, canonical_path, file_len, mtime_ns, dev, ino,
     adapter_version, schema_version, agent, thread_id,
     native_session, parent_thread, linked_threads_json,
     project_known, project, first_ts_ns, last_ts_ns,
     has_usage, may_have_external_copies, timestamps_complete
 ) VALUES (
-    ?1, ?2, ?3, ?4, ?5,
-    ?6, ?7, ?8, ?9,
-    ?10, ?11, ?12,
-    ?13, ?14, ?15, ?16,
-    ?17, ?18, ?19
+    ?1, ?2, ?3, ?4, ?5, ?6,
+    ?7, ?8, ?9, ?10,
+    ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17,
+    ?18, ?19, ?20
 )";
 
 impl DiscoveryCache {
@@ -300,13 +333,15 @@ impl DiscoveryCache {
         &self.path
     }
 
-    /// Looks up cached metadata for `(canonical_path, file_meta)` pairs of `agent`.
+    /// Looks up cached metadata for `(canonical_path, file_meta)` pairs of `agent` under
+    /// `roots_fingerprint`.
     ///
-    /// Only entries whose `(file_len, mtime_ns, dev, ino, adapter_version, schema_version)`
-    /// match identically are returned.
+    /// Only entries whose `(roots_fingerprint, file_len, mtime_ns, dev, ino,
+    /// adapter_version, schema_version)` match identically are returned.
     pub fn get_many(
         &self,
         agent: Agent,
+        roots_fingerprint: &str,
         keys: &[(&Path, SourceFileMeta)],
     ) -> Result<HashMap<PathBuf, CachedSourceMeta>, CacheError> {
         if keys.is_empty() {
@@ -324,12 +359,14 @@ impl DiscoveryCache {
                         project_known, project, first_ts_ns, last_ts_ns, \
                         has_usage, may_have_external_copies, timestamps_complete \
                  FROM discovery_cache \
-                 WHERE canonical_path = ?1 AND agent = ?2",
+                 WHERE roots_fingerprint = ?1 AND canonical_path = ?2 AND agent = ?3",
             )?;
             for &(path, expected) in keys {
                 let Some(path_str) = path.to_str() else { continue };
                 let row: Option<(SourceFileMeta, i64, i64, CachedSourceMeta)> = stmt
-                    .query_row(params![path_str, agent_tok], |row| decode_row(agent, row, 0))
+                    .query_row(params![roots_fingerprint, path_str, agent_tok], |row| {
+                        decode_row(agent, row, 0)
+                    })
                     .optional()?;
                 if let Some((stored_meta, stored_adapter, stored_schema, data)) = row
                     && stored_meta == expected
@@ -352,9 +389,11 @@ impl DiscoveryCache {
                     project_known, project, first_ts_ns, last_ts_ns, \
                     has_usage, may_have_external_copies, timestamps_complete \
              FROM discovery_cache \
-             WHERE agent = ?1 AND adapter_version = ?2 AND schema_version = ?3",
+             WHERE agent = ?1 AND roots_fingerprint = ?2 \
+               AND adapter_version = ?3 AND schema_version = ?4",
         )?;
-        let mut rows = stmt.query(params![agent_tok, adapter_ver, schema_ver])?;
+        let mut rows =
+            stmt.query(params![agent_tok, roots_fingerprint, adapter_ver, schema_ver])?;
         while let Some(row) = rows.next()? {
             let path_str: String = row.get(0)?;
             let Some(&(path, expected)) = wanted.get(path_str.as_str()) else {
@@ -372,15 +411,13 @@ impl DiscoveryCache {
     }
 
     /// Returns all schema- and adapter-valid cached entries for `agent`.
-    ///
-    /// Used by fast `--current` discovery to locate a thread's cached connected component
-    /// without walking an entire agent root.
     pub fn entries_for_agent(&self, agent: Agent) -> Result<Vec<CacheEntry>, CacheError> {
         let agent_tok = agent.token();
         let adapter_ver = i64::from(adapter_cache_version(agent));
         let schema_ver = i64::from(CACHE_SCHEMA_VERSION);
         let mut stmt = self.conn.prepare(
-            "SELECT canonical_path, file_len, mtime_ns, dev, ino, adapter_version, schema_version, \
+            "SELECT roots_fingerprint, canonical_path, file_len, mtime_ns, dev, ino, \
+                    adapter_version, schema_version, \
                     thread_id, native_session, parent_thread, linked_threads_json, \
                     project_known, project, first_ts_ns, last_ts_ns, \
                     has_usage, may_have_external_copies, timestamps_complete \
@@ -390,10 +427,12 @@ impl DiscoveryCache {
         let mut rows = stmt.query(params![agent_tok, adapter_ver, schema_ver])?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
-            let path_str: String = row.get(0)?;
-            let (file_meta, stored_adapter, stored_schema, data) = decode_row(agent, row, 1)?;
+            let roots_fp: String = row.get(0)?;
+            let path_str: String = row.get(1)?;
+            let (file_meta, stored_adapter, stored_schema, data) = decode_row(agent, row, 2)?;
             if stored_adapter == adapter_ver && stored_schema == schema_ver {
                 entries.push(CacheEntry {
+                    roots_fingerprint: roots_fp,
                     canonical_path: PathBuf::from(path_str),
                     file_meta,
                     data,
@@ -408,9 +447,9 @@ impl DiscoveryCache {
         self.write_batch(entries, UPSERT_SQL)
     }
 
-    /// Inserts a batch of cache entries only where `canonical_path` is not already present,
-    /// so partial header-only peeks never overwrite complete reconciled rows or
-    /// `may_have_external_copies = true` rows.
+    /// Inserts a batch of cache entries only where `(roots_fingerprint, canonical_path)` is
+    /// not already present, so partial header-only peeks never overwrite complete reconciled
+    /// rows or `may_have_external_copies = true` rows.
     pub fn put_if_absent_batch(&mut self, entries: &[CacheEntry]) -> Result<(), CacheError> {
         self.write_batch(entries, PUT_IF_ABSENT_SQL)
     }
@@ -436,6 +475,7 @@ impl DiscoveryCache {
                 let first_ts = entry.data.first_ts_ns.map(|ns| ns.to_string());
                 let last_ts = entry.data.last_ts_ns.map(|ns| ns.to_string());
                 stmt.execute(params![
+                    entry.roots_fingerprint.as_str(),
                     path_str,
                     u64_to_sql(entry.file_meta.len),
                     entry.file_meta.mtime_ns.to_string(),
@@ -585,7 +625,7 @@ fn validate_schema(conn: &Connection) -> Result<(), CacheError> {
         .into());
     }
     conn.prepare(
-        "SELECT canonical_path, file_len, mtime_ns, dev, ino, \
+        "SELECT roots_fingerprint, canonical_path, file_len, mtime_ns, dev, ino, \
                 adapter_version, schema_version, agent, thread_id, \
                 native_session, parent_thread, linked_threads_json, \
                 project_known, project, first_ts_ns, last_ts_ns, \
@@ -758,20 +798,26 @@ fn remove_sqlite_sidecars(path: &Path) -> Result<(), std::io::Error> {
 }
 
 /// Queries optional read-only `conversation_summaries.db` files directly under
-/// `app_data_roots` to find every transitive descendant conversation ID of `root_conv_id`
-/// for fast `--current` Antigravity discovery (`uro-kxna`).
+/// `app_data_roots` to find every other conversation ID in `root_conv_id`'s undirected
+/// connected component (parents, ancestors, descendants, and siblings) for fast `--current`
+/// Antigravity discovery (`uro-kxna`).
+///
+/// Including parents/ancestors ensures child conversations never emit spurious
+/// `thread-orphan` diagnostics when `--current` runs inside a subagent under either
+/// `--scope self` or `--scope descendants`, matching the undirected connected-component
+/// retention of `antigravity_catalog_sources` on a full walk.
 ///
 /// Returns `None` if any `conversation_summaries.db` failed to open or query, or exceeded
 /// the row safety ceiling, so the caller falls back safely to a full root walk.
-pub fn antigravity_descendant_ids(
+pub fn antigravity_family_ids(
     app_data_roots: &[PathBuf],
     root_conv_id: &str,
 ) -> Option<BTreeSet<String>> {
     const MAX_ROWS: usize = 1_000_000;
-    antigravity_descendant_ids_with_max_rows(app_data_roots, root_conv_id, MAX_ROWS)
+    antigravity_family_ids_with_max_rows(app_data_roots, root_conv_id, MAX_ROWS)
 }
 
-fn antigravity_descendant_ids_with_max_rows(
+fn antigravity_family_ids_with_max_rows(
     app_data_roots: &[PathBuf],
     root_conv_id: &str,
     max_rows: usize,
@@ -797,7 +843,7 @@ fn antigravity_descendant_ids_with_max_rows(
         db_paths.insert(candidate);
     }
 
-    let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut neighbors: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for db_path in db_paths {
         let conn = open_readonly_summary_db(&db_path).ok()?;
         let table_sql: String = conn
@@ -835,24 +881,25 @@ fn antigravity_descendant_ids_with_max_rows(
             {
                 continue;
             }
-            children_by_parent.entry(parent).or_default().push(child);
+            neighbors.entry(parent.clone()).or_default().push(child.clone());
+            neighbors.entry(child).or_default().push(parent);
         }
     }
 
-    let mut descendants = BTreeSet::new();
+    let mut family = BTreeSet::new();
     let mut queue = VecDeque::from([root_conv_id.to_owned()]);
     let mut visited = BTreeSet::from([root_conv_id.to_owned()]);
     while let Some(current) = queue.pop_front() {
-        if let Some(children) = children_by_parent.get(&current) {
-            for child in children {
-                if visited.insert(child.clone()) {
-                    descendants.insert(child.clone());
-                    queue.push_back(child.clone());
+        if let Some(adjacent) = neighbors.get(&current) {
+            for next in adjacent {
+                if visited.insert(next.clone()) {
+                    family.insert(next.clone());
+                    queue.push_back(next.clone());
                 }
             }
         }
     }
-    Some(descendants)
+    Some(family)
 }
 
 fn open_readonly_summary_db(path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -882,11 +929,13 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        CACHE_FILENAME, CacheEntry, CachedSourceMeta, DiscoveryCache, antigravity_descendant_ids,
-        resolve_cache_path,
+        CACHE_FILENAME, CacheEntry, CachedSourceMeta, DiscoveryCache, antigravity_family_ids,
+        resolve_cache_path, roots_fingerprint,
     };
     use crate::selection::Agent;
     use crate::sources::roots::SourceFileMeta;
+
+    const TEST_ROOTS_FP: &str = "test-roots-fp";
 
     fn sample_meta() -> SourceFileMeta {
         SourceFileMeta { len: 4096, mtime_ns: 1_790_000_000_123_456_789, dev: 42, ino: 9001 }
@@ -894,6 +943,7 @@ mod tests {
 
     fn sample_entry(path: &str, agent: Agent, meta: SourceFileMeta) -> CacheEntry {
         CacheEntry {
+            roots_fingerprint: TEST_ROOTS_FP.to_owned(),
             canonical_path: PathBuf::from(path),
             file_meta: meta,
             data: CachedSourceMeta {
@@ -933,9 +983,15 @@ mod tests {
 
         // Exact fingerprint hits.
         let hits = cache
-            .get_many(Agent::Codex, &[(entry.canonical_path.as_path(), meta)])
+            .get_many(Agent::Codex, TEST_ROOTS_FP, &[(entry.canonical_path.as_path(), meta)])
             .expect("get_many");
         assert_eq!(hits.get(&entry.canonical_path), Some(&entry.data));
+
+        // Different discovery root set misses (isolates subset `--source` runs).
+        let other_roots = cache
+            .get_many(Agent::Codex, "other-roots-fp", &[(entry.canonical_path.as_path(), meta)])
+            .expect("get_many");
+        assert!(other_roots.is_empty());
 
         // Changing any fingerprint field misses.
         for changed in [
@@ -945,14 +1001,14 @@ mod tests {
             SourceFileMeta { ino: meta.ino + 1, ..meta },
         ] {
             let miss = cache
-                .get_many(Agent::Codex, &[(entry.canonical_path.as_path(), changed)])
+                .get_many(Agent::Codex, TEST_ROOTS_FP, &[(entry.canonical_path.as_path(), changed)])
                 .expect("get_many");
             assert!(miss.is_empty(), "expected miss for {changed:?}");
         }
 
         // Wrong agent misses.
         let wrong_agent = cache
-            .get_many(Agent::Claude, &[(entry.canonical_path.as_path(), meta)])
+            .get_many(Agent::Claude, TEST_ROOTS_FP, &[(entry.canonical_path.as_path(), meta)])
             .expect("get_many");
         assert!(wrong_agent.is_empty());
 
@@ -963,6 +1019,20 @@ mod tests {
         drop(cache);
         let rebuilt = DiscoveryCache::open(&db_path, true).expect("rebuild");
         assert!(rebuilt.entries_for_agent(Agent::Codex).expect("empty after rebuild").is_empty());
+    }
+
+    #[test]
+    fn roots_fingerprint_is_order_independent_and_isolates_subsets() {
+        let dir = tempdir().expect("tempdir");
+        let root_a = dir.path().join("a");
+        let root_b = dir.path().join("b");
+        fs::create_dir_all(&root_a).expect("mkdir a");
+        fs::create_dir_all(&root_b).expect("mkdir b");
+        assert_eq!(
+            roots_fingerprint(&[root_a.clone(), root_b.clone()]),
+            roots_fingerprint(&[root_b, root_a.clone()])
+        );
+        assert_ne!(roots_fingerprint(std::slice::from_ref(&root_a)), roots_fingerprint(&[]));
     }
 
     #[test]
@@ -979,8 +1049,11 @@ mod tests {
         cache.upsert_batch(&entries).expect("bulk upsert");
         let keys: Vec<(&std::path::Path, SourceFileMeta)> =
             entries.iter().map(|e| (e.canonical_path.as_path(), e.file_meta)).collect();
-        let hits = cache.get_many(Agent::Claude, &keys).expect("bulk get_many");
+        let hits = cache.get_many(Agent::Claude, TEST_ROOTS_FP, &keys).expect("bulk get_many");
         assert_eq!(hits.len(), 300);
+        let wrong_roots =
+            cache.get_many(Agent::Claude, "other-roots-fp", &keys).expect("bulk wrong roots");
+        assert!(wrong_roots.is_empty());
     }
 
     #[test]
@@ -1032,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_descendant_ids_finds_transitive_children_and_bails_on_corrupt_db() {
+    fn antigravity_family_ids_finds_parents_descendants_and_bails_on_corrupt_db() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("conversation_summaries.db");
         let conn = rusqlite::Connection::open(&db_path).expect("open db");
@@ -1049,17 +1122,22 @@ mod tests {
         .expect("seed db");
         drop(conn);
 
-        let desc = antigravity_descendant_ids(&[dir.path().to_owned()], "root")
-            .expect("descendants resolved");
-        assert_eq!(desc, ["child-1", "grand-1"].into_iter().map(str::to_owned).collect());
+        let from_root = antigravity_family_ids(&[dir.path().to_owned()], "root")
+            .expect("family resolved from root");
+        assert_eq!(from_root, ["child-1", "grand-1"].into_iter().map(str::to_owned).collect());
+
+        // Starting from a child/grandchild also includes its parent and ancestors (B2).
+        let from_grand = antigravity_family_ids(&[dir.path().to_owned()], "grand-1")
+            .expect("family resolved from grandchild");
+        assert_eq!(from_grand, ["child-1", "root"].into_iter().map(str::to_owned).collect());
 
         // Corrupt DB returns None so caller falls back safely to full walk.
         fs::write(&db_path, b"corrupt sqlite").expect("corrupt db");
-        assert!(antigravity_descendant_ids(&[dir.path().to_owned()], "root").is_none());
+        assert!(antigravity_family_ids(&[dir.path().to_owned()], "root").is_none());
     }
 
     #[test]
-    fn antigravity_descendant_ids_returns_none_when_row_ceiling_exceeded() {
+    fn antigravity_family_ids_returns_none_when_row_ceiling_exceeded() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("conversation_summaries.db");
         let conn = rusqlite::Connection::open(&db_path).expect("open db");
@@ -1077,13 +1155,13 @@ mod tests {
 
         // Within ceiling succeeds.
         let within =
-            super::antigravity_descendant_ids_with_max_rows(&[dir.path().to_owned()], "root", 3)
+            super::antigravity_family_ids_with_max_rows(&[dir.path().to_owned()], "root", 3)
                 .expect("exact ceiling succeeds");
         assert_eq!(within, ["c1", "c2", "c3"].into_iter().map(str::to_owned).collect());
 
         // Exceeding ceiling returns None (full-walk fallback), never a truncated set.
         assert!(
-            super::antigravity_descendant_ids_with_max_rows(&[dir.path().to_owned()], "root", 2)
+            super::antigravity_family_ids_with_max_rows(&[dir.path().to_owned()], "root", 2)
                 .is_none()
         );
     }
@@ -1113,6 +1191,7 @@ mod tests {
         let hits = cache
             .get_many(
                 Agent::Codex,
+                TEST_ROOTS_FP,
                 &[
                     (complete.canonical_path.as_path(), meta),
                     (brand_new.canonical_path.as_path(), meta),
@@ -1155,7 +1234,11 @@ mod tests {
         let entry = sample_entry("/tmp/fresh.jsonl", Agent::Codex, sample_meta());
         rebuilt.upsert_batch(std::slice::from_ref(&entry)).expect("upsert after rebuild");
         let hits = rebuilt
-            .get_many(Agent::Codex, &[(entry.canonical_path.as_path(), sample_meta())])
+            .get_many(
+                Agent::Codex,
+                TEST_ROOTS_FP,
+                &[(entry.canonical_path.as_path(), sample_meta())],
+            )
             .expect("get_many");
         assert_eq!(hits.get(&entry.canonical_path), Some(&entry.data));
     }
