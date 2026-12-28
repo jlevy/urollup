@@ -4311,24 +4311,6 @@ fn execute(
     let per_thread_windows = if selector_entries.iter().any(|entry| entry.window.is_some()) {
         let mut map: ThreadWindowMap =
             selected.iter().cloned().map(|id| (id, Vec::new())).collect();
-        if let Some(current) = &query.current {
-            let root_id = corpus
-                .index
-                .resolve_for_agent(&current.selector, current.agent)
-                .map_err(|error| Failure::selection(&error))?;
-            let subtree = if scope == Scope::Descendants {
-                corpus.index.with_descendants(BTreeSet::from([root_id]))
-            } else {
-                BTreeSet::from([root_id])
-            };
-            for tid in subtree {
-                if let Some(slot) = map.get_mut(&tid)
-                    && !slot.contains(&window)
-                {
-                    slot.push(window);
-                }
-            }
-        }
         let resolved_ids = corpus
             .index
             .resolve_all(&query.sessions)

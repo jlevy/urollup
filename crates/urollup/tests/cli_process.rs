@@ -5342,6 +5342,136 @@ fn sessions_from_and_sources_from_support_files_stdin_and_per_selector_time_boun
 }
 
 #[test]
+fn current_combined_with_bounded_sessions_from_preserves_per_selector_bounds() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let root = sandbox.path().join("claude/projects/-Users-dev-proj");
+    std::fs::create_dir_all(root.join("coord/subagents")).unwrap();
+
+    // Coordinator: 09:00Z (110 tokens) and 15:00Z (220 tokens).
+    std::fs::write(
+        root.join("coord.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u1","sessionId":"coord","requestId":"r1","cwd":"/Users/dev/proj","timestamp":"2026-10-05T09:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u2","sessionId":"coord","requestId":"r2","cwd":"/Users/dev/proj","timestamp":"2026-10-05T15:00:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    // Descendant subagent: 09:30Z (33 tokens) and 16:00Z (44 tokens).
+    std::fs::write(
+        root.join("coord/subagents/agent-sub1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","isSidechain":true,"agentId":"sub1","uuid":"u3","sessionId":"coord","requestId":"r3","cwd":"/Users/dev/proj","timestamp":"2026-10-05T09:30:00Z","message":{"id":"m3","model":"claude-opus-5-5","usage":{"input_tokens":30,"output_tokens":3}}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"agentId":"sub1","uuid":"u4","sessionId":"coord","requestId":"r4","cwd":"/Users/dev/proj","timestamp":"2026-10-05T16:00:00Z","message":{"id":"m4","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":4}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    // Unrelated session listed in `--sessions-from` (excluded by `--current` intersection).
+    std::fs::write(
+        root.join("worker1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u5","sessionId":"worker1","requestId":"r5","cwd":"/Users/dev/proj","timestamp":"2026-10-05T15:30:00Z","message":{"id":"m5","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":5}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let sessions_list = sandbox.path().join("sessions.tsv");
+    std::fs::write(&sessions_list, "coord\t2026-10-05T12:00:00Z\t2026-10-05T17:00:00Z\nworker1\n")
+        .unwrap();
+
+    let run_current = |subcommand: &str, extra_args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+        for var in [
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "PI_SESSION_ID",
+            "PI_SESSION_FILE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.args([
+            subcommand,
+            "--current",
+            "--source",
+            root.to_str().unwrap(),
+            "--sessions-from",
+            sessions_list.to_str().unwrap(),
+            "--no-default-sources",
+            "--no-cache",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+        ])
+        .args(extra_args)
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "coord")
+        .output()
+        .expect("urollup runs")
+    };
+
+    // 1. Per-selector bound applies to `--current` and its descendants (drops 09:00Z, 09:30Z,
+    //    and non-current `worker1`), leaving coord 15:00Z (220) + sub1 16:00Z (44) = 264.
+    let bounded = run_current("report", &[]);
+    assert_eq!(bounded.status.code(), Some(0), "{}", String::from_utf8_lossy(&bounded.stderr));
+    let bounded_doc: serde_json::Value = serde_json::from_slice(&bounded.stdout).expect("json");
+    assert_eq!(bounded_doc["totals"]["requests"]["owned"], 2);
+    assert_eq!(bounded_doc["totals"]["tokens"]["total"], 264);
+
+    // 2. Overlapping global + per-selector sub-window `[08:00Z, 15:30Z) ∩ [12:00Z, 17:00Z)`
+    //    = `[12:00Z, 15:30Z)` keeps only coord 15:00Z (220), dropping both earlier requests
+    //    (09:00Z, 09:30Z) and sub1 16:00Z.
+    let subwindow = run_current(
+        "report",
+        &["--since", "2026-10-05T08:00:00Z", "--until", "2026-10-05T15:30:00Z"],
+    );
+    assert_eq!(subwindow.status.code(), Some(0), "{}", String::from_utf8_lossy(&subwindow.stderr));
+    let subwindow_doc: serde_json::Value = serde_json::from_slice(&subwindow.stdout).expect("json");
+    assert_eq!(subwindow_doc["totals"]["requests"]["owned"], 1);
+    assert_eq!(subwindow_doc["totals"]["tokens"]["total"], 220);
+
+    // 3. Disjoint global + per-selector window `[, 11:00Z) ∩ [12:00Z, 17:00Z)` = ∅ yields
+    //    zero matched requests rather than falling back to the global window.
+    let disjoint = run_current("report", &["--until", "2026-10-05T11:00:00Z"]);
+    assert_eq!(disjoint.status.code(), Some(0), "{}", String::from_utf8_lossy(&disjoint.stderr));
+    let disjoint_doc: serde_json::Value = serde_json::from_slice(&disjoint.stdout).expect("json");
+    assert_eq!(disjoint_doc["totals"]["requests"]["owned"], 0);
+    assert!(disjoint_doc["totals"]["tokens"]["total"].is_null());
+
+    let disjoint_daily = run_current("daily", &["--until", "2026-10-05T11:00:00Z"]);
+    assert_eq!(
+        disjoint_daily.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&disjoint_daily.stderr)
+    );
+    let disjoint_daily_doc: serde_json::Value =
+        serde_json::from_slice(&disjoint_daily.stdout).expect("json");
+    assert!(disjoint_daily_doc["rows"].as_array().unwrap().is_empty());
+
+    let disjoint_sessions = run_current("sessions", &["--until", "2026-10-05T11:00:00Z"]);
+    assert_eq!(
+        disjoint_sessions.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&disjoint_sessions.stderr)
+    );
+    let disjoint_sessions_doc: serde_json::Value =
+        serde_json::from_slice(&disjoint_sessions.stdout).expect("json");
+    let rows = disjoint_sessions_doc["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|row| row["requests"]["owned"] == 0 && row["tokens"]["total"].is_null())
+    );
+}
+
+#[test]
 fn urollup_extra_sources_adds_roots_by_default_and_is_ignored_with_no_default_sources() {
     let sandbox = tempfile::tempdir().expect("tempdir");
     let empty_home = sandbox.path().join("empty-home");
