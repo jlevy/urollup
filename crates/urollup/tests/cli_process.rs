@@ -3367,6 +3367,22 @@ fn explicit_source_accepts_usage_free_legacy_dir_and_rejects_empty_dir() {
     ]);
     assert_eq!(err_out.status.code(), Some(1));
     assert!(err_out.stdout.is_empty());
+
+    // 4. Directory containing only non-log files (e.g. `.txt`) still errors with exit 1.
+    let txt_dir = sandbox.path().join("only-txt");
+    std::fs::create_dir_all(&txt_dir).expect("txt dir");
+    std::fs::write(txt_dir.join("notes.txt"), "not a usage log\n").expect("write txt");
+    let txt_out = urollup(&[
+        "report",
+        "--source",
+        txt_dir.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(txt_out.status.code(), Some(1));
+    assert!(txt_out.stdout.is_empty());
 }
 
 #[test]
@@ -3567,7 +3583,7 @@ fn current_fast_path_matches_full_walk_across_claude_codex_and_antigravity() {
         ("codex", "CODEX_THREAD_ID", cx_curr, 270, 210),
         ("antigravity", "ANTIGRAVITY_CONVERSATION_ID", ag_curr, 390, 310),
     ] {
-        // Descendants scope: `--current` fast path matches `--session --no-cache` full walk!
+        // Descendants scope: `--current` matches `--session --no-cache` full walk!
         let fast = run_env(&["report", "--current", "--scope", "descendants"], Some((env_key, id)));
         assert_eq!(
             fast.status.code(),
@@ -3576,10 +3592,20 @@ fn current_fast_path_matches_full_walk_across_claude_codex_and_antigravity() {
             String::from_utf8_lossy(&fast.stderr)
         );
         let fast_err = String::from_utf8_lossy(&fast.stderr);
-        assert!(
-            fast_err.contains(&format!("stats: discovery_fast_path={agent}")),
-            "expected fast path for {agent}: {fast_err}"
-        );
+        if agent == "codex" {
+            // Codex `--scope descendants` does a full Codex-only walk (skipping Claude &
+            // Antigravity completely) so newly spawned subagents/forks are never missed.
+            assert!(
+                fast_err.contains("agent=claude sources=0")
+                    && fast_err.contains("agent=antigravity sources=0"),
+                "codex --current must still skip other agents: {fast_err}"
+            );
+        } else {
+            assert!(
+                fast_err.contains(&format!("stats: discovery_fast_path={agent}")),
+                "expected fast path for {agent}: {fast_err}"
+            );
+        }
         let full =
             run_env(&["report", "--session", id, "--scope", "descendants", "--no-cache"], None);
         assert_eq!(full.status.code(), Some(0));
@@ -3589,10 +3615,415 @@ fn current_fast_path_matches_full_walk_across_claude_codex_and_antigravity() {
         assert_eq!(fast_doc["totals"], full_doc["totals"], "{agent} fast == full");
         assert_eq!(fast_doc["pricing"], full_doc["pricing"], "{agent} pricing fast == full");
 
-        // Self scope:
+        // Self scope: all three agents activate their sound fast path!
         let fast_self = run_env(&["report", "--current", "--scope", "self"], Some((env_key, id)));
         assert_eq!(fast_self.status.code(), Some(0));
+        let self_err = String::from_utf8_lossy(&fast_self.stderr);
+        assert!(
+            self_err.contains(&format!("stats: discovery_fast_path={agent}")),
+            "expected --scope self fast path for {agent}: {self_err}"
+        );
         let self_doc: serde_json::Value = serde_json::from_slice(&fast_self.stdout).expect("json");
         assert_eq!(self_doc["totals"]["tokens"]["total"], expected_self_total, "{agent} self");
     }
+
+    // Newly spawned Codex subagent (created AFTER cache warming) must NEVER be missed by
+    // `--current --scope descendants`, and a newly added Codex twin/duplicate for `cx_curr`
+    // must NEVER be missed by `--current --scope self`.
+    let cx_new_sub = "019f0000-0000-7000-8000-008000000009";
+    std::fs::write(
+        codex_day.join(format!("rollout-2026-10-05T10-05-00-{cx_new_sub}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-10-05T10:05:00Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:05:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:05:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":45,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":50}},"last_token_usage":{{"input_tokens":45,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":50}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_new_sub,
+            par = cx_curr,
+        ),
+    )
+    .expect("write newly spawned codex subagent");
+
+    let desc_after_spawn = run_env(
+        &["report", "--current", "--scope", "descendants"],
+        Some(("CODEX_THREAD_ID", cx_curr)),
+    );
+    assert_eq!(desc_after_spawn.status.code(), Some(0));
+    let desc_doc: serde_json::Value =
+        serde_json::from_slice(&desc_after_spawn.stdout).expect("json");
+    assert_eq!(
+        desc_doc["totals"]["tokens"]["total"], 320,
+        "newly spawned Codex subagent (+50) must be included in --current --scope descendants"
+    );
+
+    // Add a duplicate rollout in `archived_sessions/` for `cx_curr` after cache warming;
+    // `--current --scope self` must still discover it and match `--session --no-cache`.
+    let archived = codex_home.join("archived_sessions");
+    std::fs::create_dir_all(&archived).expect("archived dir");
+    std::fs::copy(
+        codex_day.join(format!("rollout-2026-10-05T10-00-00-{cx_curr}.jsonl")),
+        archived.join(format!("rollout-2026-10-05T10-00-00-{cx_curr}.jsonl")),
+    )
+    .expect("copy archived twin");
+    let self_with_dup =
+        run_env(&["report", "--current", "--scope", "self"], Some(("CODEX_THREAD_ID", cx_curr)));
+    let full_self_with_dup =
+        run_env(&["report", "--session", cx_curr, "--scope", "self", "--no-cache"], None);
+    assert_eq!(self_with_dup.status.code(), Some(0));
+    let self_dup_doc: serde_json::Value =
+        serde_json::from_slice(&self_with_dup.stdout).expect("json");
+    let full_dup_doc: serde_json::Value =
+        serde_json::from_slice(&full_self_with_dup.stdout).expect("json");
+    assert_eq!(self_dup_doc["totals"], full_dup_doc["totals"]);
+    assert_eq!(self_dup_doc["diagnostics"], full_dup_doc["diagnostics"]);
+}
+
+#[test]
+fn partial_runs_and_header_peeks_do_not_poison_cache_entries() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // Codex parent + child where child has a `FormatDrift` (future cli_version) so complete
+    // cache row sets `may_have_external_copies = 1`, plus an orphan subdir missing parent.
+    let codex_home = sandbox.path().join("codex");
+    let day = codex_home.join("sessions/2026/09/01");
+    std::fs::create_dir_all(&day).expect("day dir");
+    let cx_par = "019f0000-0000-7000-8000-009000000001";
+    let cx_child = "019f0000-0000-7000-8000-009000000002";
+    let child_path = day.join(format!("rollout-2026-09-01T10-05-00-{cx_child}.jsonl"));
+    std::fs::write(
+        day.join(format!("rollout-2026-09-01T10-00-00-{cx_par}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj-a"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj-a","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}},"last_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_par
+        ),
+    )
+    .expect("write parent");
+    std::fs::write(
+        &child_path,
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:05:00Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj-a","cli_version":"99.0.0"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:05:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj-a","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:05:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":40,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":50}},"last_token_usage":{{"input_tokens":40,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":50}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_child,
+            par = cx_par
+        ),
+    )
+    .expect("write child");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args(["--no-default-sources", "--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // 1. Run a single-file partial `--source` on the child alone (orphaned) FIRST:
+    //    must NOT populate a poisoned row that hides parent linkage or safety flags.
+    let single = run(&["report", "--all", "--source", child_path.to_str().unwrap()]);
+    assert_eq!(single.status.code(), Some(0));
+
+    // 2. Full run populates complete cache rows (with `may_have_external_copies = 1` on child
+    //    because of `FormatDrift`).
+    let full = run(&["report", "--all", "--source", codex_home.to_str().unwrap()]);
+    assert_eq!(full.status.code(), Some(0));
+
+    // 3. A `--project other` run triggers Codex header peeks on `child_path` (which is marked
+    //    `may_have_external_copies = 1` so `narrow_codex_by_project_with_cache` re-peeks it and
+    //    emits a `header_upsert`). `put_if_absent_batch` must NOT clobber the complete row!
+    let proj_other =
+        run(&["report", "--project", "other", "--source", codex_home.to_str().unwrap()]);
+    assert_eq!(proj_other.status.code(), Some(0));
+
+    // 4. Subsequent `--all --since 2026-09-10` with cache MUST still match `--no-cache`
+    //    (including the `FormatDrift` diagnostic from the older child file!).
+    let cached_since = run(&[
+        "report",
+        "--all",
+        "--since",
+        "2026-09-10",
+        "--source",
+        codex_home.to_str().unwrap(),
+    ]);
+    let uncached_since = run(&[
+        "report",
+        "--all",
+        "--since",
+        "2026-09-10",
+        "--no-cache",
+        "--source",
+        codex_home.to_str().unwrap(),
+    ]);
+    assert_eq!(cached_since.status.code(), Some(0));
+    assert_eq!(uncached_since.status.code(), Some(0));
+    let cached_doc: serde_json::Value =
+        serde_json::from_slice(&cached_since.stdout).expect("cached json");
+    let uncached_doc: serde_json::Value =
+        serde_json::from_slice(&uncached_since.stdout).expect("uncached json");
+    assert_eq!(cached_doc["diagnostics"], uncached_doc["diagnostics"]);
+    assert_eq!(cached_doc["coverage"], uncached_doc["coverage"]);
+    assert_eq!(cached_doc["totals"], uncached_doc["totals"]);
+    assert!(
+        !cached_doc["diagnostics"].as_array().unwrap().is_empty(),
+        "FormatDrift diagnostic must survive warm cache + header peek + --since"
+    );
+}
+
+#[test]
+fn since_pruning_is_sound_for_backdated_antigravity_and_late_claude_foreign_session() {
+    use std::fmt::Write as _;
+
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // 1. Backdated Antigravity file: file mtime is in 2020, while `created_at` is 2026-09-10.
+    let ag_root = sandbox.path().join("antigravity");
+    let ag_id = "11111111-1111-4111-8111-00000000d001";
+    let ag_dir = ag_root.join("brain").join(ag_id).join(".system_generated/logs");
+    std::fs::create_dir_all(&ag_dir).expect("ag dir");
+    let ag_file = ag_dir.join("transcript.jsonl");
+    std::fs::write(
+        &ag_file,
+        concat!(
+            r#"{"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-09-10T10:00:00Z","model":"gemini-4-neon-high","input_tokens":123,"cache_read_tokens":0,"output_tokens":7}"#,
+            "\n"
+        ),
+    )
+    .expect("write ag");
+    let old_mtime =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+    std::fs::File::options()
+        .write(true)
+        .open(&ag_file)
+        .expect("open ag")
+        .set_modified(old_mtime)
+        .expect("backdate mtime");
+
+    // 2. Claude: old original session (Sept 1), plus an uncached resumed session whose foreign
+    //    `sessionId` only appears past line 32 (line 36).
+    let claude_root = sandbox.path().join("claude");
+    let claude_proj = claude_root.join("projects/-Users-dev-proj");
+    std::fs::create_dir_all(&claude_proj).expect("claude dir");
+    std::fs::write(
+        claude_proj.join("sess-orig.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-orig-late","sessionId":"sess-orig","requestId":"r-orig-late","cwd":"/Users/dev/proj","timestamp":"2026-09-01T10:00:00Z","message":{"id":"m-orig-late","model":"claude-opus-5-5","usage":{"input_tokens":80,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write orig");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args([
+                "--source",
+                ag_root.to_str().unwrap(),
+                "--source",
+                claude_root.to_str().unwrap(),
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // Warm cache with only `ag_file` and `sess-orig.jsonl` present.
+    let warm = run(&["report", "--all"]);
+    assert_eq!(warm.status.code(), Some(0));
+
+    // Now add a brand-new (uncached!) Claude resumed file with 35 filler lines before a
+    // replayed record referencing `sess-orig` at line 36 (past the 32-line peek window!).
+    let mut resumed_body = String::new();
+    for i in 0..35 {
+        let _ = writeln!(
+            resumed_body,
+            r#"{{"type":"user","sessionId":"sess-late-resume","timestamp":"2026-09-10T10:00:{i:02}Z","message":{{"role":"user","content":"pad-{i}"}}}}"#
+        );
+    }
+    // Replayed Sept 1 record referencing `sess-orig` (should be excluded as copy, NOT double-counted,
+    // and NOT emit `copy-without-original` because `sess-orig.jsonl` must NOT be pruned!).
+    resumed_body.push_str(
+        r#"{"type":"assistant","uuid":"u-orig-late","sessionId":"sess-orig","requestId":"r-orig-late","cwd":"/Users/dev/proj","timestamp":"2026-09-10T10:01:00Z","message":{"id":"m-orig-late","model":"claude-opus-5-5","usage":{"input_tokens":80,"output_tokens":20}}}"#,
+    );
+    resumed_body.push('\n');
+    resumed_body.push_str(
+        r#"{"type":"assistant","uuid":"u-own-late","sessionId":"sess-late-resume","requestId":"r-own-late","cwd":"/Users/dev/proj","timestamp":"2026-09-10T10:02:00Z","message":{"id":"m-own-late","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":10}}}"#,
+    );
+    resumed_body.push('\n');
+    std::fs::write(claude_proj.join("sess-late-resume.jsonl"), resumed_body)
+        .expect("write late resumed");
+
+    let uncached = run(&["report", "--all", "--since", "2026-09-05", "--no-cache"]);
+    let cached = run(&["report", "--all", "--since", "2026-09-05"]);
+    assert_eq!(uncached.status.code(), Some(0));
+    assert_eq!(cached.status.code(), Some(0));
+
+    let uncached_doc: serde_json::Value =
+        serde_json::from_slice(&uncached.stdout).expect("uncached json");
+    let cached_doc: serde_json::Value =
+        serde_json::from_slice(&cached.stdout).expect("cached json");
+
+    // Backdated Antigravity (130) + Claude own request (210) = 340 tokens under BOTH modes!
+    assert_eq!(uncached_doc["totals"]["tokens"]["total"], 340);
+    assert_eq!(cached_doc["totals"], uncached_doc["totals"]);
+    assert_eq!(cached_doc["coverage"], uncached_doc["coverage"]);
+    assert_eq!(cached_doc["diagnostics"], uncached_doc["diagnostics"]);
+}
+
+#[test]
+fn since_pruning_preserves_older_limit_observations_coverage_gaps_and_format_drift() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+    let codex_home = sandbox.path().join("codex");
+    let day = codex_home.join("sessions/2026/09/01");
+    std::fs::create_dir_all(&day).expect("codex dir");
+
+    // Older file 1 (Sept 1): carries a `rate_limits` ProviderLimitObservation.
+    let cx_limit = "019f0000-0000-7000-8000-00a000000001";
+    std::fs::write(
+        day.join(format!("rollout-2026-09-01T09-00-00-{cx_limit}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T09:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T09:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T09:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}},"last_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}}}},"rate_limits":{{"limit_id":"codex","primary":{{"used_percent":42.0,"window_minutes":300,"resets_at":1788264000}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_limit
+        ),
+    )
+    .expect("write limit file");
+
+    // Older file 2 (Sept 1): carries a `CoverageGap` (inclusive input underflow: input < cached).
+    let cx_gap = "019f0000-0000-7000-8000-00a000000002";
+    std::fs::write(
+        day.join(format!("rollout-2026-09-01T10-00-00-{cx_gap}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":10,"cached_input_tokens":50,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":15}},"last_token_usage":{{"input_tokens":10,"cached_input_tokens":50,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":15}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_gap
+        ),
+    )
+    .expect("write gap file");
+
+    // Older file 3 (Sept 1): carries a `FormatDrift` diagnostic (future `cli_version`).
+    let cx_drift = "019f0000-0000-7000-8000-00a000000003";
+    std::fs::write(
+        day.join(format!("rollout-2026-09-01T11-00-00-{cx_drift}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T11:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj","cli_version":"99.0.0"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T11-00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T11-00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":25}},"last_token_usage":{{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":25}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_drift
+        ),
+    )
+    .expect("write drift file");
+
+    // Recent file (Sept 10): clean session inside `--since`.
+    let cx_recent = "019f0000-0000-7000-8000-00a000000004";
+    std::fs::write(
+        day.join(format!("rollout-2026-09-10T10-00-00-{cx_recent}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-10T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":0,"total_tokens":125}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":0,"total_tokens":125}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_recent
+        ),
+    )
+    .expect("write recent file");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args([
+                "--source",
+                codex_home.to_str().unwrap(),
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // Warm the cache first.
+    let warm = run(&["report", "--all"]);
+    assert_eq!(warm.status.code(), Some(0));
+
+    // Compare warm cached `--all --since 2026-09-05` vs `--no-cache`.
+    let uncached = run(&["report", "--all", "--since", "2026-09-05", "--no-cache"]);
+    let cached = run(&["report", "--all", "--since", "2026-09-05"]);
+    assert_eq!(uncached.status.code(), Some(0));
+    assert_eq!(cached.status.code(), Some(0));
+
+    let uncached_doc: serde_json::Value =
+        serde_json::from_slice(&uncached.stdout).expect("uncached json");
+    let cached_doc: serde_json::Value =
+        serde_json::from_slice(&cached.stdout).expect("cached json");
+
+    assert_eq!(cached_doc["totals"], uncached_doc["totals"]);
+    assert_eq!(cached_doc["coverage"], uncached_doc["coverage"]);
+    assert_eq!(cached_doc["diagnostics"], uncached_doc["diagnostics"]);
+    assert!(
+        cached_doc["coverage"]["limit_observations"].as_u64().unwrap_or(0) >= 1,
+        "older limit observation must remain counted: {}",
+        cached_doc["coverage"]
+    );
+    assert!(
+        !cached_doc["coverage"]["gaps"].as_array().unwrap().is_empty(),
+        "older coverage gap must remain reported: {}",
+        cached_doc["coverage"]
+    );
+    assert!(
+        cached_doc["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "format-drift"),
+        "older format-drift diagnostic must remain reported: {}",
+        cached_doc["diagnostics"]
+    );
 }

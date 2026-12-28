@@ -1198,7 +1198,7 @@ fn open_readonly_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
 /// Percent-encodes a filesystem path for a SQLite `file:` URI, handling Windows verbatim
 /// (`\\?\C:\...`, `\\?\UNC\server\share\...`), UNC (`\\server\share\...` / `//...`), and
 /// drive paths cleanly without triggering SQLite's `invalid uri authority` check.
-fn encode_sqlite_uri_path(raw: &str) -> String {
+pub(crate) fn encode_sqlite_uri_path(raw: &str) -> String {
     let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         // Empty URI authority (`file://`) followed by `//server/share/...` -> `file:////...`.
         format!("////{}", unc.replace('\\', "/"))

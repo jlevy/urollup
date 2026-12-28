@@ -179,19 +179,96 @@ CREATE INDEX IF NOT EXISTS idx_discovery_cache_agent_thread
     ON discovery_cache (agent, thread_id);
 ";
 
+const EXPECTED_COLUMNS: [&str; 19] = [
+    "canonical_path",
+    "file_len",
+    "mtime_ns",
+    "dev",
+    "ino",
+    "adapter_version",
+    "schema_version",
+    "agent",
+    "thread_id",
+    "native_session",
+    "parent_thread",
+    "linked_threads_json",
+    "project_known",
+    "project",
+    "first_ts_ns",
+    "last_ts_ns",
+    "has_usage",
+    "may_have_external_copies",
+    "timestamps_complete",
+];
+
+const UPSERT_SQL: &str = "\
+INSERT INTO discovery_cache (
+    canonical_path, file_len, mtime_ns, dev, ino,
+    adapter_version, schema_version, agent, thread_id,
+    native_session, parent_thread, linked_threads_json,
+    project_known, project, first_ts_ns, last_ts_ns,
+    has_usage, may_have_external_copies, timestamps_complete
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5,
+    ?6, ?7, ?8, ?9,
+    ?10, ?11, ?12,
+    ?13, ?14, ?15, ?16,
+    ?17, ?18, ?19
+)
+ON CONFLICT(canonical_path) DO UPDATE SET
+    file_len = excluded.file_len,
+    mtime_ns = excluded.mtime_ns,
+    dev = excluded.dev,
+    ino = excluded.ino,
+    adapter_version = excluded.adapter_version,
+    schema_version = excluded.schema_version,
+    agent = excluded.agent,
+    thread_id = excluded.thread_id,
+    native_session = excluded.native_session,
+    parent_thread = excluded.parent_thread,
+    linked_threads_json = excluded.linked_threads_json,
+    project_known = excluded.project_known,
+    project = excluded.project,
+    first_ts_ns = excluded.first_ts_ns,
+    last_ts_ns = excluded.last_ts_ns,
+    has_usage = excluded.has_usage,
+    may_have_external_copies = excluded.may_have_external_copies,
+    timestamps_complete = excluded.timestamps_complete";
+
+const PUT_IF_ABSENT_SQL: &str = "\
+INSERT OR IGNORE INTO discovery_cache (
+    canonical_path, file_len, mtime_ns, dev, ino,
+    adapter_version, schema_version, agent, thread_id,
+    native_session, parent_thread, linked_threads_json,
+    project_known, project, first_ts_ns, last_ts_ns,
+    has_usage, may_have_external_copies, timestamps_complete
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5,
+    ?6, ?7, ?8, ?9,
+    ?10, ?11, ?12,
+    ?13, ?14, ?15, ?16,
+    ?17, ?18, ?19
+)";
+
 impl DiscoveryCache {
     /// Opens (or creates) the SQLite cache at `path`.
     ///
     /// When `rebuild` is `true`, clears all existing entries (and removes/recreates a
-    /// corrupted database file if opening fails).
+    /// corrupted or schema-incompatible regular database file if opening fails).
+    /// Refuses symlinks and non-regular files for the cache directory, DB file, and
+    /// SQLite `-wal`/`-shm` sidecars.
     pub fn open(path: &Path, rebuild: bool) -> Result<Self, CacheError> {
         ensure_cache_parent_dir(path)?;
+        validate_cache_paths(path)?;
         match Self::open_inner(path, rebuild) {
             Ok(cache) => Ok(cache),
             Err(err) if rebuild => {
-                // On explicit `--rebuild-cache`, attempt to replace a corrupt DB file.
-                let _ = fs::remove_file(path);
-                remove_sqlite_sidecars(path);
+                // On explicit `--rebuild-cache`, re-check for symlinks/non-regular files
+                // before removing a corrupt or incompatible DB file and its sidecars.
+                ensure_cache_parent_dir(path)?;
+                validate_cache_paths(path)?;
+                remove_regular_file_if_present(path)?;
+                remove_sqlite_sidecars(path)?;
                 Self::open_inner(path, false).map_err(|_| err)
             }
             Err(err) => Err(err),
@@ -199,20 +276,22 @@ impl DiscoveryCache {
     }
 
     fn open_inner(path: &Path, clear_existing: bool) -> Result<Self, CacheError> {
+        validate_cache_paths(path)?;
+        precreate_private_db_file(path)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
-        restrict_file_permissions(path);
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 5000;")?;
         // WAL improves concurrent read/write performance; fall back cleanly if unsupported.
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         conn.execute_batch(CREATE_SCHEMA_SQL)?;
+        validate_schema(&conn)?;
         if clear_existing {
             conn.execute("DELETE FROM discovery_cache", [])?;
         }
-        restrict_file_permissions(path);
+        restrict_sidecar_permissions(path)?;
         Ok(Self { conn, path: path.to_owned() })
     }
 
@@ -326,45 +405,23 @@ impl DiscoveryCache {
 
     /// Inserts or updates a batch of cache entries in a single transaction.
     pub fn upsert_batch(&mut self, entries: &[CacheEntry]) -> Result<(), CacheError> {
+        self.write_batch(entries, UPSERT_SQL)
+    }
+
+    /// Inserts a batch of cache entries only where `canonical_path` is not already present,
+    /// so partial header-only peeks never overwrite complete reconciled rows or
+    /// `may_have_external_copies = true` rows.
+    pub fn put_if_absent_batch(&mut self, entries: &[CacheEntry]) -> Result<(), CacheError> {
+        self.write_batch(entries, PUT_IF_ABSENT_SQL)
+    }
+
+    fn write_batch(&mut self, entries: &[CacheEntry], sql: &str) -> Result<(), CacheError> {
         if entries.is_empty() {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO discovery_cache (
-                    canonical_path, file_len, mtime_ns, dev, ino,
-                    adapter_version, schema_version, agent, thread_id,
-                    native_session, parent_thread, linked_threads_json,
-                    project_known, project, first_ts_ns, last_ts_ns,
-                    has_usage, may_have_external_copies, timestamps_complete
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9,
-                    ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16,
-                    ?17, ?18, ?19
-                )
-                ON CONFLICT(canonical_path) DO UPDATE SET
-                    file_len = excluded.file_len,
-                    mtime_ns = excluded.mtime_ns,
-                    dev = excluded.dev,
-                    ino = excluded.ino,
-                    adapter_version = excluded.adapter_version,
-                    schema_version = excluded.schema_version,
-                    agent = excluded.agent,
-                    thread_id = excluded.thread_id,
-                    native_session = excluded.native_session,
-                    parent_thread = excluded.parent_thread,
-                    linked_threads_json = excluded.linked_threads_json,
-                    project_known = excluded.project_known,
-                    project = excluded.project,
-                    first_ts_ns = excluded.first_ts_ns,
-                    last_ts_ns = excluded.last_ts_ns,
-                    has_usage = excluded.has_usage,
-                    may_have_external_copies = excluded.may_have_external_copies,
-                    timestamps_complete = excluded.timestamps_complete",
-            )?;
+            let mut stmt = tx.prepare(sql)?;
             let schema_ver = i64::from(CACHE_SCHEMA_VERSION);
             for entry in entries {
                 let Some(path_str) = entry.canonical_path.to_str() else {
@@ -402,6 +459,7 @@ impl DiscoveryCache {
             }
         }
         tx.commit()?;
+        restrict_sidecar_permissions(&self.path)?;
         Ok(())
     }
 }
@@ -489,65 +547,235 @@ const fn sql_to_u64(value: i64) -> u64 {
     u64::from_ne_bytes(value.to_ne_bytes())
 }
 
-fn ensure_cache_parent_dir(path: &Path) -> Result<(), std::io::Error> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
+fn validate_schema(conn: &Connection) -> Result<(), CacheError> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'discovery_cache'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(table_sql) = table_sql else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "discovery_cache is missing or is not a table",
+        )
+        .into());
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        let existed = parent.exists();
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-        if !existed {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+    if table_sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "discovery_cache must not be a virtual table",
+        )
+        .into());
     }
-    #[cfg(not(unix))]
+    let mut stmt = conn.prepare("PRAGMA table_info(discovery_cache)")?;
+    let mut rows = stmt.query([])?;
+    let mut columns: Vec<String> = Vec::new();
+    while let Some(row) = rows.next()? {
+        columns.push(row.get(1)?);
+    }
+    if columns.len() != EXPECTED_COLUMNS.len()
+        || !EXPECTED_COLUMNS.iter().all(|expected| columns.iter().any(|col| col == expected))
     {
-        fs::create_dir_all(parent)?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "discovery_cache schema does not match expected columns",
+        )
+        .into());
+    }
+    conn.prepare(
+        "SELECT canonical_path, file_len, mtime_ns, dev, ino, \
+                adapter_version, schema_version, agent, thread_id, \
+                native_session, parent_thread, linked_threads_json, \
+                project_known, project, first_ts_ns, last_ts_ns, \
+                has_usage, may_have_external_copies, timestamps_complete \
+         FROM discovery_cache LIMIT 0",
+    )?;
+    Ok(())
+}
+
+fn sqlite_sidecar_paths(path: &Path) -> [PathBuf; 2] {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let mut shm = path.as_os_str().to_owned();
+    shm.push("-shm");
+    [PathBuf::from(wal), PathBuf::from(shm)]
+}
+
+fn reject_non_regular_or_symlink(path: &Path) -> Result<(), std::io::Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("cache path is a symlink or not a regular file: {}", path.display()),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn validate_cache_paths(path: &Path) -> Result<(), std::io::Error> {
+    reject_non_regular_or_symlink(path)?;
+    for sidecar in sqlite_sidecar_paths(path) {
+        reject_non_regular_or_symlink(&sidecar)?;
     }
     Ok(())
 }
 
-fn restrict_file_permissions(path: &Path) {
+fn ensure_cache_parent_dir(path: &Path) -> Result<(), std::io::Error> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cache directory is a symlink or not a directory: {}", parent.display()),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = path.as_os_str().to_owned();
-            sidecar.push(suffix);
-            let sidecar_path = PathBuf::from(sidecar);
-            if sidecar_path.exists() {
-                let _ = fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        let meta = fs::symlink_metadata(parent)?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cache directory is a symlink or not a directory: {}", parent.display()),
+            ));
+        }
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)?;
+        let meta = fs::symlink_metadata(parent)?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cache directory is a symlink or not a directory: {}", parent.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn precreate_private_db_file(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        // Use `create_new(true)` (`O_CREAT | O_EXCL`) so a newly created DB starts life
+        // atomically at `0600` (no `0644` umask window) and never follows a symlink, while
+        // an already-existing DB is never opened/closed here (avoiding POSIX `fcntl` lock
+        // release on any concurrent SQLite connection in the same process).
+        match fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path) {
+            Ok(_created) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let checked = fs::symlink_metadata(path)?;
+                if !checked.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "cache path is a symlink or not a regular file: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                if (checked.permissions().mode() & 0o777) != 0o600 {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                }
             }
+            Err(err) => return Err(err),
         }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
     }
+    Ok(())
 }
 
-fn remove_sqlite_sidecars(path: &Path) {
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar = path.as_os_str().to_owned();
-        sidecar.push(suffix);
-        let _ = fs::remove_file(PathBuf::from(sidecar));
+fn restrict_sidecar_permissions(path: &Path) -> Result<(), std::io::Error> {
+    for sidecar in sqlite_sidecar_paths(path) {
+        let checked = match fs::symlink_metadata(&sidecar) {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "cache sidecar is a symlink or not a regular file: {}",
+                        sidecar.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Never open/close `-wal` or `-shm` while SQLite holds POSIX `fcntl` locks on
+            // them (closing any fd on the same inode releases the process's `fcntl` locks);
+            // `chmod` after `symlink_metadata` tightens mode without touching file descriptors.
+            if (checked.permissions().mode() & 0o777) != 0o600 {
+                let _ = fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = checked;
+        }
     }
+    Ok(())
+}
+
+fn remove_regular_file_if_present(path: &Path) -> Result<(), std::io::Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to remove non-regular or symlink cache path: {}", path.display()),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_sqlite_sidecars(path: &Path) -> Result<(), std::io::Error> {
+    for sidecar in sqlite_sidecar_paths(path) {
+        remove_regular_file_if_present(&sidecar)?;
+    }
+    Ok(())
 }
 
 /// Queries optional read-only `conversation_summaries.db` files directly under
 /// `app_data_roots` to find every transitive descendant conversation ID of `root_conv_id`
 /// for fast `--current` Antigravity discovery (`uro-kxna`).
 ///
-/// Returns `None` if any `conversation_summaries.db` failed to open or query so the caller
-/// falls back safely to a full root walk (which reports the incomplete DB diagnostic).
+/// Returns `None` if any `conversation_summaries.db` failed to open or query, or exceeded
+/// the row safety ceiling, so the caller falls back safely to a full root walk.
 pub fn antigravity_descendant_ids(
     app_data_roots: &[PathBuf],
     root_conv_id: &str,
 ) -> Option<BTreeSet<String>> {
     const MAX_ROWS: usize = 1_000_000;
+    antigravity_descendant_ids_with_max_rows(app_data_roots, root_conv_id, MAX_ROWS)
+}
+
+fn antigravity_descendant_ids_with_max_rows(
+    app_data_roots: &[PathBuf],
+    root_conv_id: &str,
+    max_rows: usize,
+) -> Option<BTreeSet<String>> {
     const MAX_FIELD_BYTES: usize = 64 * 1024;
 
     let mut db_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -594,8 +822,8 @@ pub fn antigravity_descendant_ids(
         let mut scanned = 0_usize;
         while let Some(row) = rows.next().ok()? {
             scanned = scanned.saturating_add(1);
-            if scanned > MAX_ROWS {
-                break;
+            if scanned > max_rows {
+                return None;
             }
             let child: String = row.get(0).ok()?;
             let parent: String = row.get(1).ok()?;
@@ -632,16 +860,8 @@ fn open_readonly_summary_db(path: &Path) -> Result<Connection, rusqlite::Error> 
     let conn = match Connection::open_with_flags(path, flags) {
         Ok(conn) if conn.query_row("SELECT 1", [], |_| Ok(())).is_ok() => conn,
         _ => {
-            let raw = path.to_string_lossy();
-            let mut encoded = String::with_capacity(raw.len());
-            for ch in raw.replace('\\', "/").chars() {
-                match ch {
-                    '?' => encoded.push_str("%3f"),
-                    '#' => encoded.push_str("%23"),
-                    '%' => encoded.push_str("%25"),
-                    other => encoded.push(other),
-                }
-            }
+            let encoded =
+                crate::adapters::antigravity::encode_sqlite_uri_path(&path.to_string_lossy());
             let uri = format!("file:{encoded}?immutable=1");
             Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
         }
@@ -836,5 +1056,161 @@ mod tests {
         // Corrupt DB returns None so caller falls back safely to full walk.
         fs::write(&db_path, b"corrupt sqlite").expect("corrupt db");
         assert!(antigravity_descendant_ids(&[dir.path().to_owned()], "root").is_none());
+    }
+
+    #[test]
+    fn antigravity_descendant_ids_returns_none_when_row_ceiling_exceeded() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT
+            );
+            INSERT INTO conversation_summaries VALUES ('c1', 'root');
+            INSERT INTO conversation_summaries VALUES ('c2', 'root');
+            INSERT INTO conversation_summaries VALUES ('c3', 'c2');",
+        )
+        .expect("seed db");
+        drop(conn);
+
+        // Within ceiling succeeds.
+        let within =
+            super::antigravity_descendant_ids_with_max_rows(&[dir.path().to_owned()], "root", 3)
+                .expect("exact ceiling succeeds");
+        assert_eq!(within, ["c1", "c2", "c3"].into_iter().map(str::to_owned).collect());
+
+        // Exceeding ceiling returns None (full-walk fallback), never a truncated set.
+        assert!(
+            super::antigravity_descendant_ids_with_max_rows(&[dir.path().to_owned()], "root", 2)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn put_if_absent_batch_never_overwrites_existing_complete_or_unsafe_rows() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join(CACHE_FILENAME);
+        let mut cache = DiscoveryCache::open(&db_path, false).expect("open");
+
+        let meta = sample_meta();
+        let mut complete = sample_entry("/tmp/complete.jsonl", Agent::Codex, meta);
+        complete.data.may_have_external_copies = true;
+        complete.data.timestamps_complete = true;
+        cache.upsert_batch(std::slice::from_ref(&complete)).expect("upsert complete");
+
+        let mut header_only = sample_entry("/tmp/complete.jsonl", Agent::Codex, meta);
+        header_only.data.may_have_external_copies = false;
+        header_only.data.timestamps_complete = false;
+        header_only.data.first_ts_ns = None;
+        header_only.data.last_ts_ns = None;
+        header_only.data.linked_threads.clear();
+
+        let brand_new = sample_entry("/tmp/new-header.jsonl", Agent::Codex, meta);
+        cache.put_if_absent_batch(&[header_only, brand_new.clone()]).expect("put_if_absent_batch");
+
+        let hits = cache
+            .get_many(
+                Agent::Codex,
+                &[
+                    (complete.canonical_path.as_path(), meta),
+                    (brand_new.canonical_path.as_path(), meta),
+                ],
+            )
+            .expect("get_many");
+        assert_eq!(
+            hits.get(&complete.canonical_path),
+            Some(&complete.data),
+            "put_if_absent must not clobber existing complete/unsafe row"
+        );
+        assert_eq!(
+            hits.get(&brand_new.canonical_path),
+            Some(&brand_new.data),
+            "put_if_absent inserts missing rows"
+        );
+    }
+
+    #[test]
+    fn rebuild_cache_recovers_from_incompatible_schema() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join(CACHE_FILENAME);
+        let conn = rusqlite::Connection::open(&db_path).expect("open legacy db");
+        conn.execute_batch(
+            "CREATE TABLE discovery_cache (
+                canonical_path TEXT PRIMARY KEY NOT NULL,
+                agent TEXT NOT NULL
+            );
+            INSERT INTO discovery_cache VALUES ('/tmp/old.jsonl', 'codex');",
+        )
+        .expect("seed incompatible table");
+        drop(conn);
+
+        // Normal open fails cleanly instead of returning a broken handle.
+        assert!(DiscoveryCache::open(&db_path, false).is_err());
+
+        // `--rebuild-cache` removes and recreates the schema cleanly.
+        let mut rebuilt =
+            DiscoveryCache::open(&db_path, true).expect("rebuild incompatible schema");
+        let entry = sample_entry("/tmp/fresh.jsonl", Agent::Codex, sample_meta());
+        rebuilt.upsert_batch(std::slice::from_ref(&entry)).expect("upsert after rebuild");
+        let hits = rebuilt
+            .get_many(Agent::Codex, &[(entry.canonical_path.as_path(), sample_meta())])
+            .expect("get_many");
+        assert_eq!(hits.get(&entry.canonical_path), Some(&entry.data));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_refuses_symlinks_and_tightens_sidecar_permissions() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempdir().expect("tempdir");
+        let target_file = dir.path().join("victim.txt");
+        fs::write(&target_file, b"keep-me-intact").expect("write victim");
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        // 1. Symlink at DB path is refused for both open and rebuild, without modifying target.
+        let db_link = dir.path().join("link.sqlite");
+        symlink(&target_file, &db_link).expect("symlink db");
+        assert!(DiscoveryCache::open(&db_link, false).is_err());
+        assert!(DiscoveryCache::open(&db_link, true).is_err());
+        assert_eq!(fs::read(&target_file).unwrap(), b"keep-me-intact");
+        assert_eq!(fs::metadata(&target_file).unwrap().permissions().mode() & 0o777, 0o644);
+
+        // 2. Symlink at `-wal` sidecar path is refused without touching target.
+        let db_with_wal_link = dir.path().join("with-wal.sqlite");
+        let mut wal_link = db_with_wal_link.as_os_str().to_owned();
+        wal_link.push("-wal");
+        symlink(&target_file, PathBuf::from(&wal_link)).expect("symlink wal");
+        assert!(DiscoveryCache::open(&db_with_wal_link, false).is_err());
+        assert!(DiscoveryCache::open(&db_with_wal_link, true).is_err());
+        assert_eq!(fs::read(&target_file).unwrap(), b"keep-me-intact");
+        assert_eq!(fs::metadata(&target_file).unwrap().permissions().mode() & 0o777, 0o644);
+
+        // 3. Symlink at cache parent directory is refused.
+        let real_sub = dir.path().join("real-sub");
+        fs::create_dir(&real_sub).expect("mkdir");
+        let dir_link = dir.path().join("dir-link");
+        symlink(&real_sub, &dir_link).expect("symlink dir");
+        assert!(DiscoveryCache::open(&dir_link.join(CACHE_FILENAME), false).is_err());
+        assert!(DiscoveryCache::open(&dir_link.join(CACHE_FILENAME), true).is_err());
+
+        // 4. Normal DB and its WAL/SHM sidecars are tightened to 0600 on commit.
+        let normal_db = dir.path().join("ok").join(CACHE_FILENAME);
+        let mut cache = DiscoveryCache::open(&normal_db, false).expect("open normal");
+        let entry = sample_entry("/tmp/p.jsonl", Agent::Claude, sample_meta());
+        cache.upsert_batch(&[entry]).expect("upsert");
+        assert_eq!(fs::metadata(&normal_db).unwrap().permissions().mode() & 0o777, 0o600);
+        for sidecar in super::sqlite_sidecar_paths(&normal_db) {
+            if sidecar.exists() {
+                assert_eq!(
+                    fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "sidecar {} should be 0600",
+                    sidecar.display()
+                );
+            }
+        }
     }
 }

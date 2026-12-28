@@ -27,7 +27,6 @@ use urollup_core::ledger::admission::{Hold, MemoryAdmission};
 use urollup_core::ledger::capacity::{
     ObservationCapacity, RamBudget, physical_memory_bytes, resolve_capacity,
 };
-use urollup_core::ledger::diagnostics::DiagnosticCode;
 use urollup_core::ledger::entities::Ownership;
 use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::progress::{Progress, ProgressPhase};
@@ -52,8 +51,6 @@ const STYLE_HEADING: AnsiStyle = AnsiColor::Cyan.on_default().bold();
 const STYLE_ERROR: AnsiStyle = AnsiColor::Red.on_default().bold();
 const STYLE_WARNING: AnsiStyle = AnsiColor::Yellow.on_default().bold();
 const MAX_CATALOG_HEADER_BYTES: u64 = ReadOptions::DEFAULT_MAX_RECORD_BYTES as u64;
-/// Safety margin applied when using an uncached file's `mtime` for `--since` pre-pruning.
-const MTIME_SAFETY_MARGIN_NS: i128 = 60 * 1_000_000_000;
 /// Bounded prefix peek window for uncached Claude files during `--since` pre-pruning.
 const CLAUDE_SINCE_PEEK_BYTES: u64 = 64 * 1024;
 const CLAUDE_SINCE_PEEK_LINES: usize = 32;
@@ -832,11 +829,13 @@ impl Corpus {
             discover_pos += 1;
         }
         let fast_current = if query.sessions.is_empty() { query.current.as_ref() } else { None };
+        let mut claude_fast = false;
         let mut claude_discovery = if !claude_roots.is_empty()
             && let Some(current) = fast_current.filter(|c| c.agent == Agent::Claude)
             && let Some(fast) =
-                try_fast_discover_claude(&claude_roots, &current.selector, &admission)
+                try_fast_discover_claude(&claude_roots, &current.selector, query.scope, &admission)
         {
+            claude_fast = true;
             stats.discovery_fast_path = Some(Agent::Claude.token());
             fast
         } else {
@@ -848,11 +847,13 @@ impl Corpus {
             }
             discover_pos += 1;
         }
+        let mut codex_fast = false;
         let mut codex_discovery = if !codex_roots.is_empty()
             && let Some(current) = fast_current.filter(|c| c.agent == Agent::Codex)
             && let Some(fast) =
-                try_fast_discover_codex(&codex_roots, &current.selector, discovery_cache.as_ref())
+                try_fast_discover_codex(&codex_roots, &current.selector, query.scope, &admission)
         {
+            codex_fast = true;
             stats.discovery_fast_path = Some(Agent::Codex.token());
             fast
         } else {
@@ -863,11 +864,13 @@ impl Corpus {
         {
             progress.set_agent_scope(Agent::Antigravity, discover_pos, discover_count);
         }
+        let mut ag_fast = false;
         let mut antigravity_discovery = if !antigravity_roots.is_empty()
             && let Some(current) = fast_current.filter(|c| c.agent == Agent::Antigravity)
             && let Some(fast) =
                 try_fast_discover_antigravity(&antigravity_roots, &current.selector, query.scope)
         {
+            ag_fast = true;
             stats.discovery_fast_path = Some(Agent::Antigravity.token());
             fast
         } else {
@@ -901,6 +904,7 @@ impl Corpus {
         );
 
         let mut header_upserts: Vec<CacheEntry> = Vec::new();
+        let selection_narrowed = query.current.is_some() || !query.sessions.is_empty();
         narrow_discoveries_with_cache(
             &mut claude_discovery,
             &mut codex_discovery,
@@ -912,8 +916,12 @@ impl Corpus {
             &codex_cached,
         )?;
         let has_project_filter = !query.projects.is_empty() || !query.exclude_projects.is_empty();
+        let mut codex_pruned_by_project = false;
+        let mut ag_pruned_by_project = false;
         if has_project_filter && query.current.is_none() && query.sessions.is_empty() {
-            let before = codex_discovery.sources.len() + antigravity_discovery.sources.len();
+            let codex_before = codex_discovery.sources.len();
+            let ag_before = antigravity_discovery.sources.len();
+            let before = codex_before + ag_before;
             narrow_discoveries_by_project_with_cache(
                 &mut claude_discovery,
                 &mut codex_discovery,
@@ -925,18 +933,24 @@ impl Corpus {
                 &codex_cached,
                 discovery_cache.is_some().then_some(&mut header_upserts),
             );
+            codex_pruned_by_project = codex_discovery.sources.len() < codex_before;
+            ag_pruned_by_project = antigravity_discovery.sources.len() < ag_before;
             let after = codex_discovery.sources.len() + antigravity_discovery.sources.len();
             if let Some(cs) = &mut cache_stats {
                 cs.pruned = cs.pruned.saturating_add(before.saturating_sub(after) as u64);
             }
         }
+        let mut claude_pruned_by_since = false;
+        let mut codex_pruned_by_since = false;
+        let mut ag_pruned_by_since = false;
         if let Some(since) = window.since
             && query.current.is_none()
             && query.sessions.is_empty()
         {
-            let before = claude_discovery.sources.len()
-                + codex_discovery.sources.len()
-                + antigravity_discovery.sources.len();
+            let claude_before = claude_discovery.sources.len();
+            let codex_before = codex_discovery.sources.len();
+            let ag_before = antigravity_discovery.sources.len();
+            let before = claude_before + codex_before + ag_before;
             narrow_discoveries_by_since(
                 &mut claude_discovery,
                 &mut codex_discovery,
@@ -948,6 +962,9 @@ impl Corpus {
                 &codex_cached,
                 &ag_cached,
             );
+            claude_pruned_by_since = claude_discovery.sources.len() < claude_before;
+            codex_pruned_by_since = codex_discovery.sources.len() < codex_before;
+            ag_pruned_by_since = antigravity_discovery.sources.len() < ag_before;
             let after = claude_discovery.sources.len()
                 + codex_discovery.sources.len()
                 + antigravity_discovery.sources.len();
@@ -984,15 +1001,34 @@ impl Corpus {
             + usize::from(antigravity_has_sources);
         let mut ingest_pos = 0_usize;
 
-        // Snapshot source fingerprints before each adapter consumes its Discovery so we can
-        // populate the SQLite cache from the decoded ledger without extra syscalls.
+        // Only upsert full reconciled cache entries for an agent when this run reconciled
+        // the full unpruned set of discovered roots (never a narrowed `--session`,
+        // `--current`, pruned `--project`/`--exclude-project`/`--since`, or single-file
+        // `--source` subset that could omit sibling/parent files and poison `linked_threads`).
         let record_cache = discovery_cache.is_some();
+        let record_codex_full = record_cache
+            && !selection_narrowed
+            && !codex_fast
+            && !codex_pruned_by_project
+            && !codex_pruned_by_since
+            && !codex_roots.iter().any(|r| r.is_file());
+        let record_claude_full = record_cache
+            && !selection_narrowed
+            && !claude_fast
+            && !claude_pruned_by_since
+            && !claude_roots.iter().any(|r| r.is_file());
+        let record_ag_full = record_cache
+            && !selection_narrowed
+            && !ag_fast
+            && !ag_pruned_by_project
+            && !ag_pruned_by_since
+            && !antigravity_roots.iter().any(|r| r.is_file());
         let codex_fps =
-            if record_cache { snapshot_fingerprints(&codex_discovery) } else { Vec::new() };
+            if record_codex_full { snapshot_fingerprints(&codex_discovery) } else { Vec::new() };
         let claude_fps =
-            if record_cache { snapshot_fingerprints(&claude_discovery) } else { Vec::new() };
+            if record_claude_full { snapshot_fingerprints(&claude_discovery) } else { Vec::new() };
         let ag_fps =
-            if record_cache { snapshot_fingerprints(&antigravity_discovery) } else { Vec::new() };
+            if record_ag_full { snapshot_fingerprints(&antigravity_discovery) } else { Vec::new() };
         let mut full_upserts: Vec<CacheEntry> = Vec::new();
 
         // Codex is the larger corpus. Index and drop each dialect's discovery tables before
@@ -1016,7 +1052,7 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("codex_ingest", started);
         stats.agent("codex", &codex);
-        if record_cache && !codex_fps.is_empty() {
+        if record_codex_full && !codex_fps.is_empty() {
             extract_cache_entries(Agent::Codex, &codex, &codex_fps, &mut full_upserts);
         }
         if codex_has_sources && let Some(progress) = progress {
@@ -1043,7 +1079,7 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("claude_ingest", started);
         stats.agent("claude", &claude);
-        if record_cache && !claude_fps.is_empty() {
+        if record_claude_full && !claude_fps.is_empty() {
             extract_cache_entries(Agent::Claude, &claude, &claude_fps, &mut full_upserts);
         }
         if claude_has_sources && let Some(progress) = progress {
@@ -1068,7 +1104,7 @@ impl Corpus {
         .map_err(|error| Failure::adapter(&error))?;
         stats.phase("antigravity_ingest", started);
         stats.agent("antigravity", &antigravity);
-        if record_cache && !ag_fps.is_empty() {
+        if record_ag_full && !ag_fps.is_empty() {
             extract_cache_entries(Agent::Antigravity, &antigravity, &ag_fps, &mut full_upserts);
         }
         if antigravity_has_sources && let Some(progress) = progress {
@@ -1080,16 +1116,16 @@ impl Corpus {
         index_elapsed += started.elapsed();
 
         if let Some(cache) = discovery_cache.as_mut() {
-            let mut merged: BTreeMap<PathBuf, CacheEntry> = BTreeMap::new();
-            for entry in header_upserts {
-                merged.insert(entry.canonical_path.clone(), entry);
+            if !full_upserts.is_empty()
+                && cache.upsert_batch(&full_upserts).is_err()
+                && let Some(cs) = &mut cache_stats
+            {
+                cs.degraded = true;
             }
-            for entry in full_upserts {
-                merged.insert(entry.canonical_path.clone(), entry);
-            }
-            let batch: Vec<CacheEntry> = merged.into_values().collect();
-            if !batch.is_empty()
-                && cache.upsert_batch(&batch).is_err()
+            // Partial header-only peeks use `INSERT OR IGNORE` so they never clobber
+            // complete reconciled rows or `may_have_external_copies = true` rows.
+            if !header_upserts.is_empty()
+                && cache.put_if_absent_batch(&header_upserts).is_err()
                 && let Some(cs) = &mut cache_stats
             {
                 cs.degraded = true;
@@ -2047,21 +2083,40 @@ fn read_claude_standalone_subagent(
 ) -> Option<(String, Option<String>)> {
     reader::peek(&source.files, admission, |lines| {
         lines.set_window(CLAUDE_SINCE_PEEK_BYTES);
+        let mut pending_session: Option<String> = None;
+        let mut sidechain_session: Option<String> = None;
         for _ in 0..CLAUDE_SINCE_PEEK_LINES {
             match lines.next_line(MAX_CATALOG_LINE).ok()? {
                 PeekLine::Complete(line) => {
-                    if let Some(identity) = claude_project::line_sidechain_identity(line) {
-                        return Some(identity);
-                    }
-                    if claude_project::line_session(line).is_some() {
-                        // Normal main-session record appeared before any sidechain.
-                        return None;
+                    let Some(probe) = claude_project::probe_standalone_line(line) else {
+                        continue;
+                    };
+                    match probe {
+                        claude_project::StandaloneLineProbe::Sidechain { session, agent_id } => {
+                            let resolved_session = session
+                                .or_else(|| pending_session.clone())
+                                .or_else(|| sidechain_session.clone());
+                            if let Some(sess) = resolved_session {
+                                if agent_id.is_some() {
+                                    return Some((sess, agent_id));
+                                }
+                                sidechain_session.get_or_insert(sess);
+                            }
+                        }
+                        claude_project::StandaloneLineProbe::MainRecord => {
+                            return sidechain_session.map(|sess| (sess, None));
+                        }
+                        claude_project::StandaloneLineProbe::Metadata { session } => {
+                            if let Some(sess) = session {
+                                pending_session = Some(sess);
+                            }
+                        }
                     }
                 }
-                PeekLine::End | PeekLine::Pending(_) | PeekLine::Oversized => return None,
+                PeekLine::End | PeekLine::Pending(_) | PeekLine::Oversized => break,
             }
         }
-        None
+        sidechain_session.map(|sess| (sess, None))
     })
 }
 
@@ -2225,7 +2280,7 @@ fn narrow_antigravity_by_since(
     since_ns: i128,
     cached: &HashMap<PathBuf, CachedSourceMeta>,
 ) {
-    if discovery.sources.is_empty() {
+    if discovery.sources.is_empty() || cached.is_empty() {
         return;
     }
     let Some(summary) = antigravity::summary_project_index(app_data_roots, discovery) else {
@@ -2237,7 +2292,6 @@ fn narrow_antigravity_by_since(
         adjacency.entry(parent.clone()).or_default().insert(child.clone());
     }
     let mut items: Vec<(String, bool)> = Vec::with_capacity(discovery.sources.len());
-    let safe_mtime_cutoff = since_ns.saturating_sub(MTIME_SAFETY_MARGIN_NS);
     for source in &discovery.sources {
         let conv_id = antigravity::conversation_id_for_source(source);
         adjacency.entry(conv_id.clone()).or_default();
@@ -2250,17 +2304,14 @@ fn narrow_antigravity_by_since(
                 }
             }
         }
-        let pruneable = if let Some(entry) = entry
-            && entry.timestamps_complete
-        {
-            !entry.may_have_external_copies && entry.last_ts_ns.is_none_or(|last| last < since_ns)
-        } else {
-            source
-                .primary_meta
-                .map(|m| m.mtime_ns)
-                .filter(|&ns| ns != 0)
-                .is_some_and(|mtime| mtime < safe_mtime_cutoff)
-        };
+        let pruneable = entry.is_some_and(|entry| {
+            entry.timestamps_complete
+                && !entry.may_have_external_copies
+                && match entry.last_ts_ns {
+                    Some(last) => last < since_ns,
+                    None => !entry.has_usage,
+                }
+        });
         items.push((conv_id, pruneable));
     }
     prune_by_component(discovery, &adjacency, items);
@@ -2371,18 +2422,23 @@ fn peek_claude_referenced_sessions(
     reader::peek(&source.files, admission, |lines| {
         lines.set_window(CLAUDE_SINCE_PEEK_BYTES);
         let mut sessions = BTreeSet::new();
-        for _ in 0..CLAUDE_SINCE_PEEK_LINES {
+        for _ in 0..=CLAUDE_SINCE_PEEK_LINES {
             match lines.next_line(MAX_CATALOG_LINE).ok()? {
                 PeekLine::Complete(line) => {
                     if let Some(sess) = claude_project::line_session(line) {
                         sessions.insert(sess);
                     }
                 }
-                PeekLine::End | PeekLine::Pending(_) => break,
-                PeekLine::Oversized => return None,
+                PeekLine::End => {
+                    // Only complete when true EOF was reached before the byte window ran out.
+                    return (lines.window() > 0).then_some(sessions);
+                }
+                PeekLine::Pending(_) | PeekLine::Oversized => return None,
             }
         }
-        Some(sessions)
+        // More than `CLAUDE_SINCE_PEEK_LINES` lines remain; bail out conservatively so a
+        // late foreign `sessionId` is never missed.
+        None
     })
 }
 
@@ -2483,8 +2539,6 @@ fn extract_cache_entries(
     if fingerprints.is_empty() {
         return;
     }
-    let fp_by_path: HashMap<&Path, &SourceFingerprint> =
-        fingerprints.iter().map(|fp| (fp.primary_path.as_path(), fp)).collect();
 
     // Map each source slot in `source_table` to its fingerprint index.
     let mut slot_to_fp: HashMap<u32, usize> = HashMap::new();
@@ -2594,7 +2648,9 @@ fn extract_cache_entries(
         }
     }
 
-    // Accumulate request timestamps, usage flags, and cross-file shared-request links.
+    // Accumulate request timestamps, usage flags, excluded copies, and cross-file
+    // shared-request links.
+    let mut counted_request_copies = 0_u64;
     for request in ingested.ledger.requests.values() {
         let mut cited_fps: BTreeSet<usize> = BTreeSet::new();
         let records = match &request.records {
@@ -2613,8 +2669,21 @@ fn extract_cache_entries(
         {
             cited_fps.extend(fps.iter().copied());
         }
-        let first_ns = request.first_seen.map(|t| t.get().as_nanosecond());
-        let last_ns = request.last_seen.map(|t| t.get().as_nanosecond());
+        let copies = request.copies();
+        if !copies.is_empty() {
+            counted_request_copies = counted_request_copies
+                .saturating_add(u64::try_from(copies.len()).unwrap_or(u64::MAX));
+            for ev in copies {
+                if let Some(&fp_idx) = slot_to_fp.get(&ev.source) {
+                    fp_unsafe[fp_idx] = true;
+                }
+            }
+            for &fp_idx in &cited_fps {
+                fp_unsafe[fp_idx] = true;
+            }
+        }
+        let first_ns = request.first_seen.or(request.last_seen).map(|t| t.get().as_nanosecond());
+        let last_ns = request.last_seen.or(request.first_seen).map(|t| t.get().as_nanosecond());
         let has_usage = request.usage.is_some();
         for &fp_idx in &cited_fps {
             if let Some(ns) = first_ns {
@@ -2646,27 +2715,33 @@ fn extract_cache_entries(
         }
     }
 
-    // Mark sources cited by copy/conflict/incomplete diagnostics conservatively.
-    for diag in &ingested.ledger.diagnostics {
-        let is_safety_diag = matches!(
-            diag.code,
-            DiagnosticCode::CopyWithoutOriginal
-                | DiagnosticCode::ClaudeNestedCopyWithoutOriginal
-                | DiagnosticCode::ConflictingOwners
-                | DiagnosticCode::ConflictingSharedKey
-                | DiagnosticCode::IdentityKeyConflict
-                | DiagnosticCode::UnresolvedCandidate
-                | DiagnosticCode::SourceIncomplete
-                | DiagnosticCode::MalformedLine
-                | DiagnosticCode::PendingTail
-                | DiagnosticCode::CodexHistoryBoundaryUnverified
-        );
-        if !is_safety_diag {
-            continue;
+    // Adapter-level excluded copy regions (e.g. Codex forked-history copied regions) are
+    // counted in `ledger.coverage.copies` without per-request copy records; mark every
+    // linked/parented source unsafe to prune so `coverage.copies_excluded` stays exact.
+    if ingested.ledger.coverage.copies > counted_request_copies {
+        let mut marked_any = false;
+        for fp_idx in 0..fingerprints.len() {
+            if !fp_links[fp_idx].is_empty() || fp_parent[fp_idx].is_some() {
+                fp_unsafe[fp_idx] = true;
+                marked_any = true;
+            }
         }
+        if !marked_any {
+            fp_unsafe.fill(true);
+        }
+    }
+
+    // Mark every source contributing ANY diagnostic, CoverageGap, or ProviderLimitObservation
+    // as unsafe to prune on `--since`, guaranteeing strict `cached == uncached` equivalence
+    // for corpus-wide coverage, limit observations, and all diagnostic codes. Unattributed
+    // corpus-level diagnostics/gaps (such as `FormatDrift`, which carries `subject = None`
+    // and empty `evidence`) conservatively mark the batch unsafe so they are never dropped.
+    for diag in &ingested.ledger.diagnostics {
+        let mut attributed = false;
         for ev in &diag.evidence {
             if let Some(&fp_idx) = slot_to_fp.get(&ev.source) {
                 fp_unsafe[fp_idx] = true;
+                attributed = true;
             }
         }
         if let Some(subject) = &diag.subject
@@ -2674,11 +2749,46 @@ fn extract_cache_entries(
         {
             for &fp_idx in fps {
                 fp_unsafe[fp_idx] = true;
+                attributed = true;
+            }
+        }
+        if !attributed {
+            fp_unsafe.fill(true);
+        }
+    }
+    for gap in &ingested.ledger.gaps {
+        let mut attributed = false;
+        for ev in &gap.evidence {
+            if let Some(&fp_idx) = slot_to_fp.get(&ev.source) {
+                fp_unsafe[fp_idx] = true;
+                attributed = true;
+            }
+        }
+        if let Some(thread) = &gap.thread
+            && let Some(fps) = thread_to_fps.get(thread)
+        {
+            for &fp_idx in fps {
+                fp_unsafe[fp_idx] = true;
+                attributed = true;
+            }
+        }
+        if !attributed {
+            fp_unsafe.fill(true);
+        }
+    }
+    for obs in ingested.limit_observations.iter().chain(&ingested.ledger.limit_observations) {
+        if let Some(&fp_idx) = slot_to_fp.get(&obs.evidence.source) {
+            fp_unsafe[fp_idx] = true;
+        }
+        if let Some(thread) = &obs.owner_thread
+            && let Some(fps) = thread_to_fps.get(thread)
+        {
+            for &fp_idx in fps {
+                fp_unsafe[fp_idx] = true;
             }
         }
     }
 
-    let _ = fp_by_path;
     for (fp_idx, fp) in fingerprints.iter().enumerate() {
         // Never cache sources that produced no readable snapshot identity (for example,
         // damaged/truncated compressed files or vanished files): they must remain unread
@@ -2724,6 +2834,9 @@ fn extract_cache_entries(
             Agent::Pi => (fp.locator.clone(), None),
         };
 
+        fp_threads[fp_idx].sort_by(|left, right| {
+            (thread_native.get(left), *left).cmp(&(thread_native.get(right), *right))
+        });
         let primary_tid = fp_threads[fp_idx].first().copied();
         let thread_id = primary_tid
             .and_then(|tid| thread_native.get(tid).cloned())
@@ -2810,20 +2923,30 @@ fn try_fast_discover_antigravity(
     let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
 
     for root in &expanded {
-        let canonical_root = match fs::canonicalize(root) {
-            Ok(c) => c,
+        let root_meta = match fs::symlink_metadata(root) {
+            Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 discovery.missing_roots.push(root.clone());
                 continue;
             }
             Err(_) => return None,
         };
-        if canonical_root.is_file() {
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
             return None;
         }
+        let canonical_root = fs::canonicalize(root).ok()?;
         for cid in &wanted_ids {
-            let logs_dir = root.join(cid).join(".system_generated").join("logs");
-            if !logs_dir.is_dir() {
+            let conv_dir = root.join(cid);
+            let sys_dir = conv_dir.join(".system_generated");
+            let logs_dir = sys_dir.join("logs");
+            for dir in [&conv_dir, &sys_dir, &logs_dir] {
+                match fs::symlink_metadata(dir) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                    Ok(_) | Err(_) => return None,
+                }
+            }
+            if !fs::symlink_metadata(&logs_dir).is_ok_and(|m| m.file_type().is_dir()) {
                 continue;
             }
             let mut compact = LogicalSource::default();
@@ -2834,7 +2957,8 @@ fn try_fast_discover_antigravity(
             let mut full_canon: [Option<PathBuf>; 3] = [None, None, None];
             for (rep_idx, rep) in Representation::ALL.into_iter().enumerate() {
                 let c_path = logs_dir.join(format!("transcript{}", rep.suffix()));
-                if let Some((canon, meta)) = probe_regular_under_root(&c_path, &canonical_root)
+                if let Some((canon, meta)) =
+                    probe_non_symlink_regular_under_root(&c_path, &canonical_root).ok()?
                     && seen_files.insert(canon.clone())
                 {
                     compact_meta[rep_idx] = Some(meta);
@@ -2842,7 +2966,8 @@ fn try_fast_discover_antigravity(
                     compact.insert(c_path, rep);
                 }
                 let f_path = logs_dir.join(format!("transcript_full{}", rep.suffix()));
-                if let Some((canon, meta)) = probe_regular_under_root(&f_path, &canonical_root)
+                if let Some((canon, meta)) =
+                    probe_non_symlink_regular_under_root(&f_path, &canonical_root).ok()?
                     && seen_files.insert(canon.clone())
                 {
                     full_meta[rep_idx] = Some(meta);
@@ -2890,11 +3015,14 @@ fn try_fast_discover_antigravity(
 
 /// Fast direct probe for Claude Code `--current` (`uro-kxna`): scans only top-level
 /// `<root>/*` project directories for `<id>.jsonl*` and `<id>/subagents/*.jsonl*`,
-/// falling back to a full root walk if not found or if any probed file names a foreign
-/// session (indicating a resumed/forked session whose original lives elsewhere).
+/// falling back to a Claude-only root walk (still skipping Codex and Antigravity) if any
+/// symlink is encountered, if other sessions have `subagents/` directories under
+/// `--scope descendants` (where cross-session copied subagents could exist), if any
+/// header peek truncates, or if any probed file references a foreign session.
 fn try_fast_discover_claude(
     claude_roots: &[PathBuf],
     selector: &OsStr,
+    scope: Option<Scope>,
     admission: &MemoryAdmission,
 ) -> Option<Discovery> {
     let session_id = safe_single_component(selector)?;
@@ -2903,17 +3031,18 @@ fn try_fast_discover_claude(
     let mut found_main = false;
 
     for root in claude_roots {
-        let canonical_root = match fs::canonicalize(root) {
-            Ok(c) => c,
+        let root_meta = match fs::symlink_metadata(root) {
+            Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 discovery.missing_roots.push(root.clone());
                 continue;
             }
             Err(_) => return None,
         };
-        if canonical_root.is_file() {
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
             return None;
         }
+        let canonical_root = fs::canonicalize(root).ok()?;
         // Check both `<root>` directly (when `--source` names a single project dir) and
         // each immediate child directory `<root>/<project>` (standard `~/.claude/projects`).
         let mut candidate_dirs = vec![root.clone()];
@@ -2922,7 +3051,11 @@ fn try_fast_discover_claude(
         for entry in entries {
             let Ok(entry) = entry else { return None };
             let path = entry.path();
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            if meta.file_type().is_dir() {
                 child_dirs.push(path);
             }
         }
@@ -2930,12 +3063,39 @@ fn try_fast_discover_claude(
         candidate_dirs.extend(child_dirs);
 
         for dir in candidate_dirs {
+            if scope != Some(Scope::SelfOnly) {
+                let Ok(dir_entries) = fs::read_dir(&dir) else { return None };
+                for entry in dir_entries {
+                    let Ok(entry) = entry else { return None };
+                    let entry_path = entry.path();
+                    let meta = fs::symlink_metadata(&entry_path).ok()?;
+                    if meta.file_type().is_symlink() {
+                        return None;
+                    }
+                    if meta.file_type().is_dir()
+                        && entry_path.file_name().and_then(OsStr::to_str) != Some(session_id)
+                    {
+                        match fs::symlink_metadata(entry_path.join("subagents")) {
+                            Ok(_) => {
+                                // Another session has a `subagents/` directory where a
+                                // cross-session copied subagent belonging to `session_id`
+                                // could live; fall back to a Claude-only root walk.
+                                return None;
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(_) => return None,
+                        }
+                    }
+                }
+            }
+
             let mut main_files = LogicalSource::default();
             let mut main_meta: [Option<SourceFileMeta>; 3] = [None, None, None];
             let mut main_canon: [Option<PathBuf>; 3] = [None, None, None];
             for (rep_idx, rep) in Representation::ALL.into_iter().enumerate() {
                 let candidate = dir.join(format!("{session_id}{}", rep.suffix()));
-                if let Some((canon, meta)) = probe_regular_under_root(&candidate, &canonical_root)
+                if let Some((canon, meta)) =
+                    probe_non_symlink_regular_under_root(&candidate, &canonical_root).ok()?
                     && seen_files.insert(canon.clone())
                 {
                     main_meta[rep_idx] = Some(meta);
@@ -2961,27 +3121,50 @@ fn try_fast_discover_claude(
                 });
             }
 
-            let subagents_dir = dir.join(session_id).join("subagents");
-            if subagents_dir.is_dir() {
-                let sub_disc = roots::discover(std::slice::from_ref(&subagents_dir));
-                if !sub_disc.unreadable.is_empty() || !sub_disc.skipped_links.is_empty() {
-                    return None;
-                }
-                for sub_src in sub_disc.sources {
-                    let Some((primary_path, _)) = sub_src.files.primary() else { continue };
-                    let Ok(canon) = fs::canonicalize(primary_path) else { return None };
-                    if !canon.starts_with(&canonical_root) || !seen_files.insert(canon.clone()) {
-                        continue;
+            let session_dir = dir.join(session_id);
+            match fs::symlink_metadata(&session_dir) {
+                Ok(meta) if meta.file_type().is_dir() => {
+                    let subagents_dir = session_dir.join("subagents");
+                    match fs::symlink_metadata(&subagents_dir) {
+                        Ok(sub_meta) if sub_meta.file_type().is_dir() => {
+                            let sub_disc = roots::discover(std::slice::from_ref(&subagents_dir));
+                            if !sub_disc.unreadable.is_empty() || !sub_disc.skipped_links.is_empty()
+                            {
+                                return None;
+                            }
+                            for sub_src in sub_disc.sources {
+                                let Some((primary_path, _)) = sub_src.files.primary() else {
+                                    continue;
+                                };
+                                if !fs::symlink_metadata(primary_path)
+                                    .is_ok_and(|m| m.file_type().is_file())
+                                {
+                                    return None;
+                                }
+                                let Ok(canon) = fs::canonicalize(primary_path) else {
+                                    return None;
+                                };
+                                if !canon.starts_with(&canonical_root)
+                                    || !seen_files.insert(canon.clone())
+                                {
+                                    continue;
+                                }
+                                let relative = primary_path.strip_prefix(root).ok()?;
+                                discovery.sources.push(DiscoveredSource {
+                                    root: root.clone(),
+                                    locator: roots::locator_for(relative),
+                                    files: sub_src.files,
+                                    primary_meta: sub_src.primary_meta,
+                                    canonical_primary: sub_src.canonical_primary,
+                                });
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Ok(_) | Err(_) => return None,
                     }
-                    let relative = primary_path.strip_prefix(root).ok()?;
-                    discovery.sources.push(DiscoveredSource {
-                        root: root.clone(),
-                        locator: roots::locator_for(relative),
-                        files: sub_src.files,
-                        primary_meta: sub_src.primary_meta,
-                        canonical_primary: sub_src.canonical_primary,
-                    });
                 }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) | Err(_) => return None,
             }
         }
     }
@@ -2990,9 +3173,17 @@ fn try_fast_discover_claude(
         return None;
     }
 
-    // Verify no probed file references a foreign session (resumed/forked transcript or
-    // copied subagent); if any does, fall back to full walk so cross-session dedup is exact.
+    admission.raise_hold(Hold::Coordinating, adapters::worker_slot(&[&discovery])).ok()?;
+
+    // Verify no probed file truncated its header peek or references a foreign session
+    // (resumed/forked transcript or copied subagent); if any does, fall back to a full
+    // Claude-only walk so cross-session dedup and lineage are exact.
     for source in &discovery.sources {
+        match read_claude_named_session(source, admission) {
+            NamedSession::Unknown => return None,
+            NamedSession::Named(named) if named != session_id => return None,
+            NamedSession::Named(_) | NamedSession::None => {}
+        }
         let referenced = peek_claude_referenced_sessions(source, admission)?;
         if referenced.iter().any(|s| s != session_id) {
             return None;
@@ -3004,103 +3195,137 @@ fn try_fast_discover_claude(
     Some(discovery)
 }
 
-/// Fast cache-backed probe for Codex `--current` (`uro-kxna`): if the SQLite cache holds
-/// `selector` and its connected component under `codex_roots` and every file on disk still
-/// matches its cached staleness fingerprint, constructs `Discovery` directly without
-/// walking `codex_roots`. Otherwise returns `None` to fall back to a full walk.
+/// Fast filename-filtered Codex-only discovery for `--current --scope self` (`uro-kxna`):
+/// walks only `codex_roots` (Claude and Antigravity are already skipped) and retains
+/// regular files whose filename thread ID matches `selector` (including newly created
+/// twins and archived copies) without relying on a potentially stale cache.
+///
+/// For `--scope descendants` (or default scope), returns `None` so a full Codex-only walk
+/// discovers any newly spawned subagents or fork rollouts. Also falls back to a full
+/// Codex-only walk if any symlink, unreadable entry, or parent/fork link is found.
 fn try_fast_discover_codex(
     codex_roots: &[PathBuf],
     selector: &OsStr,
-    cache: Option<&DiscoveryCache>,
+    scope: Option<Scope>,
+    admission: &MemoryAdmission,
 ) -> Option<Discovery> {
+    #[derive(Default)]
+    struct FoundCodexSource {
+        files: LogicalSource,
+        metas: [Option<SourceFileMeta>; 3],
+        canons: [Option<PathBuf>; 3],
+    }
+
+    if scope != Some(Scope::SelfOnly) {
+        return None;
+    }
     let thread_id = safe_single_component(selector)?;
-    let cache = cache?;
-    let cached_entries = cache.entries_for_agent(Agent::Codex).ok()?;
-    if cached_entries.is_empty() {
-        return None;
-    }
+    let mut discovery = Discovery::default();
+    let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
 
-    let mut canonical_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut missing_roots = Vec::new();
     for root in codex_roots {
-        match fs::canonicalize(root) {
-            Ok(canon) if canon.is_dir() => canonical_roots.push((root.clone(), canon)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => missing_roots.push(root.clone()),
-            Ok(_) | Err(_) => return None,
+        let root_meta = match fs::symlink_metadata(root) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                discovery.missing_roots.push(root.clone());
+                continue;
+            }
+            Err(_) => return None,
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return None;
         }
-    }
-    if canonical_roots.is_empty() {
-        return None;
-    }
+        let canonical_root = fs::canonicalize(root).ok()?;
+        let mut found: BTreeMap<String, FoundCodexSource> = BTreeMap::new();
+        let mut stack = vec![root.clone()];
+        seen_dirs.insert(canonical_root.clone());
 
-    let scoped: Vec<(&CacheEntry, usize)> = cached_entries
-        .iter()
-        .filter_map(|entry| {
-            let root_idx = canonical_roots
-                .iter()
-                .position(|(_, canon_root)| entry.canonical_path.starts_with(canon_root))?;
-            Some((entry, root_idx))
-        })
-        .collect();
-
-    if !scoped.iter().any(|(entry, _)| entry.data.thread_id == thread_id) {
-        return None;
-    }
-
-    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (entry, _) in &scoped {
-        adjacency.entry(entry.data.thread_id.clone()).or_default();
-        for linked in &entry.data.linked_threads {
-            if !linked.is_empty() && linked != &entry.data.thread_id {
-                adjacency.entry(entry.data.thread_id.clone()).or_default().insert(linked.clone());
-                adjacency.entry(linked.clone()).or_default().insert(entry.data.thread_id.clone());
+        while let Some(dir) = stack.pop() {
+            let entries = fs::read_dir(&dir).ok()?;
+            let mut paths = Vec::new();
+            for entry in entries {
+                paths.push(entry.ok()?.path());
+            }
+            paths.sort();
+            for path in paths {
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                };
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    return None;
+                }
+                if ft.is_dir() {
+                    let canon = fs::canonicalize(&path).ok()?;
+                    if seen_dirs.insert(canon) {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                let Some(rep) = Representation::of_path(&path) else {
+                    continue;
+                };
+                let relative = path.strip_prefix(root).ok()?;
+                let locator = roots::locator_for(relative);
+                if codex_thread_from_locator(&locator) != thread_id {
+                    continue;
+                }
+                let canon = fs::canonicalize(&path).ok()?;
+                if !canon.starts_with(&canonical_root) {
+                    return None;
+                }
+                if !seen_files.insert(canon.clone()) {
+                    discovery.duplicate_paths.push(path);
+                    continue;
+                }
+                let slot = match rep {
+                    Representation::Plain => 0,
+                    Representation::Zstd => 1,
+                    Representation::Gzip => 2,
+                };
+                let entry = found.entry(locator).or_default();
+                entry.metas[slot] = Some(SourceFileMeta::from_metadata(&meta));
+                entry.canons[slot] = (canon != path).then_some(canon);
+                entry.files.insert(path, rep);
             }
         }
-    }
-    let component_by_thread = connected_components(&adjacency);
-    let target_family = component_by_thread.get(thread_id)?;
 
-    let mut discovery = Discovery { missing_roots, ..Discovery::default() };
-    let mut seen_files = BTreeSet::new();
-    for (entry, root_idx) in scoped {
-        if component_by_thread.get(&entry.data.thread_id) != Some(target_family) {
-            continue;
+        for (locator, FoundCodexSource { files, metas, canons }) in found {
+            let slot = files.primary().map(|(_, rep)| match rep {
+                Representation::Plain => 0,
+                Representation::Zstd => 1,
+                Representation::Gzip => 2,
+            });
+            discovery.sources.push(DiscoveredSource {
+                root: root.clone(),
+                locator,
+                files,
+                primary_meta: slot.and_then(|s| metas[s]),
+                canonical_primary: slot.and_then(|s| canons[s].clone()),
+            });
         }
-        if entry.data.may_have_external_copies {
-            return None;
-        }
-        let (declared_root, canonical_root) = &canonical_roots[root_idx];
-        let meta = fs::metadata(&entry.canonical_path).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let current_meta = SourceFileMeta::from_metadata(&meta);
-        if current_meta != entry.file_meta {
-            // File grew or changed since caching (e.g. active session may have spawned a
-            // new subagent): fall back to full walk.
-            return None;
-        }
-        if !seen_files.insert(entry.canonical_path.clone()) {
-            continue;
-        }
-        let rep = Representation::of_path(&entry.canonical_path)?;
-        let relative = entry.canonical_path.strip_prefix(canonical_root).ok()?;
-        let declared_path = declared_root.join(relative);
-        let locator = roots::locator_for(relative);
-        let mut files = LogicalSource::default();
-        let canonical_primary =
-            (entry.canonical_path != declared_path).then(|| entry.canonical_path.clone());
-        files.insert(declared_path, rep);
-        discovery.sources.push(DiscoveredSource {
-            root: declared_root.clone(),
-            locator,
-            files,
-            primary_meta: Some(current_meta),
-            canonical_primary,
-        });
     }
+
     if discovery.sources.is_empty() {
         return None;
+    }
+
+    admission.raise_hold(Hold::Coordinating, adapters::worker_slot(&[&discovery])).ok()?;
+
+    // Verify no matched rollout links to a parent or fork origin (which Codex reconciliation
+    // needs for inherited history-boundary verification); if any does or is unreadable, fall
+    // back to a full Codex-only walk.
+    for source in &discovery.sources {
+        let links = read_codex_session_links(source, admission)?;
+        if links.iter().any(|linked| !linked.is_empty() && linked != thread_id) {
+            return None;
+        }
     }
     discovery
         .sources
@@ -3108,31 +3333,27 @@ fn try_fast_discover_codex(
     Some(discovery)
 }
 
-fn probe_regular_under_root(
+/// Probes `path` as a non-symlink regular file under `canonical_root`:
+/// - `Ok(Some((canon, meta)))`: regular non-symlink file inside `canonical_root`;
+/// - `Ok(None)`: path does not exist;
+/// - `Err(())`: symlink, non-regular file, outside root, or I/O error (caller falls back).
+fn probe_non_symlink_regular_under_root(
     path: &Path,
     canonical_root: &Path,
-) -> Option<(PathBuf, SourceFileMeta)> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    let (canon, file_meta) = if meta.file_type().is_symlink() {
-        let canon = fs::canonicalize(path).ok()?;
-        if !canon.starts_with(canonical_root) {
-            return None;
-        }
-        let target_meta = fs::metadata(&canon).ok()?;
-        if !target_meta.is_file() {
-            return None;
-        }
-        (canon, SourceFileMeta::from_metadata(&target_meta))
-    } else if meta.is_file() {
-        let canon = fs::canonicalize(path).ok()?;
-        if !canon.starts_with(canonical_root) {
-            return None;
-        }
-        (canon, SourceFileMeta::from_metadata(&meta))
-    } else {
-        return None;
+) -> Result<Option<(PathBuf, SourceFileMeta)>, ()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
     };
-    Some((canon, file_meta))
+    if !meta.file_type().is_file() {
+        return Err(());
+    }
+    let canon = fs::canonicalize(path).map_err(|_| ())?;
+    if !canon.starts_with(canonical_root) {
+        return Err(());
+    }
+    Ok(Some((canon, SourceFileMeta::from_metadata(&meta))))
 }
 
 fn source_paths(source: &DiscoveredSource) -> Vec<PathBuf> {
@@ -3199,13 +3420,21 @@ enum ExplicitDialect {
     UsageFreeLegacy(PathBuf),
 }
 
-/// Bounded check for whether `dir` contains at least one file (regular file or symlink
-/// targeting a file), stopping at the first file found.
-fn dir_has_any_file(dir: &Path) -> bool {
+fn is_legacy_log_filename(path: &Path) -> bool {
+    if Representation::of_path(path).is_some() {
+        return true;
+    }
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+/// Bounded non-symlink check for whether `dir` contains at least one legacy log-like
+/// regular file (`.json`, `.jsonl`, `.jsonl.gz`, `.jsonl.zst`), stopping at the first
+/// match and never following symlinks out of `dir`.
+fn dir_has_legacy_log_file(dir: &Path) -> bool {
     const MAX_DIRS: usize = 10_000;
     let Ok(canonical_root) = fs::canonicalize(dir) else { return false };
     let mut stack = vec![dir.to_owned()];
-    let mut seen = BTreeSet::from([canonical_root]);
+    let mut seen = BTreeSet::from([canonical_root.clone()]);
     let mut visited = 0_usize;
     while let Some(current) = stack.pop() {
         visited += 1;
@@ -3216,15 +3445,16 @@ fn dir_has_any_file(dir: &Path) -> bool {
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-            if meta.is_file() {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() && is_legacy_log_filename(&path) {
                 return true;
             }
-            if meta.file_type().is_symlink() {
-                if fs::metadata(&path).is_ok_and(|target| target.is_file()) {
-                    return true;
-                }
-            } else if meta.is_dir()
+            if ft.is_dir()
                 && let Ok(canon) = fs::canonicalize(&path)
+                && canon.starts_with(&canonical_root)
                 && seen.insert(canon)
             {
                 stack.push(path);
@@ -3305,7 +3535,9 @@ fn classify_explicit_source(
         Some(Agent::Codex) => Ok(vec![ExplicitDialect::Codex(source.to_owned())]),
         Some(Agent::Antigravity) => Ok(vec![ExplicitDialect::Antigravity(source.to_owned())]),
         Some(Agent::Pi) => Err(Failure::usage("Pi source input is not supported yet")),
-        None if source.is_dir() && (!discovery.sources.is_empty() || dir_has_any_file(source)) => {
+        None if source.is_dir()
+            && (!discovery.sources.is_empty() || dir_has_legacy_log_file(source)) =>
+        {
             Ok(vec![ExplicitDialect::UsageFreeLegacy(source.to_owned())])
         }
         None => Err(Failure::runtime(format!(

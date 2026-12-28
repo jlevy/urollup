@@ -1155,6 +1155,9 @@ struct SourceDecoder {
     detect_standalone_subagent: bool,
     /// File stem stripped of any `agent-` prefix for standalone single-file fallback.
     standalone_agent_fallback: Option<String>,
+    /// Session ID observed on a leading metadata or early sidechain line while
+    /// `detect_standalone_subagent` is still active.
+    pending_standalone_session: Option<Sym>,
     strings: Strings,
     facts: SourceFacts,
     records: Vec<ParsedRecord>,
@@ -1211,6 +1214,7 @@ impl SourceDecoder {
             last_session: None,
             detect_standalone_subagent,
             standalone_agent_fallback,
+            pending_standalone_session: None,
             strings,
             facts: SourceFacts {
                 thread,
@@ -1296,31 +1300,44 @@ impl SourceDecoder {
             return RecordDisposition::Malformed;
         };
         if probing_standalone {
+            if let Some(session) = head.session.as_deref().filter(|s| !s.is_empty()) {
+                self.pending_standalone_session = Some(self.strings.intern(session));
+            }
             if head.sidechain {
-                if let Some(session) = head.session.as_deref().filter(|s| !s.is_empty()) {
-                    let agent_name = head
-                        .agent_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or(self.standalone_agent_fallback.as_deref());
-                    if let Some(agent_name) = agent_name {
-                        let thread = NativeThread {
-                            session: self.strings.intern(session),
-                            agent: Some(self.strings.intern(agent_name)),
-                            inline_digest: None,
-                        };
-                        self.thread = thread;
-                        facts.thread = thread;
-                        facts.single_file_subagent = true;
-                        self.session_named = true;
-                        self.stem_seen = true;
-                        self.detect_standalone_subagent = false;
-                        subagent = true;
-                    }
+                let session_sym = head
+                    .session
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| self.strings.intern(s))
+                    .or(self.pending_standalone_session);
+                let agent_name = head
+                    .agent_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(self.standalone_agent_fallback.as_deref());
+                if let (Some(session_sym), Some(agent_name)) = (session_sym, agent_name) {
+                    let thread = NativeThread {
+                        session: session_sym,
+                        agent: Some(self.strings.intern(agent_name)),
+                        inline_digest: None,
+                    };
+                    self.thread = thread;
+                    facts.thread = thread;
+                    facts.single_file_subagent = true;
+                    self.session_named = true;
+                    self.stem_seen = true;
+                    self.detect_standalone_subagent = false;
+                    subagent = true;
+                } else if head.bears_usage() {
+                    // A usage-bearing sidechain record without `agentId` or an `agent-`
+                    // filename stem cannot resolve as a named subagent; treat as inline.
+                    self.detect_standalone_subagent = false;
                 }
-            } else if head.bears_usage() || head.session.is_some() {
-                // A normal main-session record appeared before any sidechain, so this file
-                // is a main transcript (any later sidechains are inline sidechains).
+            } else if head.bears_usage()
+                || matches!(head.line_type, LineType::Assistant | LineType::User)
+            {
+                // A normal main-session turn or usage record appeared before any sidechain,
+                // so this file is a main transcript (any later sidechains are inline).
                 self.detect_standalone_subagent = false;
                 if let Some(session) = head.session.as_deref().filter(|s| !s.is_empty()) {
                     if session == self.strings.resolve(self.thread.session) {
@@ -1328,6 +1345,15 @@ impl SourceDecoder {
                     } else if head.line_type != LineType::Progress {
                         self.last_session = Some(self.strings.intern(session));
                     }
+                }
+            } else if let Some(session) = head.session.as_deref().filter(|s| !s.is_empty()) {
+                // Leading non-usage metadata line (e.g. `file-history-snapshot`,
+                // `queue-operation`, `custom-title`): keep `detect_standalone_subagent`
+                // active while preserving session fallback if this is a renamed main log.
+                if session == self.strings.resolve(self.thread.session) {
+                    self.stem_seen = true;
+                } else if head.line_type != LineType::Progress {
+                    self.last_session = Some(self.strings.intern(session));
                 }
             }
         } else if let Some(session) = head.session.as_deref() {
@@ -1353,6 +1379,12 @@ impl SourceDecoder {
         {
             facts.cwd = Some(self.strings.intern(cwd));
             facts.project = Some(self.strings.intern(&name));
+        }
+        // While still probing a standalone single-file source on an early non-usage
+        // sidechain line lacking `agentId` (or `sessionId`), wait for a later line to
+        // resolve the subagent identity instead of synthesizing a phantom inline thread.
+        if self.detect_standalone_subagent && head.sidechain && !head.bears_usage() {
+            return self.skip_line(admission, &before);
         }
         let record_thread = if self.thread.is_child() || !head.sidechain {
             facts.active_inline = None;
@@ -1406,7 +1438,7 @@ impl SourceDecoder {
                 let session = body.top.session.as_deref().or(nested.session.as_deref());
                 (nested, session, true, true)
             }
-            LineType::Other => return self.skip_line(admission, &before),
+            LineType::User | LineType::Other => return self.skip_line(admission, &before),
         };
         if request_record && admission.is_some_and(|budget| !budget.reserve_row(Agent::Claude)) {
             return RecordDisposition::Stop;
@@ -2406,14 +2438,18 @@ type ThreadGraph = (Vec<Thread>, Vec<Relationship>, HashMap<NativeThread, Analyt
 /// Threads, their relationships, and the analytical ID of every native thread.
 fn thread_graph(corpus: &Corpus, sources: &SourceTable) -> Result<ThreadGraph, AdapterError> {
     let strings = &corpus.strings;
-    let only_single_file_subagents =
-        !corpus.facts.is_empty() && corpus.facts.iter().all(|facts| facts.single_file_subagent);
+    let single_file_subagent_sources: HashSet<&AnalyticalId> = corpus
+        .facts
+        .iter()
+        .filter(|facts| facts.single_file_subagent)
+        .filter_map(|facts| facts.source_id.as_ref())
+        .collect();
     let mut native_threads: HashSet<NativeThread> =
         corpus.facts.iter().map(|facts| facts.thread).collect();
     let mut relationships = Vec::new();
     for (source, record) in corpus.records() {
         native_threads.insert(record.thread);
-        if !only_single_file_subagents {
+        if !single_file_subagent_sources.contains(source) {
             let recorded_session = NativeThread::main(record.recorded_session());
             native_threads.insert(recorded_session);
             if record.is_foreign_session() {
@@ -3101,18 +3137,56 @@ pub fn source_location_ids(source: &DiscoveredSource) -> (String, Option<String>
     from_locator
 }
 
+/// Classification of one Claude transcript line when probing whether a standalone
+/// single-file `--source` is a subagent transcript.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StandaloneLineProbe {
+    /// Sidechain record (`isSidechain: true`), with optional `sessionId` and `agentId`.
+    Sidechain {
+        /// The line's `sessionId`, when present and non-empty.
+        session: Option<String>,
+        /// The line's `agentId`, when present and non-empty.
+        agent_id: Option<String>,
+    },
+    /// Non-sidechain main turn (`assistant`/`user`) or usage-bearing record: proves the file
+    /// is a main transcript rather than a standalone subagent.
+    MainRecord,
+    /// Non-usage metadata line (e.g. `file-history-snapshot`, `queue-operation`,
+    /// `custom-title`), with optional `sessionId`.
+    Metadata {
+        /// The line's `sessionId`, when present and non-empty.
+        session: Option<String>,
+    },
+}
+
+/// Probes one Claude transcript line for standalone single-file subagent detection,
+/// matching the decoder's rules.
+pub fn probe_standalone_line(line: &[u8]) -> Option<StandaloneLineProbe> {
+    let want = HeadWant::default().with(HeadWant::SESSION, true).with(HeadWant::AGENT, true);
+    let head = LineHead::read_masked(line, want).ok()?;
+    let session = head.session.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
+    if head.sidechain {
+        let agent_id = head.agent_id.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
+        return Some(StandaloneLineProbe::Sidechain { session, agent_id });
+    }
+    if head.bears_usage() || matches!(head.line_type, LineType::Assistant | LineType::User) {
+        return Some(StandaloneLineProbe::MainRecord);
+    }
+    Some(StandaloneLineProbe::Metadata { session })
+}
+
 /// If a Claude transcript line is a sidechain record (`isSidechain: true`) naming a
 /// `sessionId`, returns `(sessionId, agentId)` so standalone single-file subagent logs
 /// can be identified during catalog narrowing.
 pub fn line_sidechain_identity(line: &[u8]) -> Option<(String, Option<String>)> {
-    let want = HeadWant::default().with(HeadWant::SESSION, true).with(HeadWant::AGENT, true);
-    let head = LineHead::read_masked(line, want).ok()?;
-    if !head.sidechain {
-        return None;
+    match probe_standalone_line(line)? {
+        StandaloneLineProbe::Sidechain { session: Some(session), agent_id } => {
+            Some((session, agent_id))
+        }
+        StandaloneLineProbe::Sidechain { session: None, .. }
+        | StandaloneLineProbe::MainRecord
+        | StandaloneLineProbe::Metadata { .. } => None,
     }
-    let session = head.session.filter(|s| !s.is_empty())?.into_owned();
-    let agent = head.agent_id.filter(|s| !s.is_empty()).map(Cow::into_owned);
-    Some((session, agent))
 }
 
 /// The session and agent ID a transcript path's location implies, without any
@@ -3826,5 +3900,94 @@ mod tests {
         assert_eq!(from_standalone.threads.len(), 1);
         assert!(from_standalone.threads.contains_key(&expected_id));
         assert_eq!(from_standalone.ledger.requests.len(), 1);
+    }
+
+    #[test]
+    fn standalone_subagent_handles_paired_source_leading_metadata_and_missing_agent_id() {
+        let root = tempfile::tempdir().expect("tempdir");
+
+        // 1. Standalone subagent paired with a second `--source` (unrelated main session):
+        //    must suppress the subagent's phantom parent while preserving the second source.
+        let sub_file = root.path().join("agent-sub77.jsonl");
+        fs::write(
+            &sub_file,
+            concat!(
+                r#"{"type":"file-history-snapshot","sessionId":"sess-parent","messageId":"h1","snapshot":{}}"#,
+                "\n",
+                r#"{"type":"user","isSidechain":true,"sessionId":"sess-parent","timestamp":"2026-10-23T10:00:30Z","message":{"role":"user","content":"work"}}"#,
+                "\n",
+                r#"{"type":"assistant","isSidechain":true,"uuid":"u-sub77","sessionId":"sess-parent","requestId":"r-sub77","cwd":"/Users/dev/proj","timestamp":"2026-10-23T10:01:00Z","message":{"id":"m-sub77","model":"claude-opus-5-5","usage":{"input_tokens":30,"output_tokens":10}}}"#,
+                "\n"
+            ),
+        )
+        .expect("write standalone subagent with leading metadata and no agentId");
+
+        let other_main = root.path().join("sess-other.jsonl");
+        fs::write(
+            &other_main,
+            concat!(
+                r#"{"type":"assistant","uuid":"u-oth","sessionId":"sess-other","requestId":"r-oth","cwd":"/Users/dev/proj","timestamp":"2026-10-23T10:02:00Z","message":{"id":"m-oth","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":15}}}"#,
+                "\n"
+            ),
+        )
+        .expect("write other main session");
+
+        let paired = super::ingest_roots(&[sub_file, other_main], true).expect("paired ingests");
+        let sub_id = crate::selection::derive_agent_thread_id(
+            crate::selection::Agent::Claude,
+            "sess-parent/sub77",
+        )
+        .expect("derive sub id");
+        let other_id =
+            crate::selection::derive_agent_thread_id(crate::selection::Agent::Claude, "sess-other")
+                .expect("derive other id");
+        let phantom_parent_id = crate::selection::derive_agent_thread_id(
+            crate::selection::Agent::Claude,
+            "sess-parent",
+        )
+        .expect("derive phantom parent id");
+        assert_eq!(
+            paired.threads.len(),
+            2,
+            "expected only subagent + other main, got {:?}",
+            paired.threads.keys()
+        );
+        assert!(paired.threads.contains_key(&sub_id));
+        assert!(paired.threads.contains_key(&other_id));
+        assert!(
+            !paired.threads.contains_key(&phantom_parent_id),
+            "must not synthesize phantom parent row for single-file subagent paired with another source"
+        );
+
+        // 2. Standalone file WITHOUT `agent-` filename stem where an early non-usage
+        //    sidechain line lacks `agentId`, followed by a sidechain line carrying `agentId`:
+        //    must NOT synthesize a phantom inline-sidechain thread.
+        let custom_named = root.path().join("custom-log.jsonl");
+        fs::write(
+            &custom_named,
+            concat!(
+                r#"{"type":"queue-operation","sessionId":"sess-late","operation":"enqueue"}"#,
+                "\n",
+                r#"{"type":"user","isSidechain":true,"sessionId":"sess-late","timestamp":"2026-10-23T11:00:00Z","message":{"role":"user","content":"hi"}}"#,
+                "\n",
+                r#"{"type":"assistant","isSidechain":true,"agentId":"late99","uuid":"u-late","sessionId":"sess-late","requestId":"r-late","cwd":"/Users/dev/proj","timestamp":"2026-10-23T11:00:05Z","message":{"id":"m-late","model":"claude-opus-5-5","usage":{"input_tokens":25,"output_tokens":5}}}"#,
+                "\n"
+            ),
+        )
+        .expect("write custom named subagent");
+        let from_custom = super::ingest_root(&custom_named).expect("custom ingests");
+        let late_id = crate::selection::derive_agent_thread_id(
+            crate::selection::Agent::Claude,
+            "sess-late/late99",
+        )
+        .expect("derive late id");
+        assert_eq!(
+            from_custom.threads.len(),
+            1,
+            "must not synthesize phantom inline sidechain thread: {:?}",
+            from_custom.threads
+        );
+        assert!(from_custom.threads.contains_key(&late_id));
+        assert_eq!(from_custom.ledger.requests.len(), 1);
     }
 }

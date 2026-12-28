@@ -44,6 +44,8 @@ const NESTED_OUTPUT_TOKENS: &[&str] = &["message", "message", "usage", "output_t
 pub(super) enum LineType {
     /// `assistant`: a response, which is a request record when it reports usage.
     Assistant,
+    /// `user`: a user turn in the conversation.
+    User,
     /// `progress`: which nests a subagent's response under `data.message`.
     Progress,
     /// Any other type, a missing type, or a type that is not a string.
@@ -123,7 +125,7 @@ impl<'a> LineHead<'a> {
         match self.line_type {
             LineType::Assistant => self.message_usage,
             LineType::Progress => self.nested_usage,
-            LineType::Other => false,
+            LineType::User | LineType::Other => false,
         }
     }
 }
@@ -299,6 +301,7 @@ impl<'de> Visitor<'de> for TypeName {
     fn visit_str<E: Error>(self, name: &str) -> Result<LineType, E> {
         Ok(match name {
             "assistant" => LineType::Assistant,
+            "user" => LineType::User,
             "progress" => LineType::Progress,
             _ => LineType::Other,
         })
@@ -1520,6 +1523,7 @@ mod tests {
         let value = parse_record(bytes).ok()?;
         let line_type = match text(&value, &["type"]) {
             Some("assistant") => LineType::Assistant,
+            Some("user") => LineType::User,
             Some("progress") => LineType::Progress,
             Some(_) | None => LineType::Other,
         };
