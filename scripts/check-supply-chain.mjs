@@ -631,7 +631,9 @@ export const BOOTSTRAP_SCRIPT_DIRS = [".agents", ".claude", ".codex", "scripts"]
 export const AGENT_HOOK_MANIFESTS = [
   ".agents/hooks.json",
   ".claude/settings.json",
+  ".claude/settings.local.json",
   ".codex/hooks.json",
+  ".gemini/settings.json",
 ];
 
 const HOOK_COMMAND_KEYS = new Set(["command", "commandWindows"]);

@@ -437,40 +437,37 @@ pub fn parse_price_table_override(
 }
 
 fn read_override_file(path: &Path) -> Result<Vec<u8>, PriceOverrideError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(PriceOverrideError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "price override path is not a regular file",
-                ),
-            });
-        }
-        Err(source) => return Err(PriceOverrideError::Io { path: path.to_path_buf(), source }),
+    let meta = std::fs::metadata(path)
+        .map_err(|source| PriceOverrideError::Io { path: path.to_path_buf(), source })?;
+    if !meta.is_file() {
+        return Err(PriceOverrideError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "price override path is not a regular file",
+            ),
+        });
     }
-    let file = match crate::sources::reader::open_regular_file(path) {
-        Ok(Some(file)) => file,
-        Ok(None) => {
-            return Err(PriceOverrideError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "price override path changed or is not a regular file",
-                ),
-            });
-        }
-        Err(crate::sources::reader::SourceReadError::Open { source, .. }) => {
-            return Err(PriceOverrideError::Io { path: path.to_path_buf(), source });
-        }
-        Err(source) => {
-            return Err(PriceOverrideError::Io {
-                path: path.to_path_buf(),
-                source: std::io::Error::other(source),
-            });
-        }
-    };
+    let file = std::fs::File::open(path)
+        .map_err(|source| PriceOverrideError::Io { path: path.to_path_buf(), source })?;
+    let opened = file
+        .metadata()
+        .map_err(|source| PriceOverrideError::Io { path: path.to_path_buf(), source })?;
+    if !opened.is_file() {
+        return Err(PriceOverrideError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "price override path changed or is not a regular file",
+            ),
+        });
+    }
+    if opened.len() > MAX_OVERRIDE_FILE_BYTES {
+        return Err(PriceOverrideError::FileTooLarge {
+            path: path.to_path_buf(),
+            bytes: opened.len(),
+        });
+    }
     let mut bytes = Vec::new();
     file.take(MAX_OVERRIDE_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -714,14 +711,65 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let big_file = dir.path().join("too-big.json");
+        let sparse_bytes = MAX_OVERRIDE_FILE_BYTES * 4;
         let file = std::fs::File::create(&big_file).unwrap();
-        file.set_len(MAX_OVERRIDE_FILE_BYTES + 1).unwrap();
+        file.set_len(sparse_bytes).unwrap();
         drop(file);
         let err =
             load_price_table_with_overrides(builtin_price_table(), std::slice::from_ref(&big_file))
                 .expect_err("oversized file on disk must fail");
-        assert!(matches!(err, PriceOverrideError::FileTooLarge { .. }));
+        assert!(
+            matches!(err, PriceOverrideError::FileTooLarge { bytes, .. } if bytes == sparse_bytes),
+            "expected fast-fail with exact file length {sparse_bytes}, got {err:?}",
+        );
         assert!(err.to_string().contains(&big_file.display().to_string()), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_regular_override_file_loads_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = write_override(
+            dir.path(),
+            "prices-2026-12.json",
+            r#"{
+  "schema": "urollup:PriceTable/v1",
+  "version": "symlink-2026.12",
+  "rows": [
+    {
+      "provider": "openai",
+      "channel": "api",
+      "model": "symlink-model",
+      "effective_from": "2026-12-01",
+      "currency": "USD",
+      "uncached_input": "2",
+      "output": "8"
+    }
+  ]
+}"#,
+        );
+        let link = dir.path().join("prices-current.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let merged = load_price_table_with_overrides(builtin_price_table(), &[link]).unwrap();
+        assert_eq!(merged.version(), "urollup-2026.12+symlink-2026.12");
+
+        let usage = TokenMeasures {
+            uncached_input: Some(1_000_000),
+            output: Some(1_000_000),
+            ..TokenMeasures::default()
+        };
+        let key = PriceKey {
+            provider: Name::new("openai"),
+            channel: Name::new("api"),
+            model: Name::new("symlink-model"),
+            tier: Name::new("standard"),
+            speed: Name::new("standard"),
+            geography: Name::new("global"),
+        };
+        let ts: Timestamp = "2026-12-20T00:00:00Z".parse().unwrap();
+        let priced = price_component(&merged, key, Some(ts), &usage).unwrap();
+        assert_eq!(priced.unmatched, None);
+        assert_eq!(priced.tokens.known_amount.to_string(), "10");
     }
 
     #[cfg(unix)]
@@ -734,6 +782,13 @@ mod tests {
         let err =
             load_price_table_with_overrides(builtin_price_table(), std::slice::from_ref(&fifo))
                 .expect_err("FIFO must be rejected without blocking");
+        assert!(matches!(err, PriceOverrideError::Io { .. }));
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        let fifo_link = dir.path().join("fifo-link.json");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        let err = load_price_table_with_overrides(builtin_price_table(), &[fifo_link])
+            .expect_err("symlink to FIFO must be rejected without blocking");
         assert!(matches!(err, PriceOverrideError::Io { .. }));
         assert!(err.to_string().contains("not a regular file"), "{err}");
 

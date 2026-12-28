@@ -16,7 +16,7 @@ CARGO_DENY_VERSION := 0.22.0
 NODE_INSTALL_STAMP := node_modules/.package-lock.json
 CCUSAGE_DIR := tests/parity/ccusage
 CCUSAGE_INSTALL_STAMP := $(CCUSAGE_DIR)/node_modules/.package-lock.json
-TARGET_DIR := $(if $(strip $(CARGO_TARGET_DIR)),$(strip $(CARGO_TARGET_DIR)),target)
+TARGET_DIR := $(if $(strip $(CARGO_TARGET_DIR)),$(CARGO_TARGET_DIR),target)
 DEBUG_UROLLUP_BIN := $(TARGET_DIR)/debug/urollup
 RELEASE_UROLLUP_BIN := $(TARGET_DIR)/release/urollup
 
