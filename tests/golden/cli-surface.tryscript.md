@@ -140,35 +140,38 @@ Session report: totals, cost, cache, coverage, request sizes and separate breakd
 Usage: urollup report [OPTIONS]
 
 Options:
-      --color <COLOR>            Colorize human output: auto, always or never [default: auto] [possible values: auto, always, never]
-      --current                  Select the session running this command from an exact agent environment signal
-      --progress <PROGRESS>      Show interactive stderr progress: auto, always or never [default: auto] [possible values: auto, always, never]
-      --session <SELECTOR>       Select a native ID, analytical thr- ID, or transcript path; repeatable
-      --all                      Select every discovered session
-      --no-progress              Disable the interactive progress indicator (equivalent to --progress never)
-      --scope <SCOPE>            Include only selected threads or also their spawned subagent descendants [possible values: self, descendants]
-      --format <FORMAT>          Output format: table, text, markdown (md), json, jsonl or yaml [default: table] [possible values: table, text, markdown, json, jsonl, yaml]
-      --bar-size <N>             Width of proportional share bars in human output (default: 10 for text, 0 for table; 0 hides bars)
-      --compact                  Use narrow compact columns for small terminals (human formats only)
-      --no-cost                  Omit monetary cost amounts while keeping pricing coverage counts
-      --exact                    Show exact comma-separated token integers instead of scaled K/M/B/T units in human output
-      --timezone <ZONE>          IANA timezone for calendar grouping; defaults to the system timezone
-      --agent <AGENT>            Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
-      --project <PROJECT>        Restrict selection to one or more projects (use `unknown` for unattributed threads); repeatable and comma-delimited
-      --since <DATE_OR_INSTANT>  Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
-      --until <DATE_OR_INSTANT>  Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
-      --group-by <DIMENSION>     One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: agent, project, account, model, effort]
-      --source <PATH>            Add a source root or JSONL artifact; repeatable
-      --no-default-sources       Read only paths named by --source
-      --max-ram <SIZE>           Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
-      --max-rows <N>             Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
-      --prices <PATH>            Load custom list-price override JSON file(s) (`urollup:PriceTable/v1`); repeatable
-      --require-priced           Exit with status 3 if any counted request or token lacks a matching list-price rate
-      --view <VIEW>              Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents) [possible values: summary, breakdowns, daily, agents, sessions, full]
-      --full                     Shorthand for `--view full` (summary, breakdowns, recent daily, and per-agent sections)
-      --last <N|all>             Limit embedded `daily` sections to the trailing N active dates, or `all` (default: 14 under `--full` when no time window is set)
-      --top <N>                  Show only the top N rows per breakdown or sessions table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
-  -h, --help                     Print help (see more with '--help')
+      --color <COLOR>              Colorize human output: auto, always or never [default: auto] [possible values: auto, always, never]
+      --current                    Select the session running this command from an exact agent environment signal
+      --progress <PROGRESS>        Show interactive stderr progress: auto, always or never [default: auto] [possible values: auto, always, never]
+      --session <SELECTOR>         Select a native ID, analytical thr- ID, or transcript path; repeatable
+      --all                        Select every discovered session
+      --no-progress                Disable the interactive progress indicator (equivalent to --progress never)
+      --scope <SCOPE>              Include only selected threads or also their spawned subagent descendants [possible values: self, descendants]
+      --format <FORMAT>            Output format: table, text, markdown (md), json, jsonl or yaml [default: table] [possible values: table, text, markdown, json, jsonl, yaml]
+      --bar-size <N>               Width of proportional share bars in human output (default: 10 for text, 0 for table; 0 hides bars)
+      --compact                    Use narrow compact columns for small terminals (human formats only)
+      --no-cost                    Omit monetary cost amounts while keeping pricing coverage counts
+      --exact                      Show exact comma-separated token integers instead of scaled K/M/B/T units in human output
+      --timezone <ZONE>            IANA timezone for calendar grouping; defaults to the system timezone
+      --agent <AGENT>              Restrict selection to one or more agents; repeatable and comma-delimited [possible values: claude, codex, antigravity]
+      --project <PROJECT>          Restrict selection to one or more projects (supports `*` and `?` globs; use `unknown` for unattributed threads); repeatable and comma-delimited
+      --exclude-project <PROJECT>  Exclude one or more projects (supports `*` and `?` globs; use `unknown` for unattributed threads); repeatable and comma-delimited
+      --since <DATE_OR_INSTANT>    Include usage at or after this local date (YYYY-MM-DD) or RFC 3339 timestamp
+      --until <DATE_OR_INSTANT>    Include usage through this local date (YYYY-MM-DD, inclusive) or before this RFC 3339 timestamp (exclusive)
+      --group-by <DIMENSION>       One separate breakdown per dimension; dimensions are never combined. Repeatable and comma-delimited. Default: every dimension [possible values: agent, project, account, model, effort]
+      --source <PATH>              Add a source root or JSONL artifact; repeatable
+      --no-default-sources         Read only paths named by --source
+      --max-ram <SIZE>             Per-agent observation row ceiling sized from a byte budget (512M, 1.5G, 8GiB) or a percent of physical RAM (25%). Default: 25% of RAM, or 2 GiB if RAM cannot be read. `UROLLUP_MAX_RAM` sets the same value when this flag is omitted
+      --max-rows <N>               Exact per-agent observation row ceiling (must be >= 1). When set with --max-ram, the stricter (smaller) ceiling wins
+      --no-cache                   Disable reading and writing the local SQLite discovery metadata cache
+      --rebuild-cache              Clear and rebuild the local SQLite discovery metadata cache
+      --prices <PATH>              Load custom list-price override JSON file(s) (`urollup:PriceTable/v1`); repeatable
+      --require-priced             Exit with status 3 if any counted request or token lacks a matching list-price rate
+      --view <VIEW>                Select report sections from a single ingest pass; repeatable and comma-delimited (`full` = summary,breakdowns,daily,agents) [possible values: summary, breakdowns, daily, agents, sessions, full]
+      --full                       Shorthand for `--view full` (summary, breakdowns, recent daily, and per-agent sections)
+      --last <N|all>               Limit embedded `daily` sections to the trailing N active dates, or `all` (default: 14 under `--full` when no time window is set)
+      --top <N>                    Show only the top N rows per breakdown or sessions table (rolling remaining rows into an other row); JSON, JSONL and YAML output stay complete
+  -h, --help                       Print help (see more with '--help')
 ? 0
 ```
 

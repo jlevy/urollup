@@ -1952,14 +1952,6 @@ fn claude_catalog_sources(
         }
 
         adjacency.entry(located_session.clone()).or_default();
-        if let Some(entry) = cached_entry {
-            for linked in &entry.linked_threads {
-                if !linked.is_empty() && linked != &located_session {
-                    adjacency.entry(located_session.clone()).or_default().insert(linked.clone());
-                    adjacency.entry(linked.clone()).or_default().insert(located_session.clone());
-                }
-            }
-        }
 
         let mut unread = false;
         let (native_selectors, identity_native, session) = match agent_opt {
@@ -2660,6 +2652,7 @@ fn extract_cache_entries(
             diag.code,
             DiagnosticCode::CopyWithoutOriginal
                 | DiagnosticCode::ClaudeNestedCopyWithoutOriginal
+                | DiagnosticCode::ConflictingOwners
                 | DiagnosticCode::ConflictingSharedKey
                 | DiagnosticCode::IdentityKeyConflict
                 | DiagnosticCode::UnresolvedCandidate

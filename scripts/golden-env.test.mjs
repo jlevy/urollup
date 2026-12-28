@@ -133,6 +133,6 @@ test("a child process started with the golden environment sees the golden HOME a
   assert.equal(result.status, 0, result.stderr);
   const seen = JSON.parse(result.stdout);
   assert.equal(seen.HOME, golden.dirs.home);
-  const leaked = Object.keys(seen).filter((name) => /^(CLAUDE|CODEX|PI_|GIT|GITHUB)/.test(name) || (name.startsWith("UROLLUP_") && name !== "UROLLUP_CAPTURE_DIR"));
+  const leaked = Object.keys(seen).filter((name) => /^(CLAUDE|CODEX|PI_|GIT|GITHUB)/.test(name) || (name.startsWith("UROLLUP_") && name !== "UROLLUP_CAPTURE_DIR" && name !== "UROLLUP_CACHE_DIR"));
   assert.deepEqual(leaked, []);
 });
