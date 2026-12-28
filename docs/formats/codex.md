@@ -110,25 +110,44 @@ even when the file contains only the child’s own session header.
 A natively created child’s prefix never names the child, while Codex’s
 legacy-to-paginated migration puts `B` one past the last line it rewrote, so a migrated
 child’s own settings events and records precede `B` and assign its lines to it.
-In a counter-only child that holds no other thread’s `session_meta`, the turns its
-complete parent root recorded decide the unassigned lines before `B`: a line in a turn
-the parent recorded is the parent’s copy, and the first turn the parent never recorded
-starts the child’s own lines.
-A later parent turn, a parent counter total or a line naming another thread before `B`
-voids that inferred start; a line naming the child ends the window without voiding it.
+In a counter-only or mixed-usage child that holds no other thread’s `session_meta`, the
+turns its complete parent root recorded decide the unassigned lines before `B`: a line
+in a turn the parent recorded is the parent’s copy, and the first turn the parent never
+recorded starts the child’s own lines.
+A later parent turn, a parent counter total, a parent rollback window (a parent counter
+step whose advancing delta strictly exceeds its `last_token_usage`, covering `(prev, cur
+- last]`) or a line naming another thread before `B` voids that inferred start; a line
+naming the child ends the window without voiding it, except in a 0.152+ child where an
+inferred start opened before its first fork-time `thread_settings_applied(CHILD)` is
+voided as unverifiable while real own turns after that event still count (`uro-eh0d`).
 A settings event without a thread ID inside an open inferred start leaves the lines
 after it the child’s. Guardian reviews follow the same rules: a migrated review owns its
 records before a boundary past its last line, and a native review’s inherited prefix
 stays copied. The migration gives a legacy user fork no boundary and drops its copied
-header, so a counter-only paginated rollout with a parent link and no other thread’s
-`session_meta` is judged as if its boundary lay past its last line, unless it declares a
-`history_base`, has a subagent `thread_source` or `source`, or has a seeded first
-counter, whose total is neither its own last usage nor a total its parent root reported;
-its parent’s turns and totals then decide its lines from the first (`uro-p9ua`, fixed in
-PR #33). A known parent can own a copy; otherwise ownership stays unknown.
-Direct usage whose native owner differs from the file thread is a copy.
-[Design §3.4](../urollup-design.md#34-dialect-reconciliation-rules) states the
-precedence, including what makes a parent a complete root.
+header, so a counter-only or mixed paginated rollout with a parent link and no other
+thread’s `session_meta` is judged as if its boundary lay past its last line, unless it
+declares a `history_base`, has a subagent `thread_source` or `source`, or has a seeded
+first counter, whose total is neither its own last usage nor a total its parent root
+reported; its parent’s turns and totals then decide its lines from the first
+(`uro-p9ua`, fixed in PR #33).
+For a counter-only or mixed native paginated fork with no boundary whose first
+usage-bearing own counter does not start from zero (`total != last`), `total - last` is
+verified against the complete parent root’s cumulative totals (retained from both
+counter-only and usage-record roots): a verified seed establishes `inherited_total` so
+only `last` counts, while an absent or unmatched parent excludes the unverified seeded
+step as a coverage gap (`uro-p12c`). Leading silent estimates and zero-delta silent
+counters defer this check without initializing the running counter.
+Similarly, after a bounded-migrated child’s self-naming `compacted` original, a running
+total exceeding the child’s own records discounts `total - accounted` when it matches a
+cumulative total of the complete parent root instead of filing a dropped-response gap
+(`uro-zq65`).
+Before Codex wrote a top-level `parent_thread_id`, a spawned subagent named its parent
+only in `source.subagent.thread_spawn.parent_thread_id`; urollup reads that nested ID as
+`parent_thread_id`, wiring `Spawn` relationships, orphan diagnostics and lineage
+exclusion (`uro-3b12`). A known parent can own a copy; otherwise ownership stays
+  unknown. Direct usage whose native owner differs from the file thread is a copy.
+  [Design §3.4](../urollup-design.md#34-dialect-reconciliation-rules) states the
+  precedence, including what makes a parent a complete root.
 
 Legacy counters require the inherited total at the fork, not the parent’s latest total
 when the report runs.
@@ -153,24 +172,23 @@ A decrease whose `last_token_usage` has zero input and output adds no request.
 [Design §3.4](../urollup-design.md#34-dialect-reconciliation-rules) states how this rule
 meets the first-step check.
 
-A root rollout, one with no parent, fork origin, boundary, other thread’s header, or
-settings event or usage record naming another thread, can hold counter-only turns beside
-its usage records when releases before and after 0.153 wrote it.
-A nested `thread_spawn` parent link alone, or a `compacted` record naming another
-thread, does not stop a rollout being a root.
-There every `token_count` whose total changes and whose `last_token_usage` reports input
-or output goes through the counter rules, unless it is the twin of an adjacent usage
-record: the record just before it, or failing that the one just after it, with every
-native usage field equal, not taken by an earlier counter, and with no `turn_context`
-between them. A twin adds no request but still moves the running total.
-Every other rollout with usage records is accounted from its records alone; counter-only
-turns in such a fork or subagent are not yet counted (`uro-r8si`). In a rollout with
-usage records, a `token_count` inside a copied prefix is a copy keyed to the copied
-thread’s last response when an earlier line of the file gave that response’s ID (a usage
-record, or the record a Guardian checkpoint’s `compacted` line keeps), and otherwise an
-unkeyed copy.
-Legacy inference without an ordinal boundary uses foreign headers, settings
-and known turn identities; see
+Any rollout—root, fork or subagent—can hold counter-only turns beside its usage records
+when releases before and after 0.153 wrote it (`uro-r8si`). Every `token_count` whose
+total changes and whose `last_token_usage` reports input or output goes through the
+counter rules, unless it is the twin of an adjacent same-thread usage record: the record
+just before it, or failing that the one just after it, with equal counts (missing counts
+read as 0), not taken by an earlier counter, and with no `turn_context`, `session_meta`,
+thread-naming `thread_settings_applied`, `compacted` record or declared history boundary
+between them. A twin adds no request but still moves the running total; no-new-usage
+counters inherit the nearest usage event within the same thread segment.
+In a rollout with usage records, a `token_count` inside a copied prefix is a copy keyed
+to the copied thread’s last response when an earlier line of the file gave that
+response’s ID (a usage record, or the record a Guardian checkpoint’s `compacted` line
+keeps), and otherwise an unkeyed copy.
+Legacy inference without an ordinal boundary uses foreign headers, settings and
+all-thread turn identities (turns collected from every rollout of every discovered
+thread, so nested legacy chains end copied prefixes only at turns the direct parent
+never recorded); see
 [design §3.4](../urollup-design.md#34-dialect-reconciliation-rules).
 An unnamed `thread_settings_applied` event inside a copied prefix stays foreign when
 subsequent turns still belong to the copied parent, rather than ending the prefix early.
@@ -288,14 +306,11 @@ Rate-limit percentages are not token usage, invoices or list-price estimates.
 - [ccusage parity ledger](../../tests/parity/ledger.toml): every fixture difference from
   pinned ccusage, with its cause and retirement condition.
 
-Merge status and the open Codex correctness fixes, including `uro-r8si`, `uro-eh0d` and
-`uro-3b12`, live in the
+Merge status and remaining release work live in the
 [release readiness record](../project/specs/active/plan-2026-09-16-first-release-publishing.md#open-correctness-fixes).
-A seeded child whose migration kept only the suffix from its own compaction reports its
-seed as an unverified gap even when no response was dropped (`uro-zq65`). Rates and
-price matching are follow-up work under `uro-wuby` and `uro-neii`. Real-history
-comparator residuals remain to be explained by `uro-d36a` and `uro-ky6c`; the synthetic
-matrix is not full-history acceptance.
+Rates and price matching are follow-up work under `uro-wuby` and `uro-neii`.
+Real-history comparator residuals remain to be explained by `uro-d36a` and `uro-ky6c`;
+the synthetic matrix is not full-history acceptance.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

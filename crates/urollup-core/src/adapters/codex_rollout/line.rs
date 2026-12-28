@@ -106,9 +106,9 @@ pub(super) struct Payload<'a> {
     pub(super) id: Option<Cow<'a, str>>,
     pub(super) cli_version: Option<Cow<'a, str>>,
     pub(super) source: Option<Cow<'a, str>>,
-    /// Whether `source.subagent.thread_spawn.parent_thread_id` is a string: before Codex
+    /// `source.subagent.thread_spawn.parent_thread_id`, when it is a string: before Codex
     /// wrote a top-level `parent_thread_id`, a spawned subagent named its parent only there.
-    pub(super) spawn_parent: bool,
+    pub(super) spawn_parent: Option<Cow<'a, str>>,
     /// Whether `source` is an object whose `subagent` value is present and not
     /// `memory_consolidation`: a subagent source as Codex's legacy-to-paginated migration
     /// tests it.
@@ -815,33 +815,32 @@ impl<'de> Visitor<'de> for Text {
     }
 }
 
-/// Reads a `session_meta` `source`: its text when it is a string, whether an object names
-/// a parent in `subagent.thread_spawn.parent_thread_id`, and whether it is a subagent
-/// source ([`Payload::subagent_source`]). A repeated key keeps its last value, as a document
-/// does.
+/// Reads a `session_meta` `source`: its text when it is a string, any parent thread ID
+/// named in `subagent.thread_spawn.parent_thread_id`, and whether it is a subagent source
+/// ([`Payload::subagent_source`]). A repeated key keeps its last value, as a document does.
 struct SourceSeed;
 
 any_value_seed!(SourceSeed);
 
 impl<'de> Visitor<'de> for SourceSeed {
-    type Value = (Option<Cow<'de, str>>, bool, bool);
+    type Value = (Option<Cow<'de, str>>, Option<Cow<'de, str>>, bool);
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("any JSON value")
     }
 
-    lenient_visits!((None, false, false), [bool, numbers, unit]);
+    lenient_visits!((None, None, false), [bool, numbers, unit]);
 
     fn visit_borrowed_str<E: Error>(self, value: &'de str) -> Result<Self::Value, E> {
-        Ok((Some(Cow::Borrowed(value)), false, false))
+        Ok((Some(Cow::Borrowed(value)), None, false))
     }
 
     fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok((Some(Cow::Owned(value.to_owned())), false, false))
+        Ok((Some(Cow::Owned(value.to_owned())), None, false))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let (mut subagent, mut spawn_parent) = (false, false);
+        let (mut subagent, mut spawn_parent) = (false, None);
         while let Some(key) = map.next_key_seed(KeyIs("subagent"))? {
             if key {
                 (subagent, spawn_parent) = map.next_value_seed(SubagentSeed)?;
@@ -854,27 +853,27 @@ impl<'de> Visitor<'de> for SourceSeed {
 }
 
 /// Reads a `source` object's `subagent` value: whether it is a subagent source, any value
-/// but null or `memory_consolidation`, and whether it names a parent in
+/// but null or `memory_consolidation`, and any parent thread ID named in
 /// `thread_spawn.parent_thread_id`.
 struct SubagentSeed;
 
 any_value_seed!(SubagentSeed);
 
 impl<'de> Visitor<'de> for SubagentSeed {
-    type Value = (bool, bool);
+    type Value = (bool, Option<Cow<'de, str>>);
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("any JSON value")
     }
 
-    lenient_visits!((true, false), [bool, numbers]);
+    lenient_visits!((true, None), [bool, numbers]);
 
     fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
-        Ok((false, false))
+        Ok((false, None))
     }
 
     fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok((value != "memory_consolidation", false))
+        Ok((value != "memory_consolidation", None))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
@@ -905,37 +904,41 @@ impl Visitor<'_> for KeyIs {
     }
 }
 
-/// Reads whether the object path `.0` below a value leads to a string, keeping each
-/// repeated key's last value.
+/// Reads the string at object path `.0` below a value, borrowing it when unescaped and
+/// keeping each repeated key's last value.
 struct NestedText(&'static [&'static str]);
 
 impl<'de> DeserializeSeed<'de> for NestedText {
-    type Value = bool;
+    type Value = Option<Cow<'de, str>>;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for NestedText {
-    type Value = bool;
+    type Value = Option<Cow<'de, str>>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("any JSON value")
     }
 
-    lenient_visits!(false, [bool, numbers, unit]);
+    lenient_visits!(None, [bool, numbers, unit]);
 
-    fn visit_str<E: Error>(self, _: &str) -> Result<bool, E> {
-        Ok(self.0.is_empty())
+    fn visit_borrowed_str<E: Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        Ok(self.0.is_empty().then_some(Cow::Borrowed(value)))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+    fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(self.0.is_empty().then(|| Cow::Owned(value.to_owned())))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let Some((first, rest)) = self.0.split_first() else {
             Skip.visit_map(map)?;
-            return Ok(false);
+            return Ok(None);
         };
-        let mut found = false;
+        let mut found = None;
         while let Some(key) = map.next_key_seed(KeyIs(first))? {
             if key {
                 found = map.next_value_seed(NestedText(rest))?;
@@ -1098,7 +1101,7 @@ mod tests {
                     payload,
                     &["source", "subagent", "thread_spawn", "parent_thread_id"],
                 )
-                .is_some(),
+                .map(|value| Cow::Owned(value.to_owned())),
                 subagent_source: payload
                     .get("source")
                     .and_then(|source| source.get("subagent"))
@@ -1218,15 +1221,22 @@ mod tests {
         let spawned = read(
             r#"{"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{"parent_thread_id":"p"}}}}}"#,
         );
-        assert!(spawned.spawn_parent && spawned.subagent_source);
+        assert!(matches!(spawned.spawn_parent, Some(Cow::Borrowed("p"))));
+        assert!(spawned.subagent_source);
         assert_eq!(spawned.source, None);
+        let escaped = read(
+            r#"{"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{"parent_thread_id":"a\/b"}}}}}"#,
+        );
+        assert!(matches!(escaped.spawn_parent, Some(Cow::Owned(ref parent)) if parent == "a/b"));
         let cli = read(r#"{"type":"session_meta","payload":{"source":"cli"}}"#);
-        assert!(!cli.spawn_parent && !cli.subagent_source);
+        assert_eq!(cli.spawn_parent, None);
+        assert!(!cli.subagent_source);
         assert_eq!(cli.source.as_deref(), Some("cli"));
         let guardian = read(
             r#"{"type":"session_meta","payload":{"source":{"subagent":{"other":"guardian"}}}}"#,
         );
-        assert!(!guardian.spawn_parent && guardian.subagent_source);
+        assert_eq!(guardian.spawn_parent, None);
+        assert!(guardian.subagent_source);
         let review = read(r#"{"type":"session_meta","payload":{"source":{"subagent":"review"}}}"#);
         assert!(review.subagent_source);
         // Codex's migration gives memory consolidation no subagent boundary.

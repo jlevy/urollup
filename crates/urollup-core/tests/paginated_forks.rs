@@ -1407,11 +1407,9 @@ fn a_resumed_migrated_childs_prefix_is_judged_by_its_own_region() {
 }
 
 #[test]
-fn counter_only_turns_in_a_child_with_usage_records_are_not_yet_counted() {
-    // Review A's probe f: a migrated child's own counter-only turn before the boundary,
-    // then a usage record after it. A fork or subagent with usage records is accounted from
-    // its records alone, so the 20 counter-only tokens are not counted; uro-r8si tracks
-    // extending the counter twin rule to children. This pins the current result.
+fn counter_only_turns_in_a_child_with_usage_records_count_beside_the_records() {
+    // Review A's probe f (`uro-r8si`): a migrated child's own counter-only turn before the
+    // boundary (20 tokens), then a usage record after it (6 tokens). Both count once.
     let root = fork_root(Some(&parent_with_turn()), &[]);
     write_child(
         &root,
@@ -1428,7 +1426,8 @@ fn counter_only_turns_in_a_child_with_usage_records_are_not_yet_counted() {
         ],
     );
     let ingested = ingest_every_way(&root);
-    assert_eq!(own_usage(&ingested, CHILD), (1, Some(6), Completeness::Complete));
+    assert_eq!(own_usage(&ingested, CHILD), (2, Some(26), Completeness::Complete));
+    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 126);
     assert_parent_and_complete(&ingested, true);
 }
 
@@ -1539,14 +1538,10 @@ fn a_compacted_record_never_doubles_an_original_of_its_response() {
 
 #[test]
 fn a_parent_with_lineage_never_decides_a_childs_turns() {
-    // Review C's r1. Before Codex wrote a top-level parent_thread_id, a spawned subagent
-    // named its parent only in source.subagent.thread_spawn, so PARENT below looks like a
-    // root. Its bounded migration kept only the suffix from its own compaction, so it no
-    // longer records the grandparent turns (g1, g2) or its own earlier turn (p1) that
-    // CHILD's copy holds. GRANDCHILD plays the grandparent root here. In the second shape
-    // PARENT declares no boundary and records only a turn after CHILD's spawn, so nothing
-    // in CHILD contradicts an inference from it: the nested link alone must exclude it.
-    // Reading the link as PARENT's parent is uro-3b12.
+    // Review C's r1 (`uro-3b12`). Before Codex wrote a top-level parent_thread_id, a
+    // spawned subagent named its parent only in source.subagent.thread_spawn. Reading that
+    // link populates PARENT's Spawn relationship to GRANDCHILD and excludes PARENT from
+    // deciding CHILD's turns in both shapes.
     let spawned = json!({"source": {"subagent": {"thread_spawn": {
         "parent_thread_id": GRANDCHILD, "depth": 1}}}});
     let mut migrated = spawned.clone();
@@ -1599,7 +1594,70 @@ fn a_parent_with_lineage_never_decides_a_childs_turns() {
         assert!(counted <= 330, "counted {counted}");
         assert_eq!(own_usage(&ingested, CHILD).0, 0, "nothing proves CHILD's own lines");
         assert_eq!(own_usage(&ingested, CHILD).2, partial());
+        assert!(
+            ingested.relationships.iter().any(|relationship| {
+                relationship.kind == RelationshipKind::Spawn
+                    && relationship.from == thread(GRANDCHILD)
+                    && relationship.to == thread(PARENT)
+            }),
+            "nested thread_spawn link populates Spawn relationship (`uro-3b12`)"
+        );
     }
+}
+
+#[test]
+fn nested_thread_spawn_parent_wires_relationships_orphans_and_prefix_inference() {
+    // `uro-3b12`: an old-format subagent naming its parent only in
+    // `source.subagent.thread_spawn.parent_thread_id` (no top-level `parent_thread_id`)
+    // emits a Spawn relationship and uses its parent's turns to decide its migrated prefix
+    // when the parent is present, or emits ThreadOrphan when the parent is absent.
+    let spawn_only_migrated = json!({
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": PARENT, "depth": 1}}},
+        "history_mode": "paginated",
+        "subagent_history_start_ordinal": 5
+    });
+    let child_records = [
+        turn(1, Some("p-turn-1")),
+        counter(2, 90, 10, 90, 10),
+        turn(3, Some("c-turn-1")),
+        counter(4, 108, 12, 18, 2),
+    ];
+
+    // Parent present: Spawn relationship, no ThreadOrphan, prefix inferred cleanly.
+    let present = fork_root(Some(&parent_with_turn()), &[]);
+    write_child(&present, spawn_only_migrated.clone(), &child_records);
+    let ingested = ingest_every_way(&present);
+    assert_eq!(own_usage(&ingested, CHILD), (1, Some(20), Completeness::Complete));
+    assert_parent_and_complete(&ingested, true);
+    assert!(ingested.relationships.iter().any(|relationship| {
+        relationship.kind == RelationshipKind::Spawn
+            && relationship.from == thread(PARENT)
+            && relationship.to == thread(CHILD)
+    }));
+    assert!(
+        !ingested
+            .ledger
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagnosticCode::ThreadOrphan),
+        "{:?}",
+        ingested.ledger.diagnostics
+    );
+
+    // Parent absent: ThreadOrphan diagnostic naming CHILD, no Spawn relationship, gap.
+    let absent = fork_root(None, &[]);
+    write_child(&absent, spawn_only_migrated, &child_records);
+    let ingested = ingest_every_way(&absent);
+    assert!(ingested.relationships.is_empty());
+    assert!(
+        ingested.ledger.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == DiagnosticCode::ThreadOrphan
+                && diagnostic.subject == Some(thread(CHILD))
+        }),
+        "{:?}",
+        ingested.ledger.diagnostics
+    );
+    assert_excluded_as_gap(&ingested, CHILD);
 }
 
 /// Partial coverage from an unverified-boundary gap.
@@ -1638,27 +1696,27 @@ fn evidence_against_an_inferred_own_start_turns_its_region_into_a_gap() {
         counter(5, 180, 20, 45, 5),
         counter(6, 207, 23, 27, 3),
     ];
-    for (records, boundary, expected_undecided) in [(later_turn, 9, 2), (later_total, 7, 3)] {
+    for (records, boundary, expected_undecided) in [(later_turn, 9, 2), (later_total, 7, 2)] {
         let root = fork_root(Some(&parent), &[]);
         write_child(&root, migrated_meta(boundary), &records);
         let ingested = ingest_every_way(&root);
         assert_eq!(own_usage(&ingested, CHILD).0, 0, "the contradicted region never counts");
         assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 200);
         assert_excluded_as_gap(&ingested, CHILD);
-        // Under `later_turn`, p1 and c1 are undecided while p2's 200 is a copy; under
-        // `later_total`, the 200 counter itself voided the inferred start (`uro-uwv0`), so
-        // it is also undecided rather than silently assigned as a parent copy.
+        // In both shapes, p1 and c1 are undecided while p2's 200 is a verified parent
+        // copy: under `later_total`, `uro-eh0d` catches p1 directly at its rollback-window
+        // counter (135, 15) before p2's (180, 20) arrives.
         assert_eq!(undecided_steps(&ingested), expected_undecided);
     }
 }
 
 #[test]
-fn a_rolled_back_spawn_turn_is_still_counted_twice_until_uro_eh0d() {
-    // Review C's r2n. Codex's migration of a root drops a rolled-back turn's turn_context
-    // and counters, so the root's next counter step carries that turn's usage in its
-    // delta, while a subagent spawned in that turn still holds its copy and infers its own
-    // start there. Real usage is 330; this pins today's 380 and complete coverage, which
-    // uro-eh0d tracks (main also double counts this for an unmigrated child).
+fn a_rolled_back_spawn_turn_is_excluded_via_parent_rollback_window() {
+    // Review C's r2n (`uro-eh0d`). Codex's migration of a root drops a rolled-back turn's
+    // turn_context and counters, so the root's next counter step (270, 30) with last
+    // (45, 5) records a rollback window [(180, 20), (225, 25)]. A subagent spawned in that
+    // turn hits (225, 25) inside the window, voiding its inferred start so t3 and c1 are
+    // excluded as an unverified-boundary gap rather than double-counted.
     let parent = [
         turn(1, Some("t1")),
         counter(2, 90, 10, 90, 10),
@@ -1683,8 +1741,11 @@ fn a_rolled_back_spawn_turn_is_still_counted_twice_until_uro_eh0d() {
         ],
     );
     let ingested = ingest_every_way(&root);
-    assert_eq!(own_usage(&ingested, CHILD), (2, Some(80), Completeness::Complete));
-    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 380);
+    assert_eq!(own_usage(&ingested, CHILD), (0, None, partial()));
+    assert_eq!(own_usage(&ingested, PARENT), (3, Some(300), Completeness::Complete));
+    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 300);
+    assert_excluded_as_gap(&ingested, CHILD);
+    assert_eq!(undecided_steps(&ingested), 2);
 }
 
 #[test]
@@ -1705,25 +1766,46 @@ fn a_copied_total_matches_its_parents_whether_or_not_a_count_is_written() {
 }
 
 #[test]
-fn a_seeded_bounded_child_with_records_reports_its_seed_as_a_gap() {
-    // Review C5's r3: a child seeded with its parent's 100-token total, migrated from its
-    // own compaction, dropped nothing, yet its first running total exceeds what its own
-    // records report by the seed. Its usage counts, and the check conservatively reports a
-    // gap; discounting a seed needs the parent's totals, which a root with usage records
-    // does not keep.
-    let root = fork_root(Some(&parent_records()), &[]);
-    write_child(
-        &root,
-        json!({"parent_thread_id": PARENT, "history_mode": "paginated",
-               "thread_source": "subagent", "subagent_history_start_ordinal": 5}),
-        &[
-            compacted(1, CHILD, "child-r1", 18, 2),
-            turn(2, Some("c2")),
-            direct(3, CHILD, "child-r2", 9, 1),
-            counter(4, 117, 13, 9, 1),
-        ],
-    );
-    let ingested = ingest_every_way(&root);
+fn a_seeded_bounded_child_discounts_its_verified_parent_seed() {
+    // Review C5's r3 (`uro-zq65`): a child seeded with its parent's 100-token total,
+    // migrated from its own compaction, dropped nothing. `ObservedSource` retains the
+    // parent root's cumulative totals, so `total - accounted = (90, 10)` matches the
+    // parent's total and is discounted without filing a gap. When the parent is absent, or
+    // when a real response was dropped beyond the seed, the gap is still reported.
+    let child_meta = json!({"parent_thread_id": PARENT, "history_mode": "paginated",
+        "thread_source": "subagent", "subagent_history_start_ordinal": 5});
+    let seeded_records = [
+        compacted(1, CHILD, "child-r1", 18, 2),
+        turn(2, Some("c2")),
+        direct(3, CHILD, "child-r2", 9, 1),
+        counter(4, 117, 13, 9, 1),
+    ];
+
+    // Parent present, exact seed match: complete coverage, no gap.
+    let present = fork_root(Some(&parent_records()), &[]);
+    write_child(&present, child_meta.clone(), &seeded_records);
+    let ingested = ingest_every_way(&present);
+    assert_eq!(own_usage(&ingested, CHILD), (2, Some(30), Completeness::Complete));
+    assert_parent_and_complete(&ingested, true);
+
+    // Parent absent: cannot verify the seed, so reports an unverified-boundary gap.
+    let absent = fork_root(None, &[]);
+    write_child(&absent, child_meta.clone(), &seeded_records);
+    let ingested = ingest_every_way(&absent);
+    assert_eq!(own_usage(&ingested, CHILD).1, Some(30));
+    assert_excluded_as_gap(&ingested, CHILD);
+    assert_eq!(undecided_steps(&ingested), 1);
+
+    // Parent present, real dropped response beyond the seed (extra 20 tokens): still a gap.
+    let extra_dropped = [
+        compacted(1, CHILD, "child-r1", 18, 2),
+        turn(2, Some("c2")),
+        direct(3, CHILD, "child-r2", 9, 1),
+        counter(4, 135, 15, 9, 1),
+    ];
+    let dropped_root = fork_root(Some(&parent_records()), &[]);
+    write_child(&dropped_root, child_meta, &extra_dropped);
+    let ingested = ingest_every_way(&dropped_root);
     assert_eq!(own_usage(&ingested, CHILD).1, Some(30));
     assert_excluded_as_gap(&ingested, CHILD);
     assert_eq!(undecided_steps(&ingested), 1);
@@ -2084,30 +2166,57 @@ fn a_native_user_fork_with_usage_records_is_untouched() {
 }
 
 #[test]
-fn a_counter_only_native_fork_still_counts_its_seeded_total_until_uro_p12c() {
-    // Pins main's behavior for a counter-only referenced fork (Codex 0.150 to 0.152), which
-    // the migrated-fork inference leaves untouched: a history_base, or a first counter whose
-    // total its own usage does not explain, marks a fork that copied nothing. Codex seeds
-    // its running total with the parent's (codex-rs/core/src/session/mod.rs:1683-1688 at
-    // rust-v0.162.1), and a fork with neither a boundary nor copied counters starts from
-    // zero, so its first step counts the parent's 160 again: 180 instead of 20, which
-    // uro-p12c tracks.
+fn a_counter_only_native_fork_verifies_its_seeded_total_against_its_parent() {
+    // `uro-p12c`: a counter-only referenced fork (Codex 0.150 to 0.152), with or without
+    // `history_base`, continues its parent's seeded running total (160 + 20 = 180). When
+    // `total - last` matches a parent total, `inherited_total` is seeded so only the
+    // fork's own `last` (20) counts; when the parent is absent or does not match, the
+    // unverified seeded step is excluded as a coverage gap while later steps still count.
     let history_base = json!({"thread_id": PARENT, "end_ordinal_exclusive": 5,
                               "end_byte_offset": 900});
+    let two_turns =
+        [fork_first_turn().to_vec(), vec![turn(7, Some("f-turn-2")), counter(8, 170, 25, 12, 3)]]
+            .concat();
     for declared in [true, false] {
         let mut meta = migrated_fork_meta();
         if declared {
             meta["history_base"] = history_base.clone();
         }
+        // Parent present, verified seed: only the fork's own 20 (then +15 = 35) counts.
         let root = fork_root(Some(&parent_with_two_turns()), &[]);
-        write_child(&root, meta, &fork_first_turn());
+        write_child(&root, meta.clone(), &fork_first_turn());
         let ingested = ingest_every_way(&root);
         assert_eq!(
             own_usage(&ingested, CHILD),
-            (1, Some(180), Completeness::Complete),
+            (1, Some(20), Completeness::Complete),
             "history_base={declared}"
         );
-        assert!(boundary_diagnostics(&ingested).is_empty());
+        assert_fork_parent_and_complete(&ingested);
+        assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 180);
+
+        // Parent absent: unverified seed is excluded as a gap; later own step still counts.
+        let absent = fork_root(None, &[]);
+        write_child(&absent, meta.clone(), &two_turns);
+        let ingested = ingest_every_way(&absent);
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (1, Some(15), partial()),
+            "absent parent, history_base={declared}"
+        );
+        assert_excluded_as_gap(&ingested, CHILD);
+        assert_eq!(undecided_steps(&ingested), 1);
+
+        // Parent present with non-matching total: seed cannot be verified -> gap.
+        let mismatched = fork_root(Some(&parent_with_turn()), &[]);
+        write_child(&mismatched, meta, &fork_first_turn());
+        let ingested = ingest_every_way(&mismatched);
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (0, None, partial()),
+            "mismatched parent, history_base={declared}"
+        );
+        assert_excluded_as_gap(&ingested, CHILD);
+        assert_eq!(undecided_steps(&ingested), 1);
     }
 }
 
@@ -2200,14 +2309,12 @@ fn a_copied_first_counter_that_carries_a_rolled_back_turn_is_not_a_seed() {
 }
 
 #[test]
-fn a_parent_rollback_after_a_fork_is_still_counted_twice_until_uro_eh0d() {
-    // Review A1 on PR #33 (probe P1). A user forks after the parent's p-turn-2 (60), then the
-    // parent rolls p-turn-2 back and runs p-turn-3 (40). The parent's migration drops the
-    // rolled-back turn's turn_context and counter, so its next step carries both turns'
-    // usage, while the fork still holds its copy of p-turn-2. The parent never recorded that
-    // turn, so the fork's own start is inferred there, and its first step passes the check.
-    // Real usage is 220; this pins today's 280 and complete coverage, which uro-eh0d tracks
-    // (main reports 380).
+fn a_parent_rollback_after_a_fork_is_excluded_via_parent_rollback_window() {
+    // Review A1 on PR #33 (probe P1, `uro-eh0d`). A user forks after the parent's p-turn-2
+    // (60), then the parent rolls p-turn-2 back and runs p-turn-3 (40). The parent's
+    // migration drops the rolled-back turn, leaving a rollback window [(90, 10), (140, 20)]
+    // on p-turn-3. The fork's copied p-turn-2 counter (140, 20) falls inside that window,
+    // voiding the inferred start so p-turn-2 is never double-counted.
     let parent = [
         turn(1, Some("p-turn-1")),
         counter(2, 90, 10, 90, 10),
@@ -2217,21 +2324,21 @@ fn a_parent_rollback_after_a_fork_is_still_counted_twice_until_uro_eh0d() {
     let root = fork_root(Some(&parent), &[]);
     write_child(&root, migrated_fork_meta(), &migrated_fork(&fork_first_turn()));
     let ingested = ingest_every_way(&root);
-    assert_eq!(own_usage(&ingested, CHILD), (2, Some(80), Completeness::Complete));
+    assert_eq!(own_usage(&ingested, CHILD), (0, None, partial()));
     assert_eq!(own_usage(&ingested, PARENT), (2, Some(200), Completeness::Complete));
-    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 280);
+    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 200);
+    assert_excluded_as_gap(&ingested, CHILD);
+    assert_eq!(undecided_steps(&ingested), 2);
 }
 
 #[test]
-fn a_rolled_back_first_turn_under_a_parent_with_usage_records_is_still_counted_twice_until_uro_eh0d()
- {
-    // Review A2 on PR #33 (probe P3b). The parent rolled back its first turn, so its first
-    // migrated counter carries that turn's usage (160 on a last usage of 60), and a fork
-    // copied that counter. Then a release from 0.153 resumed the parent, so it holds usage
-    // records, and only counter-only roots supply the totals the seeded check compares: the
-    // fork's copied first counter looks seeded, keeps main's rules, and counts the copy
-    // again. Real usage is 190; this pins today's 350 and complete coverage, as on main,
-    // which uro-eh0d tracks.
+fn a_rolled_back_first_turn_under_a_parent_with_usage_records_counts_once() {
+    // Review A2 on PR #33 (probe P3b, `uro-eh0d`). The parent rolled back its first turn,
+    // so its first migrated counter carries that turn's usage (160 on a last usage of 60),
+    // and a fork copied that counter. Then a release from 0.153 resumed the parent, so it
+    // holds usage records. Because `ObservedSource` retains the parent root's cumulative
+    // totals, the fork's copied first counter matches the parent's total and is not
+    // misclassified as a seed: real usage 190 (170 parent + 20 child) counts once.
     let parent = [
         turn(1, Some("p-turn-2")),
         counter(2, 140, 20, 50, 10),
@@ -2251,9 +2358,187 @@ fn a_rolled_back_first_turn_under_a_parent_with_usage_records_is_still_counted_t
         ],
     );
     let ingested = ingest_every_way(&root);
-    assert_eq!(own_usage(&ingested, CHILD), (2, Some(180), Completeness::Complete));
-    assert_eq!(own_usage(&ingested, PARENT).1, Some(170));
-    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 350);
+    assert_eq!(own_usage(&ingested, CHILD), (1, Some(20), Completeness::Complete));
+    assert_eq!(own_usage(&ingested, PARENT), (2, Some(170), Completeness::Complete));
+    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 190);
+    assert!(boundary_diagnostics(&ingested).is_empty());
+}
+
+#[test]
+fn review_e3_pre_settings_inferred_start_in_0152_child_is_voided_without_breaking_own_turns() {
+    // Review E3 (`uro-eh0d`): the parent rolled back its LAST turn `t3` and never ran
+    // another turn, so no rollback window exists in the parent. A 0.152+ child (identified
+    // by `cli_version >= 0.152.0` or by a copied `settings(PARENT)`) always writes its own
+    // fork-time `thread_settings_applied(CHILD)` before any own turn, so an inferred start
+    // opened before that first `settings(CHILD)` is voided as unverifiable while real own
+    // turns after `settings(CHILD)` (including across a later resumed `settings(CHILD)`)
+    // still count cleanly.
+    let parent = [
+        turn(1, Some("t1")),
+        counter(2, 90, 10, 90, 10),
+        turn(3, Some("t2")),
+        counter(4, 180, 20, 90, 10),
+    ];
+
+    // Shape 1: migrated 0.152+ child identified by `cli_version: "0.152.0"`.
+    let mut meta_0152 = migrated_meta(14);
+    meta_0152["cli_version"] = json!("0.152.0");
+    let migrated_records = [
+        turn(1, Some("t1")),
+        counter(2, 90, 10, 90, 10),
+        turn(3, Some("t2")),
+        counter(4, 180, 20, 90, 10),
+        // Rolled-back parent turn `t3` before CHILD's fork-time settings.
+        turn(5, Some("t3")),
+        counter(6, 225, 25, 45, 5),
+        // CHILD's fork-time settings, then real own turn `c1`, then resumed settings + `c2`.
+        settings(7, CHILD),
+        turn(8, Some("c1")),
+        counter(9, 252, 28, 27, 3),
+        settings(10, CHILD),
+        turn(11, Some("c2")),
+        counter(12, 270, 30, 18, 2),
+    ];
+    let root = fork_root(Some(&parent), &[]);
+    write_child(&root, meta_0152, &migrated_records);
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, PARENT), (2, Some(200), Completeness::Complete));
+    assert_eq!(own_usage(&ingested, CHILD), (2, Some(50), partial()));
+    assert_excluded_as_gap(&ingested, CHILD);
+    assert_eq!(undecided_steps(&ingested), 1, "only pre-settings t3 is excluded");
+
+    // Shape 2: child without `cli_version` but with copied `settings(PARENT)` in prefix.
+    let with_parent_settings = [
+        vec![settings(1, PARENT)],
+        migrated_records
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let mut v: serde_json::Value = serde_json::from_str(line).expect("line");
+                v["ordinal"] = json!(i as u64 + 2);
+                v.to_string()
+            })
+            .collect(),
+    ]
+    .concat();
+    let root = fork_root(Some(&parent), &[]);
+    write_child(&root, migrated_meta(15), &with_parent_settings);
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, CHILD), (2, Some(50), partial()));
+    assert_excluded_as_gap(&ingested, CHILD);
+    assert_eq!(undecided_steps(&ingested), 1);
+
+    // Shape 3: unmigrated legacy 0.152+ child with embedded parent header.
+    let root = fork_root(Some(&parent), &[]);
+    write_child(
+        &root,
+        json!({"parent_thread_id": PARENT, "cli_version": "0.152.0"}),
+        &[
+            json!({"type": "session_meta", "payload": {"id": PARENT}}).to_string(),
+            unpositioned(&turn(0, Some("t1"))),
+            unpositioned(&counter(0, 90, 10, 90, 10)),
+            unpositioned(&turn(0, Some("t2"))),
+            unpositioned(&counter(0, 180, 20, 90, 10)),
+            unpositioned(&turn(0, Some("t3"))),
+            unpositioned(&counter(0, 225, 25, 45, 5)),
+            unpositioned(&settings(0, CHILD)),
+            unpositioned(&turn(0, Some("c1"))),
+            unpositioned(&counter(0, 252, 28, 27, 3)),
+        ],
+    );
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, CHILD), (1, Some(30), partial()));
+    assert_excluded_as_gap(&ingested, CHILD);
+    assert_eq!(undecided_steps(&ingested), 1);
+}
+
+#[test]
+fn two_siblings_spawned_in_a_rolled_back_parent_turn_both_exclude_the_rollback_window() {
+    // `uro-eh0d`: two siblings (one migrated, one unmigrated legacy) spawned in the same
+    // rolled-back parent turn `t3` must both detect the parent's rollback window and
+    // exclude `t3` rather than triple-counting it.
+    let parent = [
+        turn(1, Some("t1")),
+        counter(2, 90, 10, 90, 10),
+        turn(3, Some("t2")),
+        counter(4, 180, 20, 90, 10),
+        turn(6, Some("t4")),
+        counter(7, 270, 30, 45, 5),
+    ];
+    let root = fork_root(Some(&parent), &[]);
+    // Sibling 1 (CHILD): migrated paginated subagent.
+    write_child(
+        &root,
+        migrated_meta(9),
+        &[
+            turn(1, Some("t1")),
+            counter(2, 90, 10, 90, 10),
+            turn(3, Some("t2")),
+            counter(4, 180, 20, 90, 10),
+            turn(5, Some("t3")),
+            counter(6, 225, 25, 45, 5),
+            turn(7, Some("c1")),
+            counter(8, 252, 28, 27, 3),
+        ],
+    );
+    // Sibling 2 (OTHER): unmigrated legacy subagent.
+    write_rollout(
+        &root,
+        OTHER,
+        3,
+        json!({"parent_thread_id": PARENT}),
+        &[
+            json!({"type": "session_meta", "payload": {"id": PARENT}}).to_string(),
+            unpositioned(&turn(0, Some("t1"))),
+            unpositioned(&counter(0, 90, 10, 90, 10)),
+            unpositioned(&turn(0, Some("t2"))),
+            unpositioned(&counter(0, 180, 20, 90, 10)),
+            unpositioned(&turn(0, Some("t3"))),
+            unpositioned(&counter(0, 225, 25, 45, 5)),
+            unpositioned(&turn(0, Some("o1"))),
+            unpositioned(&counter(0, 243, 27, 18, 2)),
+        ],
+    );
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, PARENT), (3, Some(300), Completeness::Complete));
+    assert_eq!(own_usage(&ingested, CHILD), (0, None, partial()));
+    assert_eq!(own_usage(&ingested, OTHER), (0, None, partial()));
+    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 300);
+    assert_eq!(boundary_diagnostics(&ingested).len(), 2);
+}
+
+#[test]
+fn a_parent_compaction_reset_is_not_mistaken_for_a_rollback_window() {
+    // `uro-eh0d`: a parent whose cumulative total decreased at compaction (CounterEvent::Reset)
+    // must not create a false rollback window that excludes a child's legitimate own turn.
+    let parent = [
+        turn(1, Some("p1")),
+        counter(2, 180, 20, 180, 20),
+        // Compaction lowered total from (180, 20) to (100, 15) with last (9, 1).
+        turn(3, Some("p2")),
+        counter(4, 100, 15, 9, 1),
+        // Normal advance after compaction: delta (45, 5) == last (45, 5).
+        turn(5, Some("p3")),
+        counter(6, 145, 20, 45, 5),
+    ];
+    let root = fork_root(Some(&parent), &[]);
+    write_child(
+        &root,
+        migrated_fork_meta(),
+        &[
+            turn(1, Some("p1")),
+            counter(2, 180, 20, 180, 20),
+            turn(3, Some("p2")),
+            counter(4, 100, 15, 9, 1),
+            turn(5, Some("f1")),
+            counter(6, 118, 17, 18, 2),
+        ],
+    );
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, PARENT), (3, Some(260), Completeness::Complete));
+    assert_eq!(own_usage(&ingested, CHILD), (1, Some(20), Completeness::Complete));
+    assert!(boundary_diagnostics(&ingested).is_empty());
+    assert!(ingested.ledger.gaps.is_empty());
 }
 
 #[test]
@@ -2656,5 +2941,394 @@ fn a_memory_consolidation_source_is_not_a_subagent_mark() {
             assert_excluded_as_gap(&ingested, CHILD);
             assert_eq!(undecided_steps(&ingested), 2);
         }
+    }
+}
+
+#[test]
+fn a_resumed_mixed_native_fork_verifies_its_seeded_total_against_its_parent() {
+    // PR #69 Review A1 (`uro-p12c`): a native paginated fork started before 0.153
+    // (counter-only, continuing the parent's seeded 160 by 20 -> 180) and resumed on
+    // 0.153+ (usage record for 15 + twin counter 195) is `CounterScope::Mixed` and must
+    // still verify and seed `inherited_total` rather than double-counting the parent.
+    let history_base = json!({"thread_id": PARENT, "end_ordinal_exclusive": 5,
+                              "end_byte_offset": 900});
+    let mixed_records = vec![
+        turn(5, Some("f-turn-1")),
+        counter(6, 158, 22, 18, 2),
+        turn(7, Some("f-turn-2")),
+        direct(8, CHILD, "child-r2", 12, 3),
+        counter(9, 170, 25, 12, 3),
+    ];
+    for declared in [true, false] {
+        let mut meta = migrated_fork_meta();
+        if declared {
+            meta["history_base"] = history_base.clone();
+        }
+        // Parent present, verified seed: counter turn (20) + usage record turn (15) = 35.
+        let root = fork_root(Some(&parent_with_two_turns()), &[]);
+        write_child(&root, meta.clone(), &mixed_records);
+        let ingested = ingest_every_way(&root);
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (2, Some(35), Completeness::Complete),
+            "history_base={declared}"
+        );
+        assert_fork_parent_and_complete(&ingested);
+        assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 195);
+
+        // Parent absent: seeded counter turn is excluded as a gap; resumed usage record still counts.
+        let absent = fork_root(None, &[]);
+        write_child(&absent, meta.clone(), &mixed_records);
+        let ingested = ingest_every_way(&absent);
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (1, Some(15), partial()),
+            "absent parent, history_base={declared}"
+        );
+        assert_excluded_as_gap(&ingested, CHILD);
+        assert_eq!(undecided_steps(&ingested), 1);
+
+        // Parent present with non-matching total: seeded counter turn -> gap, record still counts.
+        let mismatched = fork_root(Some(&parent_with_turn()), &[]);
+        write_child(&mismatched, meta, &mixed_records);
+        let ingested = ingest_every_way(&mismatched);
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (1, Some(15), partial()),
+            "mismatched parent, history_base={declared}"
+        );
+        assert_excluded_as_gap(&ingested, CHILD);
+        assert_eq!(undecided_steps(&ingested), 1);
+    }
+}
+
+#[test]
+fn a_leading_silent_or_estimate_counter_does_not_bypass_native_fork_seed_verification() {
+    // PR #69 Review A1 (`uro-p12c`): a leading context-window fill estimate or zero-delta
+    // silent counter on a native paginated fork must neither initialize `counter` nor mark
+    // `checked_seeded_fork = true` before the first real usage-bearing counter is checked.
+    let fill_line = json!({
+        "ordinal": 4,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {
+                    "input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+                    "output_tokens": 0, "reasoning_output_tokens": 0, "total_tokens": 272_000
+                },
+                "last_token_usage": {
+                    "input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+                    "output_tokens": 0, "reasoning_output_tokens": 0, "total_tokens": 271_000
+                }
+            }
+        }
+    })
+    .to_string();
+    let zero_silent = counter(4, 0, 0, 0, 0);
+    let history_base = json!({"thread_id": PARENT, "end_ordinal_exclusive": 4,
+                              "end_byte_offset": 900});
+
+    for (label, leading) in [("context-window fill", fill_line), ("zero-delta silent", zero_silent)]
+    {
+        for declared in [true, false] {
+            let mut meta = migrated_fork_meta();
+            if declared {
+                meta["history_base"] = history_base.clone();
+            }
+            let records = [vec![leading.clone()], fork_first_turn().to_vec()].concat();
+
+            // Parent present: seed (160) verified -> only own 20 counts, never 180.
+            let root = fork_root(Some(&parent_with_two_turns()), &[]);
+            write_child(&root, meta.clone(), &records);
+            let ingested = ingest_every_way(&root);
+            assert_eq!(
+                own_usage(&ingested, CHILD),
+                (1, Some(20), Completeness::Complete),
+                "{label}, history_base={declared}"
+            );
+            assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 180);
+            assert!(boundary_diagnostics(&ingested).is_empty(), "{label}");
+            assert!(ingested.ledger.gaps.is_empty(), "{label}");
+
+            // Parent absent: unverified seeded step excluded as gap, never counted as 180.
+            let absent = fork_root(None, &[]);
+            write_child(&absent, meta, &records);
+            let ingested = ingest_every_way(&absent);
+            assert_eq!(
+                own_usage(&ingested, CHILD),
+                (0, None, partial()),
+                "absent parent, {label}, history_base={declared}"
+            );
+            assert_excluded_as_gap(&ingested, CHILD);
+            assert_eq!(undecided_steps(&ingested), 1, "{label}");
+        }
+    }
+}
+
+#[test]
+fn a_multi_file_root_thread_does_not_fabricate_a_false_rollback_window() {
+    // PR #69 Review A2 (`uro-eh0d`): a root thread spread across two rollout files
+    // (`file1` + `file2` continuing from `file1`'s cumulative total after a revert, with or
+    // without `history_base`) must NOT fabricate a `(0, prior_total]` rollback window from
+    // `file2`'s first counter that would void a child forked from `file1`.
+    for with_history_base in [true, false] {
+        let root = tempfile::tempdir().expect("temporary log root");
+        fs::create_dir(root.path().join("sessions")).expect("sessions directory");
+        // file1 of PARENT: p1 = 100 (90+10), p2 = 100 -> cumulative 200 (180+20).
+        write_rollout(
+            &root,
+            PARENT,
+            1,
+            json!({"history_mode": "paginated"}),
+            &[
+                turn(1, Some("p1")),
+                counter(2, 90, 10, 90, 10),
+                turn(3, Some("p2")),
+                counter(4, 180, 20, 90, 10),
+            ],
+        );
+        // file2 of PARENT (second rollout file of the same root thread): starts at
+        // cumulative 250 (225+25) with last 50 (45+5), continuing from file1's 200.
+        let mut file2_meta = json!({
+            "id": PARENT,
+            "cwd": "/work/project",
+            "cli_version": "0.154.0",
+            "history_mode": "paginated",
+        });
+        if with_history_base {
+            file2_meta["history_base"] = json!({
+                "thread_id": PARENT,
+                "end_ordinal_exclusive": 5,
+                "end_byte_offset": 900,
+            });
+        }
+        let file2_lines = [
+            json!({"ordinal": 5, "type": "session_meta", "payload": file2_meta}).to_string(),
+            turn(6, Some("p3")),
+            counter(7, 225, 25, 45, 5),
+        ];
+        fs::write(
+            root.path()
+                .join("sessions")
+                .join(format!("rollout-2026-01-01T00-00-02-{PARENT}_{OTHER}.jsonl")),
+            format!("{}\n", file2_lines.join("\n")),
+        )
+        .expect("second rollout of parent");
+
+        // CHILD forked from file1 after p1 (total 100) and ran its own turn c1 (+20 = 120).
+        // A fabricated (0, 200] window from file2 would falsely match 120 and void c1!
+        write_child(
+            &root,
+            migrated_fork_meta(),
+            &[
+                turn(1, Some("p1")),
+                counter(2, 90, 10, 90, 10),
+                turn(3, Some("c1")),
+                counter(4, 108, 12, 18, 2),
+            ],
+        );
+
+        let ingested = ingest_every_way(&root);
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (1, Some(20), Completeness::Complete),
+            "with_history_base={with_history_base}"
+        );
+        assert!(
+            boundary_diagnostics(&ingested).is_empty(),
+            "with_history_base={with_history_base}"
+        );
+        assert!(ingested.ledger.gaps.is_empty(), "with_history_base={with_history_base}");
+    }
+
+    // Control: a single-file root that genuinely rolled back its first turn (t1 = 100,
+    // first surviving counter t2 = 160 with last 60) STILL records `(0, 100]` and voids a
+    // child spawned during t1.
+    let single = fork_root(Some(&[turn(3, Some("p-turn-2")), counter(4, 140, 20, 50, 10)]), &[]);
+    write_child(
+        &single,
+        migrated_meta(5),
+        &[
+            turn(1, Some("p-turn-1")),
+            counter(2, 90, 10, 90, 10),
+            turn(3, Some("c-turn-1")),
+            counter(4, 108, 12, 18, 2),
+        ],
+    );
+    let ingested = ingest_every_way(&single);
+    assert_eq!(own_usage(&ingested, CHILD), (0, None, partial()));
+    assert_excluded_as_gap(&ingested, CHILD);
+}
+
+#[test]
+fn a_contradicted_legacy_inferred_start_voids_its_observations_into_a_gap() {
+    // PR #69 Review A4: in an unmigrated legacy child with a foreign parent header, a
+    // turn-inferred own start (`legacy_inferred`) contradicted by a later parent turn
+    // (`recorded_turn`), parent cumulative total (`reported_total`), or foreign-naming
+    // record (`names_other`: session_meta, thread_settings_applied, token_usage_record,
+    // compacted) must void its earlier inferred observations into a coverage gap rather
+    // than keeping them counted.
+    let parent = [
+        turn(1, Some("p1")),
+        counter(2, 90, 10, 90, 10),
+        turn(3, Some("p2")),
+        counter(4, 180, 20, 45, 5),
+    ];
+    let prefix = || {
+        vec![
+            json!({"type": "session_meta", "payload": {"id": PARENT}}).to_string(),
+            unpositioned(&turn(0, Some("p1"))),
+            unpositioned(&counter(0, 90, 10, 90, 10)),
+            // Unrecorded turn `x` opens `legacy_inferred` and counts 50 tokens.
+            unpositioned(&turn(0, Some("x"))),
+            unpositioned(&counter(0, 135, 15, 45, 5)),
+        ]
+    };
+    let foreign_cases: [(&str, Vec<String>); 6] = [
+        (
+            "recorded_turn",
+            vec![unpositioned(&turn(0, Some("p2"))), unpositioned(&counter(0, 180, 20, 45, 5))],
+        ),
+        ("reported_total", vec![unpositioned(&counter(0, 180, 20, 45, 5))]),
+        (
+            "foreign SessionMeta",
+            vec![json!({"type": "session_meta", "payload": {"id": PARENT}}).to_string()],
+        ),
+        ("foreign ThreadSettingsApplied", vec![unpositioned(&settings(0, PARENT))]),
+        ("foreign UsageRecord", vec![unpositioned(&direct(0, PARENT, "parent-r2", 27, 3))]),
+        ("foreign Compacted", vec![unpositioned(&compacted(0, PARENT, "parent-r2", 45, 5))]),
+    ];
+
+    for (label, tail) in foreign_cases {
+        let root = fork_root(Some(&parent), &[]);
+        let mut child_lines = prefix();
+        child_lines.extend(tail);
+        write_child(&root, json!({"parent_thread_id": PARENT}), &child_lines);
+        let ingested = ingest_every_way(&root);
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (0, None, partial()),
+            "{label}: voided legacy_inferred start must not keep inferred observations"
+        );
+        assert_excluded_as_gap(&ingested, CHILD);
+        assert!(undecided_steps(&ingested) >= 1, "{label}");
+    }
+}
+
+#[test]
+fn a_mixed_old_format_thread_spawn_subagent_normalizes_with_parent_evidence() {
+    // PR #69 Review A5 (`uro-3b12` + `uro-p12c`): an old-format subagent naming its parent
+    // ONLY in `source.subagent.thread_spawn.parent_thread_id` (no top-level
+    // `parent_thread_id`, no boundary, no foreign header) with mixed counter + usage-record
+    // turns must set `metas.lineage = true` so `needs_parent_evidence` routes it through
+    // `normalize` with `ParentEvidence` to verify its parent seed.
+    let meta = json!({
+        "history_mode": "paginated",
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": PARENT, "depth": 1}}},
+    });
+    let records = vec![
+        turn(5, Some("s-turn-1")),
+        counter(6, 158, 22, 18, 2),
+        turn(7, Some("s-turn-2")),
+        direct(8, CHILD, "subagent-r2", 12, 3),
+        counter(9, 170, 25, 12, 3),
+    ];
+
+    // Parent present: seed (160) verified -> counts 20 + 15 = 35 cleanly.
+    let root = fork_root(Some(&parent_with_two_turns()), &[]);
+    write_child(&root, meta.clone(), &records);
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, CHILD), (2, Some(35), Completeness::Complete));
+    assert_fork_parent_and_complete(&ingested);
+    assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 195);
+
+    // Parent absent: unverified seeded step -> gap; resumed usage record (15) still counts.
+    let absent = fork_root(None, &[]);
+    write_child(&absent, meta, &records);
+    let ingested = ingest_every_way(&absent);
+    assert_eq!(own_usage(&ingested, CHILD), (1, Some(15), partial()));
+    assert_excluded_as_gap(&ingested, CHILD);
+    assert_eq!(undecided_steps(&ingested), 1);
+}
+
+#[test]
+fn a_native_paginated_subagent_copying_a_rolled_back_parent_turn_before_boundary_stays_complete() {
+    // PR #69 Review B2: a native paginated subagent carries both an explicit
+    // `subagent_history_start_ordinal` (`NativeBoundary::At(10)`) and its parent's
+    // embedded `session_meta(PARENT)` (`has_foreign_meta = true`). When the parent later
+    // rolls back copied turn `t2` and runs `t3` (creating a rollback window `(100, 150]`),
+    // lines strictly before ordinal 10 are already placed in the copied prefix by the
+    // declared boundary and must never run `resolve_foreign_turn` or open `legacy_inferred`
+    // to emit a false `CodexHistoryBoundaryUnverified` gap.
+    let parent = [
+        turn(1, Some("t1")),
+        counter(2, 90, 10, 90, 10),
+        turn(6, Some("t3")),
+        counter(7, 180, 20, 45, 5),
+    ];
+    let child_meta = json!({
+        "parent_thread_id": PARENT,
+        "history_mode": "paginated",
+        "thread_source": "subagent",
+        "subagent_history_start_ordinal": 10,
+    });
+    let embedded_parent_meta = json!({
+        "ordinal": 1,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "type": "session_meta",
+        "payload": {"id": PARENT, "cwd": "/work/project"},
+    })
+    .to_string();
+
+    for with_own_settings in [true, false] {
+        let mut records = vec![
+            embedded_parent_meta.clone(),
+            turn(2, Some("t1")),
+            counter(3, 90, 10, 90, 10),
+            // Rolled-back parent turn `t2` + counter inside parent's rollback window,
+            // strictly before declared `subagent_history_start_ordinal: 10`.
+            turn(4, Some("t2")),
+            counter(5, 135, 15, 45, 5),
+        ];
+        if with_own_settings {
+            records.push(settings(10, CHILD));
+            records.push(turn(11, Some("c1")));
+            records.push(counter(12, 153, 17, 18, 2));
+        } else {
+            records.push(turn(10, Some("c1")));
+            records.push(counter(11, 153, 17, 18, 2));
+        }
+
+        let root = fork_root(Some(&parent), &[]);
+        write_child(&root, child_meta.clone(), &records);
+        let ingested = ingest_every_way(&root);
+        assert_eq!(
+            own_usage(&ingested, PARENT),
+            (2, Some(200), Completeness::Complete),
+            "with_own_settings={with_own_settings}"
+        );
+        assert_eq!(
+            own_usage(&ingested, CHILD),
+            (1, Some(20), Completeness::Complete),
+            "with_own_settings={with_own_settings}"
+        );
+        assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 220);
+        assert!(
+            boundary_diagnostics(&ingested).is_empty(),
+            "with_own_settings={with_own_settings}: {:?}",
+            ingested.ledger.diagnostics
+        );
+        assert!(
+            ingested.ledger.gaps.is_empty(),
+            "with_own_settings={with_own_settings}: {:?}",
+            ingested.ledger.gaps
+        );
+        assert_eq!(
+            ledger_totals(&ingested.ledger).expect("totals").completeness,
+            Completeness::Complete,
+            "with_own_settings={with_own_settings}"
+        );
     }
 }

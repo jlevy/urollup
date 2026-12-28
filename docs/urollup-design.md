@@ -948,16 +948,19 @@ set these source-specific rules:
   that a release before 0.153 started and a later release resumed, or one that an older
   release resumed after a newer one wrote it, since such a release skips the records it
   cannot read and appends counter-only turns.
-  In a root rollout, the usage events are its usage records and every `token_count`
-  whose total differs from the previous counter’s and whose `last_token_usage` reports
-  input or output; `compacted.latest_token_usage_record` is copy evidence, not an event.
-  Read in order, a usage-event counter is the twin of the usage record just before it
-  or, failing that, of the one just after it, when that record has exactly its usage,
-  every native usage field equal, no earlier counter took it, and no `turn_context` lies
-  between them. Codex writes a turn’s `turn_context` before its responses and never
-  between a record and its counter, and a resume always starts a new turn, so a legacy
-  response with exactly the usage of the next resumed record keeps its own day and
-  model, and still counts when that record’s `token_count` was never written.
+  In any rollout—root, fork or subagent—the usage events are its usage records and every
+  `token_count` whose total differs from the previous counter’s and whose
+  `last_token_usage` reports input or output; `compacted.latest_token_usage_record` is
+  copy evidence, not an event (`uro-r8si`). Read in order, a usage-event counter is the
+  twin of the adjacent same-thread usage record just before it or, failing that, of the
+  one just after it, when that record has exactly its usage, every native usage field
+  equal (with a missing count read as 0), no earlier counter took it, and no
+  `turn_context`, `session_meta`, thread-naming `thread_settings_applied`, `compacted`
+  record or declared history boundary lies between them.
+  Codex writes a turn’s `turn_context` before its responses and never between a record
+  and its counter, and a resume always starts a new turn, so a legacy response with
+  exactly the usage of the next resumed record keeps its own day and model, and still
+  counts when that record’s `token_count` was never written.
   Codex 0.153 and 0.154 write each response’s usage record before its `token_count` on
   every path, and real rollouts show no other order; urollup also accepts the reverse,
   and in it two consecutive responses with equal usage still count once each.
@@ -967,17 +970,18 @@ set these source-specific rules:
   Every other usage-event counter goes through the counter rules wherever it sits in the
   file, with epochs and lowered totals.
   A `token_count` that reports no new usage, such as a repeat or an estimate, follows
-  the nearest usage event before it, or the first one when none precedes it: after a
-  counted counter it goes through the counter rules, so a legacy estimate is still an
-  estimate diagnostic, and after a record or a twin it adds nothing.
-  A root rollout whose usage-event counters are all twins, and every rollout that is not
-  a root and has usage records, is accounted from its usage records alone, its
-  `token_count` events adding no usage: in a fork or subagent, a counter is a copy or is
-  ignored, as the copied-history rules below say.
-  Two gaps remain (`uro-r8si`): counter-only turns in a fork or subagent that also has
-  usage records are not counted, and in an all-legacy fork or subagent of a legacy fork
-  or subagent, the copy ends at the intermediate thread’s first own turn, so its usage
-  counts again.
+  the nearest usage event before it within the same thread segment, or the first one in
+  that segment when none precedes it: after a counted counter it goes through the
+  counter rules, so a legacy estimate is still an estimate diagnostic, and after a
+  record or a twin it adds nothing.
+  A rollout whose usage-event counters are all twins is accounted from its usage records
+  alone, its `token_count` events adding no usage: in a fork or subagent, a counter in
+  the copied prefix is a copy, as the copied-history rules below say.
+  Non-root mixed rollouts wait for normalization with `ParentEvidence`, and turn IDs are
+  collected across every rollout of every discovered thread (`KnownTurns`), so
+  counter-only turns beside usage records in forks and subagents count once and nested
+  legacy chains end copied prefixes only at turns their direct parent never recorded
+  (`uro-r8si`).
 - **Codex decoding:** a line that contains none of the quoted relevant type tokens
   (`session_meta`, `turn_context`, `token_usage_record`, `compacted`, `token_count` and
   `thread_settings_applied`) is validated without building a document and counted as
@@ -1002,36 +1006,39 @@ set these source-specific rules:
   it rewrote and drops every `session_meta` but the head, so a migrated child’s own
   settings events and records sit before the boundary and assign its lines to it
   ([research](project/research/research-2026-10-10-codex-paginated-subagent-boundary.md)).
-  In a rollout without usage records that holds no other thread’s `session_meta` (a
+  In a counter-only or mixed rollout that holds no other thread’s `session_meta` (a
   native subagent prefix keeps its parent’s, and the migration keeps none), turns decide
   the unassigned lines before the boundary, region by region: a line inside a turn the
   parent root recorded is the parent’s copy, and the first turn it never recorded starts
   the child’s own lines, whose first step is checked against the copied total as below.
   The migration keeps `turn_context` lines, and `turn_id` is present from
-  `rust-v0.100.0`. A counter that no turn places is the parent’s copy when the parent
-  root, a rollout without usage records, reported its cumulative total; totals compare
-  with a missing count read as 0, since the migration writes
+  `rust-v0.100.0`. A counter that no turn places is the parent’s copy when the complete
+  parent root (whether counter-only or holding usage records) reported its cumulative
+  total; totals compare with a missing count read as 0, since the migration writes
   `cache_write_input_tokens: 0` where a legacy original omits it.
   This rests on the parent’s rollout recording every turn and counter the child copied,
   so a parent root here is a thread none of whose rollouts carries lineage: no top-level
   `parent_thread_id` or `forked_from_id`, no `source.subagent.thread_spawn` parent
   (where an old-format subagent, written before Codex had the top-level field, names its
-  parent; reading that link as a parent is `uro-3b12`), no boundary and no other
-  thread’s header. The nested link only keeps such a thread from deciding a child’s
-  turns: it is not lineage for the counter rules, since without a header or boundary its
-  rollout holds no copy.
-  A child’s own lines never precede a turn or a total its parent recorded, or a line
-  naming another thread, so after a turn-inferred start any of these before the boundary
-  proves the inference wrong: a later turn the parent recorded, a counter total it
-  reported (other than a repeat of the copied total), or a settings event, record or
-  compacted record naming another thread.
-  Every step from that start to the boundary is then excluded as unverified instead of
-  counted. The start stays voidable until a line at or past the boundary, or a line
-  naming the child’s own thread, which ends the window without voiding it because the
-  lines after it are the child’s by name.
-  A settings event without a thread ID (written before 0.152) names no owner, so it
-  leaves an open start’s lines the child’s; a later unrecorded turn never moves the
-  start, and a line without an ordinal never closes the window.
+  parent; urollup reads that nested ID as `parent_thread_id`, wiring `Spawn`
+  relationships, orphan diagnostics, lineage exclusion and normalization with parent
+  evidence; `uro-3b12`), no boundary and no other thread’s header.
+  A child’s own lines never precede a turn or a total its parent recorded, a parent
+  rollback window, or a line naming another thread, so after a turn-inferred start any
+  of these before the boundary (or in a legacy foreign-header rollout) proves the
+  inference wrong: a later turn the parent recorded, a counter total it reported (other
+  than a repeat of the copied total), a counter total falling in a parent rollback
+  window, or a session header, settings event, record or compacted record naming another
+  thread. Every step from that start to the boundary (or to the next explicit own-thread
+  marker in a legacy rollout) is then excluded as unverified instead of counted.
+  The start stays voidable until a line at or past the boundary, or a line naming the
+  child’s own thread, which ends the window without voiding it because the lines after
+  it are the child’s by name—except in a 0.152+ child, where an inferred start opened
+  before its first fork-time `thread_settings_applied(CHILD)` is voided as unverifiable
+  while real own turns after that event still count (`uro-eh0d`). A settings event
+  without a thread ID (written before 0.152) names no owner, so it leaves an open
+  start’s lines the child’s; a later unrecorded turn never moves the start, and a line
+  without an ordinal never closes the window.
   Inside a legacy foreign copied prefix, an unnamed `thread_settings_applied` event
   stays foreign (and does not overwrite the child’s pricing settings) when subsequent
   records before an unrecorded child turn still match the copied parent’s turns,
@@ -1044,23 +1051,24 @@ set these source-specific rules:
   (`uro-ebnx`), while distinct Claude `message.id` responses sharing a `requestId`
   suppress the shared `requestId` join key so each response counts independently
   (`uro-pw9i`). The counter that voids a start by repeating a total the parent reported
-  is the parent’s copy, so a child’s own step that repeats one in every count is dropped
-  (`uro-uwv0`). One case still counts twice (`uro-eh0d`): a migrated root whose rollback
-  planning dropped a rolled-back turn, and its usage, from the root’s counters, while a
-  subagent spawned in that turn, or a user fork taken before the rollback, holds its
-  copy, so the root’s next counter step and the child both count that turn; `main`
-  already does this for an unmigrated child.
-  Unnamed usage that none of this decides (a counter, or a record without a `thread_id`)
-  is excluded as unverified, as below, when the region shows migrated content: a turn
-  the parent’s turns cannot place, because it has no ID or the parent is not a
-  discovered root, or a boundary that no line of the file reaches.
+  or hitting a parent rollback window is also excluded as unverified rather than
+  silently dropped as a copy (`uro-uwv0`). Parent rollback windows (`uro-eh0d`) catch
+  rolled-back parent turns that a child copied: any advancing counter step in a complete
+  root whose delta strictly exceeds its `last_token_usage` records a rollback window
+  `(prev, cur - last]` (excluding initial-from-zero windows on `history_base`
+  continuation files and multi-file root threads), and any inferred start whose total
+  lands in that window is voided as an unverified gap instead of double-counting the
+  rolled-back turn. Unnamed usage that none of this decides (a counter, or a record
+  without a `thread_id`) is excluded as unverified, as below, when the region shows
+  migrated content: a turn the parent’s turns cannot place, because it has no ID or the
+  parent is not a discovered root, or a boundary that no line of the file reaches.
   Otherwise it stays inherited, as in a native prefix, where the child’s own settings
   event reaches the boundary.
   The migration gives only a subagent a boundary: a legacy user fork migrates as an
   ordinary rollout, paginated with its fork origin but no boundary and no
   `history_base`, and loses its copied prefix’s `session_meta`, so nothing marks the
-  parent’s counters it copied (`uro-p9ua`). A counter-only paginated rollout with a
-  parent link and no other thread’s `session_meta` is therefore judged as if its
+  parent’s counters it copied (`uro-p9ua`). A counter-only or mixed paginated rollout
+  with a parent link and no other thread’s `session_meta` is therefore judged as if its
   boundary lay past its last line, unless it has a mark of a rollout that copied
   nothing: a `history_base`, which a native fork that references its parent declares; a
   `thread_source` of `subagent` or `guardian_review`, or a subagent `source` other than
@@ -1068,22 +1076,22 @@ set these source-specific rules:
   migration bounds every rollout with a subagent `source` or `thread_source`; or a
   seeded first counter, whose total neither its own `last_token_usage` nor a total its
   parent root reported accounts for, as a native fork’s continues the total Codex seeds
-  it with. Only a counter-only parent root supplies those totals, so when a parent that
-  rolled back its first turn is absent, holds usage records or has lineage, a fork’s
-  copy of its first counter looks seeded and still counts as the fork’s own, twice when
-  the parent is present (`uro-eh0d`). Turns, totals and lines naming a thread then
-  decide its lines from the first, as above, and an inferred start stays voidable to the
-  end of the file unless a line names the fork.
-  A migration that kept only the suffix from the child’s own compaction dropped every
-  earlier line, so in a rollout with usage records, when a `compacted` record naming the
-  child is the only record of its response before the boundary, a first running total
-  beyond what the child’s own records report is excluded as unverified too (without
-  usage records, the first-step check below does this).
-  A legacy child seeded with its parent’s total reports it even when the migration
-  dropped no other response.
-  In a rollout without usage records, the counter of a response that such a compacted
-  record already counts, compared with a missing count read as 0, adds no usage, though
-  it still moves the running total.
+  it with. Complete parent roots supply cumulative total digests whether counter-only or
+  holding usage records (`uro-eh0d`, `uro-zq65`, `uro-p12c`), so a fork’s copy of a
+  rolled-back first turn still matches its parent even after the parent is resumed with
+  usage records; only an absent parent or a parent with lineage cannot supply those
+  totals. Turns, totals and lines naming a thread then decide its lines from the first,
+  as above, and an inferred start stays voidable to the end of the file unless a line
+  names the fork. A migration that kept only the suffix from the child’s own compaction
+  dropped every earlier line, so in a rollout with usage records, when a `compacted`
+  record naming the child is the only record of its response before the boundary, a
+  first running total beyond what the child’s own records report is excluded as
+  unverified too unless `total - accounted` matches a cumulative total of the complete
+  parent root, in which case that verified parent seed is discounted rather than filed
+  as a dropped-response gap (`uro-zq65`; without usage records, the first-step check
+  below does this). In a rollout without usage records, the counter of a response that
+  such a compacted record already counts, compared with a missing count read as 0, adds
+  no usage, though it still moves the running total.
   A prefix without a known parent remains unowned copy evidence, never child usage.
   Usage that a declared boundary cannot place is excluded, never counted as the child’s:
   an invalid `subagent_history_start_ordinal` places none of the rollout’s unnamed
@@ -1103,21 +1111,25 @@ set these source-specific rules:
   total is its `last_token_usage`; the rule for a total lowered at compaction applies
   from the next step, within the child’s own counter epoch.
   A step that only repeats the inherited total reports no usage, so the step after it is
-  the one checked. A child with neither an explicit boundary nor copied counters starts
-  from zero unchecked, so a native paginated fork written before 0.153, whose counters
-  continue the total Codex seeded it with, still counts that total again (`uro-p12c`;
-  [research](project/research/research-2026-10-10-codex-paginated-subagent-boundary.md#residual-risks)).
+  the one checked. For a counter-only or mixed native paginated fork with no declared
+  boundary and no foreign header whose first usage-bearing own counter continues a
+  seeded total (`total != last`), `total - last` is verified against the complete parent
+  root’s cumulative totals: a verified seed establishes `inherited_total` so only `last`
+  counts, while an absent or unmatched parent excludes the unverified seeded step as a
+  coverage gap (`uro-p12c`; leading silent estimates and zero-delta silent counters
+  defer this check without initializing the running counter).
   The parent’s latest total is not a substitute for its total at the fork.
   Each rollout with usage excluded this way gets one `codex-history-boundary-unverified`
   diagnostic and a coverage gap for its thread, so that thread and the whole history
   report partial coverage while every other session still reports; the anomaly never
   stops the run. Its occurrences count the excluded steps (undecided usage, unverified
   first steps and running totals beyond the child’s records), never steps decided as
-  copies. In a rollout without `token_usage_record` lines, a copy that follows another
-  thread’s `session_meta` also ends at the first `turn_context` whose turn ID that
-  thread’s root rollout never recorded; turn IDs and cumulative totals are matched
-  across rollouts by 128-bit digest.
-  When such a rollout has a parent, another thread’s `session_meta` and no
+  copies. In a counter-only or mixed rollout, a copy that follows another thread’s
+  `session_meta` also ends at the first `turn_context` whose turn ID neither any
+  enclosing foreign thread nor the direct parent recorded (returning unknown when a
+  required foreign thread or direct parent was not discovered); turn IDs and cumulative
+  totals are matched across rollouts by 128-bit digest.
+  When a counter-only rollout has a parent, another thread’s `session_meta` and no
   `subagent_history_start_ordinal`, a `codex-copied-history-inferred` diagnostic counts
   every copied line, skipped lines included.
   In a rollout with `token_usage_record` lines, a `token_count` inside the copied prefix
