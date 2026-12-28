@@ -45,7 +45,7 @@ export const RELEASE_TARGETS = [
     archive: { rustTarget: "x86_64-unknown-linux-musl", format: "tar.gz", linkage: "static-musl" },
     wheel: {
       rustTarget: "x86_64-unknown-linux-gnu",
-      platformTag: "manylinux_2_17_x86_64.manylinux2014_x86_64",
+      platformTag: "manylinux2014_x86_64.manylinux_2_17_x86_64",
       container: MANYLINUX_IMAGES.x86_64,
       linkage: "manylinux",
     },
@@ -58,7 +58,7 @@ export const RELEASE_TARGETS = [
     archive: { rustTarget: "aarch64-unknown-linux-musl", format: "tar.gz", linkage: "static-musl" },
     wheel: {
       rustTarget: "aarch64-unknown-linux-gnu",
-      platformTag: "manylinux_2_17_aarch64.manylinux2014_aarch64",
+      platformTag: "manylinux2014_aarch64.manylinux_2_17_aarch64",
       container: MANYLINUX_IMAGES.aarch64,
       linkage: "manylinux",
     },
@@ -100,8 +100,8 @@ export const REQUIRED_ARCHIVE_TARGETS = [
 
 /** The wheel platform tags the plan requires. */
 export const REQUIRED_WHEEL_PLATFORMS = [
-  "manylinux_2_17_x86_64.manylinux2014_x86_64",
-  "manylinux_2_17_aarch64.manylinux2014_aarch64",
+  "manylinux2014_x86_64.manylinux_2_17_x86_64",
+  "manylinux2014_aarch64.manylinux_2_17_aarch64",
   "macosx_11_0_arm64",
   "macosx_11_0_x86_64",
   "win_amd64",
