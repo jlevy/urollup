@@ -1055,6 +1055,32 @@ fn format_drift_warns_for_versions_newer_than_tested_without_changing_totals() {
 }
 
 #[test]
+fn codex_tested_ceiling_0_180_0_alpha_does_not_emit_format_drift() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = root.path().join("sessions/2026/12/20");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("rollout-2026-12-20T10-00-00-019f0000-0000-7000-8000-00bb00000002.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-12-20T10:00:00.000Z","type":"session_meta","payload":{"id":"019f0000-0000-7000-8000-00bb00000002","cli_version":"0.180.0-alpha.5.1","cwd":"/tmp/demo","source":"cli"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-20T10:00:01.000Z","type":"token_usage_record","payload":{"thread_id":"019f0000-0000-7000-8000-00bb00000002","response_id":"resp_0180","usage":{"input_tokens":80,"cached_input_tokens":0,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let ingested = ingest_codex(root.path()).expect("0.180.0-alpha.5.1 ingests cleanly");
+    assert!(
+        !ingested.ledger.diagnostics.iter().any(|d| d.code == DiagnosticCode::FormatDrift),
+        "0.180.0-alpha.5.1 must not emit format-drift: {:?}",
+        ingested.ledger.diagnostics
+    );
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 1);
+}
+
+#[test]
 fn request_scoped_diagnostics_and_gap_magnitudes_survive_session_selection() {
     use std::collections::BTreeSet;
     use urollup_core::query::{

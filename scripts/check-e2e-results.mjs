@@ -451,8 +451,18 @@ function formatCount(value) {
 }
 
 function tokenTotal(tokens) {
-  // Reasoning tokens are a subset of output (design §4.1), so totals never add both.
-  return isObject(tokens) ? Object.entries(tokens).reduce((sum, [key, value]) => sum + (key !== "reasoning" && Number.isInteger(value) ? value : 0), 0) : undefined;
+  if (!isObject(tokens)) {
+    return undefined;
+  }
+  // Reasoning is a subset of output (design §4.1), and total_tokens is the already-summed
+  // total rather than an additive category, so neither is added on top of categories.
+  const categories = Object.entries(tokens).filter(
+    ([key, value]) => key !== "reasoning" && key !== "total_tokens" && Number.isInteger(value),
+  );
+  if (categories.length > 0) {
+    return categories.reduce((sum, [, value]) => sum + value, 0);
+  }
+  return Number.isInteger(tokens.total_tokens) ? tokens.total_tokens : 0;
 }
 
 function ratio(naive, reconciled) {

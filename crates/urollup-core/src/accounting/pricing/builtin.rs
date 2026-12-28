@@ -164,6 +164,7 @@ fn scale_rates(rates: &TokenRates, factor: Decimal) -> TokenRates {
 fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
     let from = ts(spec.effective_from);
     let until = spec.effective_until.map(ts);
+    let usd = Name::new("USD");
     // Anthropic's default ephemeral cache TTL is 5 minutes; unspecified flat cache writes
     // in older logs map to the documented 5m write rate under Anthropic's published policy.
     let base_rates = TokenRates {
@@ -212,7 +213,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
                 effective_from: from,
                 effective_until: until,
                 input_over: None,
-                currency: "USD".to_owned(),
+                currency: usd,
                 rates: scaled_base,
             });
             if let Some((threshold, long)) = long_rates {
@@ -222,7 +223,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
                     effective_from: from,
                     effective_until: until,
                     input_over: Some(threshold),
-                    currency: "USD".to_owned(),
+                    currency: usd,
                     rates: scaled_long,
                 });
             }
@@ -234,7 +235,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
                     effective_from: from,
                     effective_until: until,
                     input_over: None,
-                    currency: "USD".to_owned(),
+                    currency: usd,
                     rates: scale_rates(&scaled_base, fast_factor),
                 });
                 if let Some((threshold, long)) = long_rates {
@@ -244,7 +245,7 @@ fn push_anthropic(rows: &mut Vec<PriceRow>, spec: AnthropicSpec) {
                         effective_from: from,
                         effective_until: until,
                         input_over: Some(threshold),
-                        currency: "USD".to_owned(),
+                        currency: usd,
                         rates: scale_rates(&scaled_long, fast_factor),
                     });
                 }
@@ -262,6 +263,7 @@ fn push_openai_tier(
     rates: &TokenRates,
     long_rates: Option<&(u64, TokenRates)>,
 ) {
+    let usd = Name::new("USD");
     let key = PriceKey {
         provider: Name::new("openai"),
         channel: Name::new("api"),
@@ -275,7 +277,7 @@ fn push_openai_tier(
         effective_from: from,
         effective_until: until,
         input_over: None,
-        currency: "USD".to_owned(),
+        currency: usd,
         rates: *rates,
     });
     if let Some(&(threshold, long)) = long_rates {
@@ -284,7 +286,7 @@ fn push_openai_tier(
             effective_from: from,
             effective_until: until,
             input_over: Some(threshold),
-            currency: "USD".to_owned(),
+            currency: usd,
             rates: long,
         });
     }
@@ -325,18 +327,24 @@ fn push_openai(rows: &mut Vec<PriceRow>, spec: OpenAiSpec) {
                 long_rates.map(|(threshold, long)| (threshold, scale_rates(&long, factor))),
             ))
         }
-        OpenAiPriority::Exact(input, read, out) => Some((
-            TokenRates {
-                uncached_input: Some(dec(input)),
-                cache_read: read.map(dec),
-                cache_write_5m: None,
-                cache_write_1h: None,
-                cache_write_unspecified: None,
-                output: Some(dec(out)),
-                provider_only: None,
-            },
-            None,
-        )),
+        OpenAiPriority::Exact(input, read, out) => {
+            assert!(
+                spec.long_context.is_none(),
+                "OpenAiPriority::Exact does not support long_context rows"
+            );
+            Some((
+                TokenRates {
+                    uncached_input: Some(dec(input)),
+                    cache_read: read.map(dec),
+                    cache_write_5m: None,
+                    cache_write_1h: None,
+                    cache_write_unspecified: None,
+                    output: Some(dec(out)),
+                    provider_only: None,
+                },
+                None,
+            ))
+        }
     };
     let discount_factor = dec("0.5");
     let discount_base = scale_rates(&base_rates, discount_factor);
@@ -385,6 +393,7 @@ fn push_openai(rows: &mut Vec<PriceRow>, spec: OpenAiSpec) {
 fn push_gemini(rows: &mut Vec<PriceRow>, spec: GeminiSpec) {
     let from = ts(spec.effective_from);
     let until = spec.effective_until.map(ts);
+    let usd = Name::new("USD");
     let base_rates = TokenRates {
         uncached_input: Some(dec(spec.input)),
         cache_read: spec.cache_read.map(dec),
@@ -429,7 +438,7 @@ fn push_gemini(rows: &mut Vec<PriceRow>, spec: GeminiSpec) {
                 effective_from: from,
                 effective_until: until,
                 input_over: None,
-                currency: "USD".to_owned(),
+                currency: usd,
                 rates,
             });
             if let Some(long) = long_rates {
@@ -439,7 +448,7 @@ fn push_gemini(rows: &mut Vec<PriceRow>, spec: GeminiSpec) {
                     effective_from: from,
                     effective_until: until,
                     input_over: Some(200_000),
-                    currency: "USD".to_owned(),
+                    currency: usd,
                     rates: scaled_long,
                 });
             }
@@ -447,9 +456,40 @@ fn push_gemini(rows: &mut Vec<PriceRow>, spec: GeminiSpec) {
     }
 }
 
-fn builtin_rows() -> Vec<PriceRow> {
-    let mut rows = Vec::new();
+fn anthropic_row_count(spec: &AnthropicSpec) -> usize {
+    let geos = if spec.supports_us_residency { 3 } else { 2 };
+    let bands = 1 + usize::from(spec.long_context.is_some());
+    let speeds = 1 + usize::from(spec.fast_multiplier.is_some());
+    spec.models.len() * geos * bands * speeds
+}
 
+fn openai_row_count(spec: &OpenAiSpec) -> usize {
+    let bands = 1 + usize::from(spec.long_context.is_some());
+    let standard = 2 * bands;
+    let priority = match spec.priority {
+        OpenAiPriority::None => 0,
+        OpenAiPriority::Multiplier(_) => 2 * bands,
+        OpenAiPriority::Exact(..) => 2,
+    };
+    let discounts = match spec.discounts {
+        OpenAiDiscountTiers::None => 0,
+        OpenAiDiscountTiers::BatchOnly => bands,
+        OpenAiDiscountTiers::FlexAndBatch => 2 * bands,
+    };
+    spec.models.len() * (standard + priority + discounts)
+}
+
+fn gemini_row_count(spec: &GeminiSpec) -> usize {
+    let tiers = match spec.tiers {
+        GeminiTiers::StandardOnly => 1,
+        GeminiTiers::StandardAndPriority => 2,
+        GeminiTiers::All => 4,
+    };
+    let bands = 1 + usize::from(spec.long_context.is_some());
+    spec.models.len() * tiers * bands
+}
+
+fn builtin_rows() -> Vec<PriceRow> {
     // --- Anthropic Claude (USD per 1M tokens) ---
     let anthropic_specs = [
         // Claude Opus 5.5 ($4 in / $0.20 cache read / $20 out; 2x fast mode)
@@ -821,9 +861,6 @@ fn builtin_rows() -> Vec<PriceRow> {
             supports_us_residency: false,
         },
     ];
-    for spec in anthropic_specs {
-        push_anthropic(&mut rows, spec);
-    }
 
     // --- OpenAI / Codex (USD per 1M tokens) ---
     let openai_specs = [
@@ -1011,6 +1048,30 @@ fn builtin_rows() -> Vec<PriceRow> {
             long_context: Some((272_000, "16", Some("0.8"), "60")),
             priority: OpenAiPriority::Multiplier("2"),
             discounts: OpenAiDiscountTiers::FlexAndBatch,
+        },
+        // GPT-6.3 Astra ($8 in / $0.40 cached / $40 out <=272K; 2x in/cached, 1.5x out >272K)
+        OpenAiSpec {
+            models: &["gpt-6.3-astra"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "8",
+            cache_read: Some("0.4"),
+            output: "40",
+            long_context: Some((272_000, "16", Some("0.8"), "60")),
+            priority: OpenAiPriority::Multiplier("2"),
+            discounts: OpenAiDiscountTiers::FlexAndBatch,
+        },
+        // GPT-6.3 Astra Fast (2x rates: $16 / $0.80 / $80 <=272K; $32 / $1.60 / $120 >272K)
+        OpenAiSpec {
+            models: &["gpt-6.3-astra-fast"],
+            effective_from: "2026-01-01T00:00:00Z",
+            effective_until: None,
+            input: "16",
+            cache_read: Some("0.8"),
+            output: "80",
+            long_context: Some((272_000, "32", Some("1.6"), "120")),
+            priority: OpenAiPriority::None,
+            discounts: OpenAiDiscountTiers::None,
         },
         // GPT-6 Sol ($2 in / $0.20 cached / $10 out <=272K; 2x in/cached, 1.5x out >272K)
         OpenAiSpec {
@@ -1283,9 +1344,6 @@ fn builtin_rows() -> Vec<PriceRow> {
             discounts: OpenAiDiscountTiers::BatchOnly,
         },
     ];
-    for spec in openai_specs {
-        push_openai(&mut rows, spec);
-    }
 
     // --- Google Gemini / Antigravity (USD per 1M tokens) ---
     let gemini_specs = [
@@ -1521,9 +1579,20 @@ fn builtin_rows() -> Vec<PriceRow> {
             tiers: GeminiTiers::StandardAndPriority,
         },
     ];
+    let capacity = anthropic_specs.iter().map(anthropic_row_count).sum::<usize>()
+        + openai_specs.iter().map(openai_row_count).sum::<usize>()
+        + gemini_specs.iter().map(gemini_row_count).sum::<usize>();
+    let mut rows = Vec::with_capacity(capacity);
+    for spec in anthropic_specs {
+        push_anthropic(&mut rows, spec);
+    }
+    for spec in openai_specs {
+        push_openai(&mut rows, spec);
+    }
     for spec in gemini_specs {
         push_gemini(&mut rows, spec);
     }
+    debug_assert_eq!(rows.len(), capacity);
 
     rows
 }
@@ -2269,5 +2338,91 @@ mod tests {
             price_component(table, key("gemini-2.0-flash-lite", "standard"), Some(dec01), &unit)
                 .unwrap();
         assert_eq!(f20_lite_cached.tokens.unpriced_tokens, 1_000_000);
+    }
+
+    #[test]
+    fn builtin_rows_have_contiguous_effective_dates_and_open_ended_base_bands() {
+        use std::collections::BTreeMap;
+
+        let mut groups: BTreeMap<(PriceKey, Option<u64>), Vec<PriceRow>> = BTreeMap::new();
+        for row in builtin_rows() {
+            groups.entry((row.key, row.input_over)).or_default().push(row);
+        }
+        assert!(!groups.is_empty());
+        for ((key, input_over), mut group) in groups {
+            group.sort_by_key(|row| row.effective_from);
+            for pair in group.windows(2) {
+                assert_eq!(
+                    pair[0].effective_until,
+                    Some(pair[1].effective_from),
+                    "date gap or overlap in {key:?} band {input_over:?}",
+                );
+            }
+            if input_over.is_none() {
+                assert_eq!(
+                    group.last().expect("non-empty group").effective_until,
+                    None,
+                    "base band for {key:?} must remain open-ended",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_table_prices_gpt_6_3_astra_standard_long_context_and_fast() {
+        let table = builtin_price_table();
+        let date: Timestamp = "2026-12-20T00:00:00Z".parse().unwrap();
+        let key = |model: &str, tier: &str| PriceKey {
+            provider: Name::new("openai"),
+            channel: Name::new("api"),
+            model: Name::new(model),
+            tier: Name::new(tier),
+            speed: Name::new("standard"),
+            geography: Name::new("global"),
+        };
+        let short = TokenMeasures {
+            uncached_input: Some(100_000),
+            cache_read: Some(100_000),
+            output: Some(10_000),
+            ..TokenMeasures::default()
+        };
+        let long = TokenMeasures {
+            uncached_input: Some(300_000),
+            cache_read: Some(100_000),
+            output: Some(100_000),
+            ..TokenMeasures::default()
+        };
+
+        // Standard <=272K: 0.1*$8 + 0.1*$0.40 + 0.01*$40 = $1.24
+        let std_short =
+            price_component(table, key("gpt-6.3-astra", "standard"), Some(date), &short).unwrap();
+        assert_eq!(std_short.unmatched, None);
+        assert_eq!(std_short.tokens.known_amount.to_string(), "1.24");
+
+        // Standard >272K: 0.3*$16 + 0.1*$0.80 + 0.1*$60 = $4.80 + $0.08 + $6.00 = $10.88
+        let std_long =
+            price_component(table, key("gpt-6.3-astra", "standard"), Some(date), &long).unwrap();
+        assert_eq!(std_long.unmatched, None);
+        assert_eq!(std_long.tokens.known_amount.to_string(), "10.88");
+
+        // Priority and fast tiers (2x): $2.48 short, $21.76 long
+        for tier in ["priority", "fast"] {
+            let p_short =
+                price_component(table, key("gpt-6.3-astra", tier), Some(date), &short).unwrap();
+            assert_eq!(p_short.tokens.known_amount.to_string(), "2.48", "{tier} short");
+            let p_long =
+                price_component(table, key("gpt-6.3-astra", tier), Some(date), &long).unwrap();
+            assert_eq!(p_long.tokens.known_amount.to_string(), "21.76", "{tier} long");
+        }
+
+        // Explicit `gpt-6.3-astra-fast` model name (2x rates)
+        let explicit_short =
+            price_component(table, key("gpt-6.3-astra-fast", "standard"), Some(date), &short)
+                .unwrap();
+        assert_eq!(explicit_short.tokens.known_amount.to_string(), "2.48");
+        let explicit_long =
+            price_component(table, key("gpt-6.3-astra-fast", "standard"), Some(date), &long)
+                .unwrap();
+        assert_eq!(explicit_long.tokens.known_amount.to_string(), "21.76");
     }
 }

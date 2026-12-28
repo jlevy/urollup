@@ -7,11 +7,9 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-use crate::accounting::pricing::builtin::{
-    BUILTIN_REVIEWED_DATE, BUILTIN_TABLE_VERSION, builtin_price_table, default_pricing_policy,
-    is_table_stale,
-};
+use crate::accounting::pricing::builtin::{builtin_price_table, default_pricing_policy};
 use crate::accounting::pricing::request::{RequestPrice, price_request};
+use crate::accounting::pricing::table::PriceTable;
 use crate::accounting::pricing::totals::CostTotals;
 use crate::accounting::totals::{
     Completeness, PartialReason, ledger_totals_filtered, selection_totals_filtered,
@@ -27,9 +25,10 @@ use crate::selection::{Agent, IndexedSession, SessionIndex};
 use super::{
     AgentReportSection, AggregateTotals, CacheSummary, CostSummary, CoverageSummary, DailyDocument,
     DailyRow, DailySection, DiagnosticSummary, GapSummary, GroupBy, GroupRow, LastDays,
-    PricingSummary, QueryError, QueryMetadata, QuerySource, REPORT_SCHEMA_VERSION, ReportDocument,
-    ReportOptions, ReportView, RequestCounts, ResolvedTimeZone, SessionRow, SessionsDocument,
-    SessionsSection, SideTotals, SizeSummary, TimeWindow, TokenCounts,
+    PricingOverrideSummary, PricingSummary, QueryError, QueryMetadata, QuerySource,
+    REPORT_SCHEMA_VERSION, ReportDocument, ReportOptions, ReportView, RequestCounts,
+    ResolvedTimeZone, SessionRow, SessionsDocument, SessionsSection, SideTotals, SizeSummary,
+    TimeWindow, TokenCounts,
 };
 
 #[derive(Clone, Copy)]
@@ -105,11 +104,20 @@ impl PricingAccumulator {
         Ok(())
     }
 
-    fn into_summary(self) -> PricingSummary {
+    fn into_summary(self, price_table: &PriceTable) -> PricingSummary {
         PricingSummary {
-            table: BUILTIN_TABLE_VERSION.to_owned(),
-            reviewed: BUILTIN_REVIEWED_DATE.to_owned(),
-            stale: is_table_stale(self.latest_date),
+            table: price_table.version().to_owned(),
+            reviewed: price_table.reviewed().to_owned(),
+            stale: price_table.is_stale(self.latest_date),
+            overrides: price_table
+                .overrides()
+                .iter()
+                .map(|entry| PricingOverrideSummary {
+                    version: entry.version.clone(),
+                    sha256: entry.sha256.clone(),
+                    reviewed: entry.reviewed.clone(),
+                })
+                .collect(),
             known_amounts: self.totals.known_amounts,
             priced_requests: self.totals.priced_requests,
             default_assumed_requests: self.totals.default_assumed_requests,
@@ -139,10 +147,13 @@ fn cost_summary(totals: &CostTotals) -> CostSummary {
     }
 }
 
-fn price_selected(agent: Agent, request: &Request) -> Result<RequestPrice, QueryError> {
-    let table = builtin_price_table();
+fn price_selected(
+    agent: Agent,
+    request: &Request,
+    price_table: &PriceTable,
+) -> Result<RequestPrice, QueryError> {
     let defaults = default_pricing_policy(agent);
-    Ok(price_request(request, table, defaults, None)?)
+    Ok(price_request(request, price_table, defaults, None)?)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -260,11 +271,20 @@ pub fn report(
 ) -> Result<ReportDocument, QueryError> {
     let options = ReportOptions { groups: groups.clone(), ..ReportOptions::default() };
     let timezone = resolve_metadata_timezone(&metadata.timezone);
-    report_inner(sources, index, selected, all, metadata, timezone.as_ref(), &options)
+    report_inner(
+        sources,
+        index,
+        selected,
+        all,
+        metadata,
+        timezone.as_ref(),
+        &options,
+        builtin_price_table(),
+    )
 }
 
 /// Builds a single-ingest multi-view report (`--view` / `--full` / `--last`) over selected
-/// threads.
+/// threads using the bundled price table.
 ///
 /// Every requested section (`summary`, `breakdowns`, `daily`, `agents`, `sessions`) is
 /// computed directly from the already-ingested `sources` slice without rereading logs.
@@ -277,9 +297,35 @@ pub fn report_with_options(
     timezone: &ResolvedTimeZone,
     options: &ReportOptions,
 ) -> Result<ReportDocument, QueryError> {
-    report_inner(sources, index, selected, all, metadata, Some(timezone), options)
+    report_with_pricing(
+        sources,
+        index,
+        selected,
+        all,
+        metadata,
+        timezone,
+        options,
+        builtin_price_table(),
+    )
 }
 
+/// Builds a single-ingest multi-view report over selected threads using an explicit
+/// [`PriceTable`] (such as the bundled table merged with `--prices` overrides).
+#[allow(clippy::too_many_arguments)]
+pub fn report_with_pricing(
+    sources: &[QuerySource<'_>],
+    index: &SessionIndex,
+    selected: &BTreeSet<AnalyticalId>,
+    all: bool,
+    metadata: QueryMetadata,
+    timezone: &ResolvedTimeZone,
+    options: &ReportOptions,
+    price_table: &PriceTable,
+) -> Result<ReportDocument, QueryError> {
+    report_inner(sources, index, selected, all, metadata, Some(timezone), options, price_table)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn report_inner(
     sources: &[QuerySource<'_>],
     index: &SessionIndex,
@@ -288,6 +334,7 @@ fn report_inner(
     metadata: QueryMetadata,
     timezone: Option<&ResolvedTimeZone>,
     options: &ReportOptions,
+    price_table: &PriceTable,
 ) -> Result<ReportDocument, QueryError> {
     let window = metadata.window;
     let effective_views = options.effective_views();
@@ -316,6 +363,7 @@ fn report_inner(
         index,
         if include_breakdowns { Some(&options.groups) } else { None },
         if include_daily { timezone } else { None },
+        price_table,
     )?;
     let cache = cache_summary(&requests)?;
     let period = period_summary(&requests, timezone)?;
@@ -330,6 +378,7 @@ fn report_inner(
                 timezone,
                 groups: &options.groups,
                 daily_limit,
+                price_table,
             },
         )?
     } else {
@@ -343,8 +392,16 @@ fn report_inner(
         })?;
         let omit_inactive_in_window =
             all || (metadata.selection == "all" && !metadata.projects.is_empty());
-        let (rows, _) =
-            build_session_rows(sources, index, selected, all, omit_inactive_in_window, window, tz)?;
+        let (rows, _) = build_session_rows(
+            sources,
+            index,
+            selected,
+            all,
+            omit_inactive_in_window,
+            window,
+            tz,
+            price_table,
+        )?;
         Some(SessionsSection { rows })
     } else {
         None
@@ -423,6 +480,7 @@ struct AgentSectionContext<'a> {
     timezone: Option<&'a ResolvedTimeZone>,
     groups: &'a BTreeSet<GroupBy>,
     daily_limit: Option<usize>,
+    price_table: &'a PriceTable,
 }
 
 fn build_agent_sections(
@@ -459,6 +517,7 @@ fn build_agent_sections(
             ctx.index,
             Some(&agent_groups),
             ctx.timezone,
+            ctx.price_table,
         )?;
         let cache = cache_summary(&requests)?;
         let period = period_summary(&requests, ctx.timezone)?;
@@ -577,6 +636,30 @@ pub fn daily_with_last(
     timezone: &ResolvedTimeZone,
     last_days: Option<LastDays>,
 ) -> Result<DailyDocument, QueryError> {
+    daily_with_pricing(
+        sources,
+        index,
+        selected,
+        all,
+        metadata,
+        timezone,
+        last_days,
+        builtin_price_table(),
+    )
+}
+
+/// Builds daily calendar rows over selected threads using an explicit [`PriceTable`].
+#[allow(clippy::too_many_arguments)]
+pub fn daily_with_pricing(
+    sources: &[QuerySource<'_>],
+    index: &SessionIndex,
+    selected: &BTreeSet<AnalyticalId>,
+    all: bool,
+    metadata: QueryMetadata,
+    timezone: &ResolvedTimeZone,
+    last_days: Option<LastDays>,
+    price_table: &PriceTable,
+) -> Result<DailyDocument, QueryError> {
     let window = metadata.window;
     let mut filter = RequestFilter::from_window(window);
     if let Some(LastDays::Count(limit)) = last_days {
@@ -606,7 +689,7 @@ pub fn daily_with_last(
     let mut pricing_acc = PricingAccumulator::default();
     for (agent, range) in source_ranges {
         for selected_request in &requests[range] {
-            let priced = price_selected(agent, selected_request.0)?;
+            let priced = price_selected(agent, selected_request.0, price_table)?;
             pricing_acc.add(&priced, request_utc_date(selected_request.0))?;
             let date = request_date(selected_request.0, timezone).map(|date| date.to_string());
             dated.entry(date).or_default().add(
@@ -621,7 +704,7 @@ pub fn daily_with_last(
         schema_version: REPORT_SCHEMA_VERSION,
         query: metadata,
         coverage,
-        pricing: pricing_acc.into_summary(),
+        pricing: pricing_acc.into_summary(price_table),
         rows,
         diagnostics: diagnostic_summaries(sources, scope)?,
     })
@@ -747,6 +830,19 @@ pub fn sessions(
     metadata: QueryMetadata,
     timezone: &ResolvedTimeZone,
 ) -> Result<SessionsDocument, QueryError> {
+    sessions_with_pricing(sources, index, selected, all, metadata, timezone, builtin_price_table())
+}
+
+/// Builds one row per selected session using an explicit [`PriceTable`].
+pub fn sessions_with_pricing(
+    sources: &[QuerySource<'_>],
+    index: &SessionIndex,
+    selected: &BTreeSet<AnalyticalId>,
+    all: bool,
+    metadata: QueryMetadata,
+    timezone: &ResolvedTimeZone,
+    price_table: &PriceTable,
+) -> Result<SessionsDocument, QueryError> {
     let window = metadata.window;
     let selected_agents = (!all).then(|| selected_agents_from_index(index, selected));
     let scope = SelectionScope {
@@ -769,6 +865,7 @@ pub fn sessions(
         omit_inactive_in_window,
         window,
         timezone,
+        price_table,
     )?;
     Ok(SessionsDocument {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -780,6 +877,7 @@ pub fn sessions(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_session_rows(
     sources: &[QuerySource<'_>],
     index: &SessionIndex,
@@ -788,6 +886,7 @@ fn build_session_rows(
     omit_inactive_in_window: bool,
     window: TimeWindow,
     timezone: &ResolvedTimeZone,
+    price_table: &PriceTable,
 ) -> Result<(Vec<SessionRow>, PricingSummary), QueryError> {
     // When a time window is active on a whole-corpus or `--project` filter selection (not an
     // explicit `--session`/`--current` selection), include only sessions that have counted
@@ -853,7 +952,7 @@ fn build_session_rows(
                     SessionGroup::Unowned(source.agent)
                 }
             };
-            let priced = price_selected(source.agent, selected_request.0)?;
+            let priced = price_selected(source.agent, selected_request.0, price_table)?;
             pricing_acc.add(&priced, request_utc_date(selected_request.0))?;
             let req_ts = request_timestamp(selected_request.0);
             let req_date = request_date(selected_request.0, timezone);
@@ -947,7 +1046,7 @@ fn build_session_rows(
             current = target;
         }
     }
-    Ok((rows, pricing_acc.into_summary()))
+    Ok((rows, pricing_acc.into_summary(price_table)))
 }
 
 fn selected_agents_from_index(
@@ -1389,6 +1488,7 @@ fn pricing_breakdowns_and_daily(
     index: &SessionIndex,
     groups: Option<&BTreeSet<GroupBy>>,
     daily_timezone: Option<&ResolvedTimeZone>,
+    price_table: &PriceTable,
 ) -> Result<PricingBreakdownsAndDaily, QueryError> {
     let requested = match groups {
         None => BTreeSet::new(),
@@ -1410,7 +1510,7 @@ fn pricing_breakdowns_and_daily(
     for (agent, range) in source_ranges {
         for selected in &requests[range.clone()] {
             let ownership = ownership_class(&selected.0.ownership);
-            let priced = price_selected(*agent, selected.0)?;
+            let priced = price_selected(*agent, selected.0, price_table)?;
             pricing_acc.add(&priced, request_utc_date(selected.0))?;
             let measures = selected.measures();
 
@@ -1458,7 +1558,7 @@ fn pricing_breakdowns_and_daily(
             .collect::<Result<_, QueryError>>()?;
         result.insert(group.token().to_owned(), rows);
     }
-    Ok((pricing_acc.into_summary(), result, daily_map))
+    Ok((pricing_acc.into_summary(price_table), result, daily_map))
 }
 
 fn group_value(group: GroupBy, agent: Agent, request: &Request, index: &SessionIndex) -> String {

@@ -2816,3 +2816,108 @@ fn project_filter_scope_descendants_handles_cross_project_parent_child_trees() {
     assert_eq!(doc["totals"]["tokens"]["total"], 480);
     assert_eq!(doc["diagnostics"], serde_json::json!([]));
 }
+
+#[test]
+fn prices_and_pricing_file_overrides_price_unknown_models_and_fail_closed_on_errors() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let claude_root = sandbox.path().join("claude");
+    let proj_dir = claude_root.join("projects/-Users-dev-wrk-demo");
+    std::fs::create_dir_all(&proj_dir).expect("claude dir");
+    std::fs::write(
+        proj_dir.join("sess-custom.jsonl"),
+        r#"{"type":"assistant","uuid":"u1","sessionId":"sess-custom","cwd":"/Users/dev/wrk/demo","timestamp":"2026-12-20T10:00:00Z","message":{"id":"m1","model":"claude-custom-next","usage":{"input_tokens":100000,"cache_read_input_tokens":200000,"cache_creation_input_tokens":0,"output_tokens":10000}}}
+"#,
+    )
+    .expect("write claude session");
+
+    let override_path = sandbox.path().join("custom-prices.json");
+    std::fs::write(
+        &override_path,
+        r#"{
+  "schema": "urollup:PriceTable/v1",
+  "version": "custom-next-1",
+  "reviewed_date": "2026-12-27",
+  "rows": [
+    {
+      "provider": "anthropic",
+      "channel": "api",
+      "model": "claude-custom-next",
+      "effective_from": "2026-12-01",
+      "currency": "USD",
+      "uncached_input": "5",
+      "cache_read": "0.5",
+      "cache_write_unspecified": "6.25",
+      "output": "25"
+    }
+  ]
+}"#,
+    )
+    .expect("write override file");
+
+    let src = claude_root.to_str().unwrap();
+    let prices = override_path.to_str().unwrap();
+
+    // Without `--prices`, the unknown model is unpriced (and omits `pricing.overrides`).
+    let (code, unpriced, err) = run_json(&[
+        "report",
+        "--all",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(unpriced["pricing"]["unpriced_requests"], 1);
+    assert!(unpriced["pricing"].get("overrides").is_none());
+
+    // With `--prices` and `--pricing-file` alias, the custom model prices cleanly ($0.50 + $0.10 + $0.25 = $0.85)
+    // and passes `--require-priced` with exit 0.
+    for flag in ["--prices", "--pricing-file"] {
+        let (code, doc, err) = run_json(&[
+            "report",
+            "--all",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+            "--source",
+            src,
+            "--no-default-sources",
+            flag,
+            prices,
+            "--require-priced",
+        ]);
+        assert_eq!(code, Some(0), "{flag}: {err}");
+        assert_eq!(doc["pricing"]["table"], "urollup-2026.12+custom-next-1");
+        assert_eq!(doc["pricing"]["reviewed"], "2026-12-12");
+        assert_eq!(doc["pricing"]["unpriced_requests"], 0);
+        assert_eq!(doc["pricing"]["known_amounts"]["USD"], "0.85");
+        let overrides = doc["pricing"]["overrides"].as_array().expect("overrides array");
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0]["version"], "custom-next-1");
+        assert_eq!(overrides[0]["reviewed"], "2026-12-27");
+        assert_eq!(overrides[0]["sha256"].as_str().unwrap().len(), 64);
+    }
+
+    // Passing the same override file twice creates overlapping override rows -> exit 2 usage error.
+    let (code, _, err) = run_json(&[
+        "report",
+        "--all",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+        "--source",
+        src,
+        "--no-default-sources",
+        "--prices",
+        prices,
+        "--prices",
+        prices,
+    ]);
+    assert_eq!(code, Some(2), "overlapping overrides must exit 2: {err}");
+    assert!(err.contains("overlapping effective rates"), "{err}");
+}

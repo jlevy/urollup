@@ -7,6 +7,7 @@
 // job-level permission checks for every workflow, and a policy that fails on any expired
 // exception even when unused.
 
+import { lstatSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -608,9 +609,16 @@ async function shellFilesUnder(root, relativeDirectory) {
   return files;
 }
 
+/**
+ * Download and package-execution primitives forbidden in uninventoried scripts and agent
+ * hook manifests (POSIX plus Windows/PowerShell downloaders, matched case-insensitively).
+ */
+const DOWNLOADER_PRIMITIVE_RE =
+  /\b(?:curl|wget|npx|uvx|iwr|irm|Invoke-WebRequest|Invoke-RestMethod|certutil|bitsadmin)\b/i;
+
 export function validateDownloadScripts(files, inventoriedFiles) {
   for (const file of files) {
-    if (/\b(?:curl|wget|npx|uvx)\b/.test(file.text) && !inventoriedFiles.has(file.path)) {
+    if (DOWNLOADER_PRIMITIVE_RE.test(file.text) && !inventoriedFiles.has(file.path)) {
       fail(`${file.path} uses a download or package-execution primitive but is absent from the bootstrap inventory`);
     }
   }
@@ -618,6 +626,87 @@ export function validateDownloadScripts(files, inventoriedFiles) {
 
 /** Directories scanned for shell scripts that download or execute external packages. */
 export const BOOTSTRAP_SCRIPT_DIRS = [".agents", ".claude", ".codex", "scripts"];
+
+/** Agent hook JSON manifests scanned for unreviewed download or package-execution commands. */
+export const AGENT_HOOK_MANIFESTS = [
+  ".agents/hooks.json",
+  ".claude/settings.json",
+  ".claude/settings.local.json",
+  ".codex/hooks.json",
+  ".gemini/settings.json",
+];
+
+const HOOK_COMMAND_KEYS = new Set(["command", "commandWindows"]);
+
+/**
+ * Parse every agent hook JSON manifest strictly and fail closed on:
+ * - non-string `"command"` / `"commandWindows"` values,
+ * - `"command"` / `"commandWindows"` strings invoking a download or package-execution primitive,
+ * - HTTP-type hooks (`"type": "http"`, case-insensitive) or any `"url"` field.
+ */
+export function validateHookManifests(manifests) {
+  const walk = (filePath, node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(filePath, item);
+      }
+      return;
+    }
+    if (typeof node !== "object" || node === null) {
+      return;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (HOOK_COMMAND_KEYS.has(key)) {
+        if (typeof value !== "string") {
+          const kind = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+          fail(`${filePath}: ${key} must be a string (found ${kind})`);
+        }
+        if (DOWNLOADER_PRIMITIVE_RE.test(value)) {
+          fail(
+            `${filePath}: ${key} must not invoke a download or package-execution primitive directly: ${value}`,
+          );
+        }
+      }
+      if (key === "type" && typeof value === "string" && value.trim().toLowerCase() === "http") {
+        fail(`${filePath}: HTTP hooks ("type": ${JSON.stringify(value)}) are not permitted in agent hook manifests`);
+      }
+      if (key === "url") {
+        fail(`${filePath}: hook manifests must not declare a "url" field`);
+      }
+      walk(filePath, value);
+    }
+  };
+  for (const manifest of manifests) {
+    let parsed;
+    try {
+      parsed = JSON.parse(manifest.text);
+    } catch (error) {
+      fail(`${manifest.path} is not valid JSON: ${error.message}`);
+    }
+    walk(manifest.path, parsed);
+  }
+}
+
+export async function hookManifestFiles(root) {
+  const manifests = [];
+  for (const relativePath of AGENT_HOOK_MANIFESTS) {
+    const absolutePath = path.join(root, relativePath);
+    let stat;
+    try {
+      stat = lstatSync(absolutePath);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        continue;
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      fail(`${relativePath} must be a regular file, not a symlink or non-regular file`);
+    }
+    manifests.push({ path: relativePath, text: await readFile(absolutePath, "utf8") });
+  }
+  return manifests;
+}
 
 /** Shell control keywords and command wrappers that may precede an executable name. */
 const SHELL_COMMAND_PREFIXES = new Set([
@@ -1424,17 +1513,19 @@ async function main() {
     exceptions: policy.exceptions,
     firstParty: policy.firstParty ?? [],
   };
-  const [cargoText, npmTexts, uvTexts, workflows] = await Promise.all([
+  const [cargoText, npmTexts, uvTexts, workflows, hookManifests] = await Promise.all([
     readFile(path.join(ROOT, "Cargo.lock"), "utf8"),
     Promise.all(NPM_LOCKS.map((lock) => readFile(path.join(ROOT, ...lock), "utf8"))),
     Promise.all(UV_LOCKS.map((lock) => readFile(path.join(ROOT, ...lock), "utf8"))),
     workflowFiles(ROOT),
+    hookManifestFiles(ROOT),
   ]);
   const cargo = parseCargoLock(cargoText);
   const npm = npmTexts.flatMap((text) => parseNpmLock(text));
   const python = uvTexts.flatMap((text) => parseUvLock(text));
   const actions = parseActionUses(workflows);
   validateWorkflowSecurity(workflows);
+  validateHookManifests(hookManifests);
   await validateReleaseInputs(policy, ROOT, workflows);
 
   await Promise.all([

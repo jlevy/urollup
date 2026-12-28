@@ -364,6 +364,17 @@ Claude/Codex hooks report the cool-off message).
 Machines with `tbd 0.14.0` installed locally use the local-first path and do not invoke
 `npx`.
 
+## Reviewed Versions (2026-12-27 `serde_json` Advisory Fix)
+
+Checked on 2026-12-27 for bead `uro-azp4`. `serde_json` `1.0.157` (published
+`2026-12-07`) cleared the 14-day cool-off on `2026-12-21` and resolves
+`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`, allowing all three
+temporary advisory ignores in `deny.toml` to be removed (`ignore = []`).
+
+| Crate | Version | Published | Note |
+| --- | --- | --- | --- |
+| serde_json | 1.0.157 | 2026-12-07 | Resolves RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659; clears `deny.toml` ignores |
+
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.
 -->

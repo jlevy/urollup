@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use clap::builder::styling::{AnsiColor, Style as AnsiStyle, Styles};
 use clap::{Args, ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use urollup_core::accounting::pricing::builtin::builtin_price_table;
+use urollup_core::accounting::pricing::overrides::load_price_table_with_overrides;
 use urollup_core::adapters::discovery::DiscoveryEnvironment;
 use urollup_core::adapters::{
     self, AdapterError, Decoding, Ingested, antigravity, claude_project, codex_rollout,
@@ -27,7 +29,7 @@ use urollup_core::ledger::reconcile::ReconcileError;
 use urollup_core::progress::{Progress, ProgressPhase};
 use urollup_core::query::{
     GroupBy, LastDays, QueryMetadata, QuerySource, ReportOptions, ReportView, ResolvedTimeZone,
-    TimeWindow, daily_with_last, report_with_options, sessions,
+    TimeWindow, daily_with_pricing, report_with_pricing, sessions_with_pricing,
 };
 use urollup_core::selection::{
     Agent, CurrentEnvironment, Scope, SelectionError, SelectionQuery, SessionIndex,
@@ -308,6 +310,10 @@ struct OutputArgs {
 
 #[derive(Clone, Debug, Default, Args)]
 struct PricingArgs {
+    /// Load custom list-price override JSON file(s) (`urollup:PriceTable/v1`); repeatable
+    #[arg(long = "prices", alias = "pricing-file", value_name = "PATH")]
+    prices: Vec<PathBuf>,
+
     /// Exit with status 3 if any counted request or token lacks a matching list-price rate
     #[arg(long)]
     require_priced: bool,
@@ -2144,6 +2150,15 @@ fn execute(
         exact: args.output.exact,
         explicit_groups,
     };
+    let custom_price_table = if args.pricing.prices.is_empty() {
+        None
+    } else {
+        Some(
+            load_price_table_with_overrides(builtin_price_table(), &args.pricing.prices)
+                .map_err(|error| Failure::usage(error.to_string()))?,
+        )
+    };
+    let price_table = custom_price_table.as_ref().unwrap_or_else(|| builtin_price_table());
     let timezone = ResolvedTimeZone::resolve(args.timezone.as_deref())
         .map_err(|error| Failure::usage(error.to_string()))?;
     let window = TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), &timezone)
@@ -2235,7 +2250,7 @@ fn execute(
             }
             let options =
                 ReportOptions { groups, views, last_days: report_args.last.map(|arg| arg.0) };
-            let document = report_with_options(
+            let document = report_with_pricing(
                 &sources,
                 &corpus.index,
                 &selected,
@@ -2243,6 +2258,7 @@ fn execute(
                 metadata,
                 &timezone,
                 &options,
+                price_table,
             )
             .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
@@ -2275,7 +2291,7 @@ fn execute(
             (text, document.pricing)
         }
         ReportCommand::Daily(daily_args) => {
-            let document = daily_with_last(
+            let document = daily_with_pricing(
                 &sources,
                 &corpus.index,
                 &selected,
@@ -2283,6 +2299,7 @@ fn execute(
                 metadata,
                 &timezone,
                 daily_args.last.map(|arg| arg.0),
+                price_table,
             )
             .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
@@ -2313,8 +2330,16 @@ fn execute(
             (text, document.pricing)
         }
         ReportCommand::Sessions(sessions_args) => {
-            let document = sessions(&sources, &corpus.index, &selected, all, metadata, &timezone)
-                .map_err(|error| Failure::runtime(error.to_string()))?;
+            let document = sessions_with_pricing(
+                &sources,
+                &corpus.index,
+                &selected,
+                all,
+                metadata,
+                &timezone,
+                price_table,
+            )
+            .map_err(|error| Failure::runtime(error.to_string()))?;
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
                     crate::render::sessions(&document, render_options, sessions_args.top)

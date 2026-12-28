@@ -309,6 +309,28 @@ test("the naive-sum overcount is summarized for context", () => {
     { rule: "a strict reader that drops the whole file", requests: 0, tokens: { uncached_input: 0, cache_read: 0, output: 0 } },
   ];
   assert.match(overcountSummary(reconciled, rules), /^naive rule "a strict reader that drops the whole file": 0 requests \(0\.0x the reconciled 1\), 0 tokens \(0\.0x the reconciled 40,603\), worst of 2 rules$/);
+
+  // Corpus-shaped rules include total_tokens alongside category keys; it must never be double-counted.
+  const corpusReconciled = {
+    requests: 2,
+    tokens: { uncached_input: 12000, cache_read: 8000, cache_write: 0, output: 5000, reasoning: 1500, total_tokens: 25000 },
+  };
+  const corpusNaive = [
+    {
+      rule: "Sum total_token_usage of every token_count event",
+      requests: 3,
+      tokens: { uncached_input: 30000, cache_read: 18000, cache_write: 0, output: 12000, reasoning: 3500, total_tokens: 60000 },
+    },
+  ];
+  assert.equal(
+    overcountSummary(corpusReconciled, corpusNaive),
+    'naive rule "Sum total_token_usage of every token_count event": 3 requests (1.5x the reconciled 2), 60,000 tokens (2.4x the reconciled 25,000)',
+  );
+  // A rule reporting only total_tokens still falls back to it.
+  assert.equal(
+    overcountSummary(corpusReconciled, [{ rule: "total only", requests: 3, tokens: { total_tokens: 50000 } }]),
+    'naive rule "total only": 3 requests (1.5x the reconciled 2), 50,000 tokens (2.0x the reconciled 25,000)',
+  );
 });
 
 test("only the scaffold's exit 2 with its diagnostic and no stdout is a stub", () => {

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROBE_DIR, applyEdits, checkPrerequisites, judge, nameMatcher, parseArgs, validateManifest } from "./prove-gates.mjs";
+import { PROBE_DIR, applyEdits, checkPrerequisites, gateProofsTargetDir, judge, nameMatcher, parseArgs, validateManifest } from "./prove-gates.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -234,4 +234,19 @@ test("arguments select probes explicitly", () => {
   assert.deepEqual(parseArgs(["--only", "a", "--only", "b", "--keep"]), { only: ["a", "b"], list: false, keep: true });
   assert.throws(() => parseArgs(["--only"]), /usage/);
   assert.throws(() => parseArgs(["--all"]), /usage/);
+});
+
+test("gate-proofs target directory honors CARGO_TARGET_DIR", () => {
+  const root = join(tmpdir(), "urollup-repo");
+  assert.equal(gateProofsTargetDir(root, {}), join(root, "target", "gate-proofs"));
+  assert.equal(gateProofsTargetDir(root, { CARGO_TARGET_DIR: "" }), join(root, "target", "gate-proofs"));
+  assert.equal(
+    gateProofsTargetDir(root, { CARGO_TARGET_DIR: "custom-target" }),
+    join(root, "custom-target", "gate-proofs"),
+  );
+  const absolute = join(tmpdir(), "shared-cargo-target");
+  assert.equal(
+    gateProofsTargetDir(root, { CARGO_TARGET_DIR: absolute }),
+    join(absolute, "gate-proofs"),
+  );
 });

@@ -293,6 +293,14 @@ function copyRepository(root, files, destination) {
   }
 }
 
+/** Resolve the shared Cargo target directory for gate proofs, honoring CARGO_TARGET_DIR. */
+export function gateProofsTargetDir(root, env = process.env) {
+  const baseTargetDir = env.CARGO_TARGET_DIR
+    ? path.resolve(root, env.CARGO_TARGET_DIR)
+    : path.join(root, "target");
+  return path.join(baseTargetDir, "gate-proofs");
+}
+
 export function parseArgs(argv) {
   const options = { only: [], list: false, keep: false };
   for (let index = 0; index < argv.length; index += 1) {
@@ -339,7 +347,7 @@ function main() {
   const env = {
     ...process.env,
     // Reuse compiled dependencies across probes; only the probed crates rebuild.
-    CARGO_TARGET_DIR: path.join(ROOT, "target", "gate-proofs"),
+    CARGO_TARGET_DIR: gateProofsTargetDir(ROOT, process.env),
     // Each probe builds a copy at a new path, so incremental caches never get reused
     // and would otherwise accumulate gigabytes per run.
     CARGO_INCREMENTAL: "0",
