@@ -3,10 +3,11 @@ type: is
 id: is-01m4hsgeeskftt5efm505njecp
 title: Codex forks and subagents drop counter-only usage beside usage records and recount nested legacy prefixes
 kind: bug
-status: open
+status: in_progress
 priority: 2
-version: 4
+version: 5
 spec_path: docs/project/specs/active/plan-2026-09-16-scalable-ingestion.md
+delegate: antigravity-1a51e3ed@spud10.local
 labels: []
 dependencies:
   - type: blocks
@@ -16,8 +17,11 @@ dependencies:
   - type: blocks
     target: is-01m4mxfv8ss1bh2zwn29ar2mwp
 parent_id: is-01m2ke36qgfvdvnhw7c7v5esm6
+hold: null
+hold_until: null
 created_at: 2026-10-10T02:15:41.266Z
-updated_at: 2026-12-27T23:56:20.410Z
+updated_at: 2026-12-28T00:14:51.942Z
+started_at: 2026-12-28T00:14:51.941Z
 ---
 PR #26 (uro-h2sf) counts Codex counter-only usage beside token_usage_record lines in root rollouts only: rollouts whose every session_meta is their own, with no parent_thread_id, forked_from_id or subagent_history_start_ordinal, and whose settings events and usage records name no other thread. Forks and subagents keep main's accounting, which leaves these gaps (synthetic shapes in crates/urollup-core/tests/codex_mixed_usage.rs; review C on PR #26: https://github.com/jlevy/urollup/pull/26#pullrequestreview-5476922038):
 
