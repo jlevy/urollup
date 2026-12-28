@@ -40,23 +40,21 @@ export const ASSERTING_JOBS = ["build", "crates", "validate", "benchmark", "asse
  * Tag-only jobs and the exact authority each holds. `permissions: null` inherits the
  * read-only top level. `environment` names the protected environment, `secrets` the
  * secrets the job may reference, and `needs` its exact predecessors, which fix the
- * plan's order: attest, stage the draft, both registries, make the release public, probe,
- * then write, attest and attach the evidence.
+ * two-gate publish order: attest, Gate 1 (both registries in parallel), Gate 2 (stage
+ * and publish the GitHub Release), probe, then write and attest the evidence artifact.
  */
 export const PUBLICATION_JOBS = {
   attest: { permissions: { contents: "read", "id-token": "write", attestations: "write" }, environment: null, secrets: [], needs: ["plan", "assemble"] },
-  "stage-github": { permissions: { contents: "write" }, environment: "release", secrets: [], needs: ["plan", "attest"] },
-  "publish-crates": { permissions: null, environment: "release", secrets: ["CARGO_REGISTRY_TOKEN"], needs: ["plan", "stage-github"] },
-  "publish-pypi": { permissions: { contents: "read", "id-token": "write" }, environment: "release", secrets: [], needs: ["plan", "stage-github"] },
+  "publish-crates": { permissions: null, environment: "release", secrets: ["CARGO_REGISTRY_TOKEN"], needs: ["plan", "attest"] },
+  "publish-pypi": { permissions: { contents: "read", "id-token": "write" }, environment: "release", secrets: [], needs: ["plan", "attest"] },
   "publish-github": { permissions: { contents: "write" }, environment: "release", secrets: [], needs: ["plan", "publish-crates", "publish-pypi"] },
   probe: { permissions: { contents: "read", attestations: "read" }, environment: null, secrets: [], needs: ["plan", "publish-github"] },
   evidence: { permissions: null, environment: null, secrets: [], needs: ["plan", "probe"] },
   "attest-evidence": { permissions: { contents: "read", "id-token": "write", attestations: "write" }, environment: null, secrets: [], needs: ["plan", "evidence"] },
-  "attach-evidence": { permissions: { contents: "write" }, environment: "release", secrets: [], needs: ["plan", "attest-evidence"] },
 };
 
-/** Jobs whose steps may read the workflow token, all for reads except the release writers. */
-export const TOKEN_JOBS = ["plan", "gate", "assemble", "stage-github", "publish-github", "probe", "evidence", "attach-evidence"];
+/** Jobs whose steps may read the workflow token, all for reads except publish-github. */
+export const TOKEN_JOBS = ["plan", "gate", "assemble", "publish-github", "probe", "evidence"];
 
 /** The only job that may fail without failing the run: informational evidence. */
 export const OPTIONAL_JOBS = ["benchmark"];

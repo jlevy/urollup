@@ -109,7 +109,7 @@ test("the pinned toolchain must support workspace publication", () => {
 });
 
 test("every subcommand the workflow calls exists", () => {
-  for (const command of ["plan", "gate-git", "assert-no-authority", "build", "crates", "smoke", "benchmark", "assemble", "stage-github", "publish-crates", "publish-pypi", "publish-github", "probe", "evidence", "attach-evidence", "preflight", "postcheck", "verify-tag", "dispatch", "check"]) {
+  for (const command of ["plan", "gate-git", "assert-no-authority", "build", "crates", "smoke", "benchmark", "assemble", "publish-crates", "publish-pypi", "publish-github", "probe", "evidence", "preflight", "postcheck", "verify-tag", "dispatch", "check"]) {
     assert.equal(typeof COMMANDS[command], "function", command);
   }
   assert.deepEqual(LATE_ASSETS, ["release-evidence.json"]);
@@ -121,7 +121,7 @@ test("every subcommand the workflow calls exists", () => {
 test("the publish subcommands refuse a rehearsal bundle, a branch run and a tampered bundle", () => {
   const bundle = makeReleaseBundle({ commit: "0".repeat(40), mode: "rehearsal" });
   try {
-    for (const command of ["stage-github", "publish-crates", "publish-pypi", "publish-github"]) {
+    for (const command of ["publish-crates", "publish-pypi", "publish-github"]) {
       const run = spawnSync(process.execPath, [SCRIPT, command, "--bundle", bundle.dir], {
         env: { PATH: process.env.PATH, GITHUB_REF: "refs/tags/v0.1.0", RELEASE_CRATES_TOKEN: "x" },
         encoding: "utf8",
@@ -130,7 +130,7 @@ test("the publish subcommands refuse a rehearsal bundle, a branch run and a tamp
       assert.match(run.stderr, /publication runs only from the pushed tag v0\.1\.0/, command);
     }
     writeFileSync(path.join(bundle.dir, "SHA256SUMS"), `${"f".repeat(64)}  urollup-0.1.0-x86_64-unknown-linux-musl.tar.gz\n`);
-    const tampered = spawnSync(process.execPath, [SCRIPT, "stage-github", "--bundle", bundle.dir], { env: { PATH: process.env.PATH, GITHUB_REF: "refs/tags/v0.1.0" }, encoding: "utf8" });
+    const tampered = spawnSync(process.execPath, [SCRIPT, "publish-github", "--bundle", bundle.dir], { env: { PATH: process.env.PATH, GITHUB_REF: "refs/tags/v0.1.0" }, encoding: "utf8" });
     assert.match(tampered.stderr, /release bundle is inconsistent/);
   } finally {
     bundle.cleanup();
@@ -214,9 +214,6 @@ function fakePlanContext({ annotated = true, head = "c".repeat(40), tagCommit = 
         if (args[0] === "cat-file") {
           return { status: 0, stdout: `object ${tagCommit}\ntype commit\ntag v0.1.0\ntagger T <t@example.invalid> 1791919744 -0700\n\nurollup 0.1.0\n`, stderr: "" };
         }
-        if (args.includes("verify-tag")) {
-          return { status: 0, stdout: "", stderr: 'Good "git" signature for urollup-release with ED25519 key SHA256:test\n' };
-        }
         return { status: 0, stdout: "", stderr: "" };
       },
       fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
@@ -230,19 +227,17 @@ test("a tag run releases the peeled tag commit, never an unpeeled GITHUB_SHA", (
   assert.throws(() => resolveTagCommit(fakePlanContext({ head: "d".repeat(40) }).ctx, "v0.1.0"), /checkout is at d+, but v0\.1\.0 names c+/);
 });
 
-test("a tag run refuses a missing signers file and unconfigured settings; a rehearsal only reports them", async () => {
+test("a tag run refuses unconfigured settings; a rehearsal only reports them", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "urollup-guards-"));
   try {
     const peeled = { object: "a".repeat(40), commit: "c".repeat(40), annotated: true };
     const publish = await publicationGuards(fakePlanContext({ root }).ctx, { tag: "v0.1.0", peeled, repository: "jlevy/urollup", token: "read", publish: true });
-    assert.match(publish.problems.join("\n"), /release-allowed-signers does not exist/);
     assert.match(publish.problems.join("\n"), /release environment does not exist/);
     const planContext = fakePlanContext({ root });
     const rehearsal = await publicationGuards(planContext.ctx, { tag: "v0.1.0", repository: "jlevy/urollup", token: "read", publish: false });
     assert.deepEqual(rehearsal.problems, []);
-    assert.equal(rehearsal.facts.signers_file, "missing");
     assert.match(rehearsal.facts.settings_problems.join("\n"), /release environment does not exist/);
-    assert.ok(!planContext.calls.some((call) => call.includes("verify-tag") || call.includes("fetch")), "a rehearsal fetches and verifies no tag");
+    assert.ok(!planContext.calls.some((call) => call.includes("fetch")), "a rehearsal fetches no tag");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -251,16 +246,11 @@ test("a tag run refuses a missing signers file and unconfigured settings; a rehe
 test("a tag run records the verified tag object and its time for the approver, and how settings were read", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "urollup-guards-"));
   try {
-    mkdirSync(path.join(root, ".github"));
-    writeFileSync(path.join(root, ".github", "release-allowed-signers"), "urollup-release ssh-ed25519 AAAA\n");
     const peeled = { object: "a".repeat(40), commit: "c".repeat(40), annotated: true };
     const planContext = fakePlanContext({ root });
     const guards = await publicationGuards(planContext.ctx, { tag: "v0.1.0", peeled, repository: "jlevy/urollup", token: "read", publish: true });
     assert.equal(guards.facts.tag_object, "a".repeat(40));
     assert.equal(guards.facts.tagger_date, "2026-10-13T19:29:04Z");
-    assert.match(guards.facts.signature, /Good "git" signature for urollup-release/);
-    const verify = planContext.calls.find((call) => call.includes("verify-tag"));
-    assert.equal(verify.at(-1), "a".repeat(40), "the signature check names the object ID, never the tag name");
     for (const call of planContext.calls.filter((candidate) => candidate[1] === "cat-file" || (candidate[1] === "rev-parse" && candidate.at(-1).endsWith("^{commit}")))) {
       assert.ok(call.at(-1).startsWith("a".repeat(40)), `${call.join(" ")} must name the verified object`);
     }

@@ -365,33 +365,9 @@ jobs:
             ${{ runner.temp }}/release-bundle/SHA256SUMS
             ${{ runner.temp }}/release-bundle/release-manifest.json
 
-  stage-github:
-    name: Stage the draft GitHub Release
-    needs: [plan, attest]
-    if: needs.plan.outputs.publish == 'true'
-    runs-on: ubuntu-24.04
-    environment: release
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.22.3
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-bundle
-          path: ${{ runner.temp }}/release-bundle
-      - run: node scripts/release.mjs stage-github --bundle "$RUNNER_TEMP/release-bundle"
-        env:
-          RELEASE_WRITE_TOKEN: ${{ github.token }}
-
   publish-crates:
     name: Publish crates.io
-    needs: [plan, stage-github]
+    needs: [plan, attest]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     environment: release
@@ -420,7 +396,7 @@ jobs:
 
   publish-pypi:
     name: Publish PyPI
-    needs: [plan, stage-github]
+    needs: [plan, attest]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     environment: release
@@ -562,31 +538,3 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release-evidence/release-evidence.json
-
-  attach-evidence:
-    name: Attach release evidence
-    needs: [plan, attest-evidence]
-    if: needs.plan.outputs.publish == 'true'
-    runs-on: ubuntu-24.04
-    environment: release
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.22.3
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-bundle
-          path: ${{ runner.temp }}/release-bundle
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-evidence
-          path: ${{ runner.temp }}/release-evidence
-      - run: node scripts/release.mjs attach-evidence --bundle "$RUNNER_TEMP/release-bundle" --evidence "$RUNNER_TEMP/release-evidence"
-        env:
-          RELEASE_WRITE_TOKEN: ${{ github.token }}

@@ -15,10 +15,10 @@
 //   crates             The crates.io packaging rehearsal
 //   benchmark          Time the static musl and manylinux executables (informational)
 //   assemble           Check the complete matrix; write SHA256SUMS, manifest, notes, actions
-//   stage-github, publish-crates, publish-pypi, publish-github, probe, evidence,
-//   attach-evidence    The tag-only publication path
-//   verify-tag         The maintainer's check of a signed local tag before pushing it
-//   preflight          Local read-only checklist before signing or pushing a release tag
+//   publish-crates, publish-pypi, publish-github, probe, evidence
+//                      The tag-only publication path
+//   verify-tag         The maintainer's check of an annotated local tag before pushing it
+//   preflight          Local read-only checklist before creating or pushing a release tag
 //   postcheck          Post-publish audit across GitHub, PyPI, crates.io and docs.rs
 //   check              Repository release invariants, for `make release-check`
 
@@ -65,8 +65,6 @@ import { describeDecision, LATE_ASSETS } from "./release-registry.mjs";
 import {
   CREDENTIAL_VARIABLES,
   POSTCHECK_PENDING_EXIT,
-  RELEASE_SIGNERS_FILE,
-  attachEvidence,
   bundleAssets,
   channelDecisions,
   evidence,
@@ -85,7 +83,6 @@ import {
   publishPypi,
   runPostcheck,
   runPreflight,
-  stageGithub,
   unverifiableSettings,
   verifyLocalReleaseTag,
   verifyReleaseTag,
@@ -286,7 +283,7 @@ function observationSummary(observed) {
 export function resolveTagCommit(ctx, tag) {
   const peeled = peelRemoteTag(ctx, tag);
   if (!peeled.annotated) {
-    fail(`${tag} is a lightweight tag; create the release tag with git tag -s (annotated and signed)`);
+    fail(`${tag} is a lightweight tag; create the release tag with git tag -a (annotated)`);
   }
   const head = execIn(ctx, "git", ["rev-parse", "HEAD"], { label: "git rev-parse HEAD" }).trim();
   if (head !== peeled.commit) {
@@ -296,10 +293,10 @@ export function resolveTagCommit(ctx, tag) {
 }
 
 /**
- * The guards a tag publication must pass before any job builds for it: the tag carries a
- * signature from an allowed release signer, and the repository's `release` environment
- * and tag ruleset exist as the runbook configures them. A rehearsal reports the same
- * settings without refusing.
+ * The guards a tag publication must pass before any job builds for it: the tag is an
+ * annotated tag object naming this release commit under this release tag's own name, and
+ * the repository's `release` environment and `v*` tag ruleset exist as the runbook
+ * configures them. A rehearsal reports the same settings without refusing.
  */
 export async function publicationGuards(ctx, { tag, peeled, repository, token, publish }) {
   const problems = [];
@@ -307,15 +304,12 @@ export async function publicationGuards(ctx, { tag, peeled, repository, token, p
   if (publish) {
     execIn(ctx, "git", ["fetch", "--no-tags", "--force", "origin", `refs/tags/${tag}:refs/tags/${tag}`], { label: `git fetch ${tag}` });
     try {
-      const verified = verifyReleaseTag(ctx, { tag, object: peeled.object, commit: peeled.commit, signersFile: path.join(ctx.root, RELEASE_SIGNERS_FILE) });
-      facts.signature = verified.signature;
+      const verified = verifyReleaseTag(ctx, { tag, object: peeled.object, commit: peeled.commit });
       facts.tag_object = verified.object;
       facts.tagger_date = verified.taggerDate;
     } catch (error) {
       problems.push(error.message);
     }
-  } else {
-    facts.signers_file = existsSync(path.join(ctx.root, RELEASE_SIGNERS_FILE)) ? "present" : "missing";
   }
   if (repository) {
     const settings = await observeReleaseSettings(ctx, { repository, token });
@@ -405,15 +399,13 @@ async function plan(argv) {
     ...(guards.facts.offline ? ["- not read (--offline)"] : settings.length === 0 ? ["- The release environment and the v* tag ruleset are configured as the runbook requires"] : settings.map((problem) => `- ${publish ? "" : "A tag publication would stop: "}${problem}`)),
     ...(guards.facts.settings_unverifiable ?? []).map((note) => `- Not verifiable by this job: ${note}`),
     ...describeSettingsReads(guards.facts.settings_reads).map((line) => `- Read with the ${line}`),
-    ...(guards.facts.signers_file ? [`- Release tag signers file (${RELEASE_SIGNERS_FILE}): ${guards.facts.signers_file}`] : []),
-    ...(guards.facts.signature ? [`- Tag signature: ${guards.facts.signature.split("\n")[0]}`] : []),
     ...(guards.facts.tag_object
       ? [
           "",
           "### Before approving",
           "",
           `- Tag object: \`${guards.facts.tag_object}\`, made ${guards.facts.tagger_date ?? "at an unreadable time"}`,
-          `- Approve only if this is the tag you signed: \`git rev-parse ${identity.tag}\` where you made it must print this object ID. A tag you signed earlier for the same name and version would pass every check above (docs/publishing.md).`,
+          `- Approve only if this is the tag you pushed: \`git rev-parse ${identity.tag}\` where you made it must print this object ID (docs/publishing.md).`,
         ]
       : []),
     "",
@@ -991,7 +983,7 @@ async function assemble(argv) {
     mode: identity.mode,
     tag: identity.tag,
     observed_at: new Date().toISOString(),
-    note: "Drafts are visible only to the publish jobs' write token; stage-github repeats this decision with drafts included.",
+    note: "Drafts are visible only to the publish jobs' write token; publish-github repeats this decision with drafts included.",
     observed,
     decisions,
   };
@@ -1022,10 +1014,6 @@ async function assemble(argv) {
 // ---------------------------------------------------------------------------------------
 // Publication, probes and evidence (tag runs only; logic in scripts/release-publish.mjs)
 
-async function stageGithubCommand(argv) {
-  await stageGithub(defaultContext(), { bundle: required(parseOptions(argv, ["bundle"]), "bundle") });
-}
-
 async function publishCratesCommand(argv) {
   await publishCrates(defaultContext(), { bundle: required(parseOptions(argv, ["bundle"]), "bundle") });
 }
@@ -1046,11 +1034,6 @@ async function probeCommand(argv) {
 async function evidenceCommand(argv) {
   const options = parseOptions(argv, ["bundle", "probes", "out"]);
   await evidence(defaultContext(), { bundle: required(options, "bundle"), probes: required(options, "probes"), out: required(options, "out") });
-}
-
-async function attachEvidenceCommand(argv) {
-  const options = parseOptions(argv, ["bundle", "evidence"]);
-  await attachEvidence(defaultContext(), { bundle: required(options, "bundle"), evidenceDir: required(options, "evidence") });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1118,7 +1101,7 @@ function verifyTag(argv) {
   const options = parseOptions(argv, ["tag", "repo"]);
   const ctx = { ...defaultContext(), root: options.repo ? path.resolve(options.repo) : ROOT };
   const result = verifyLocalReleaseTag(ctx, { tag: required(options, "tag"), version: workspaceVersion });
-  console.log(`${result.tag} is an annotated tag of ${result.commit}, made for ${result.tag}, and ${result.signature.split("\n")[0]}`);
+  console.log(`${result.tag} is an annotated tag of ${result.commit}, made for ${result.tag}`);
   console.log(`Tag object: ${result.object}, made ${result.taggerDate ?? "at an unreadable time"}. The tag run's plan summary must show this object before you approve.`);
   const rulesets = localRulesetReport(ctx);
   for (const line of rulesets.lines) {
@@ -1250,13 +1233,11 @@ export const COMMANDS = {
   crates,
   benchmark,
   assemble,
-  "stage-github": stageGithubCommand,
   "publish-crates": publishCratesCommand,
   "publish-pypi": publishPypiCommand,
   "publish-github": publishGithubCommand,
   probe: probeCommand,
   evidence: evidenceCommand,
-  "attach-evidence": attachEvidenceCommand,
   "rehearse-host": rehearseHost,
   "verify-tag": verifyTag,
   preflight: preflightCommand,

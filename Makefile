@@ -58,7 +58,7 @@ help:
 	@echo "make release-postcheck  Audit published GitHub, PyPI, crates.io and docs.rs state"
 	@echo "make release-dispatch   Start the full no-publish CI rehearsal for the pushed HEAD"
 	@echo "                        (ALLOW_UNMERGED=true for a commit not on main yet)"
-	@echo "make release-verify-tag Check a signed release tag before pushing it (TAG=v0.1.0)"
+	@echo "make release-verify-tag Check an annotated release tag before pushing it (TAG=v0.1.0)"
 
 build:
 	$(CARGO) build --locked --workspace

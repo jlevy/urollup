@@ -43,14 +43,16 @@ import {
 import { ephemeralUv, extractArchiveTo, installWheel } from "./release-smoke.mjs";
 import { CARGO_PACKAGES, PRODUCT, RELEASE_TARGETS, artifactById, executableName, plannedArtifacts } from "./release-targets.mjs";
 
-/** Where `plan` reads the SSH keys allowed to sign a release tag (an allowed-signers file). */
-export const RELEASE_SIGNERS_FILE = ".github/release-allowed-signers";
-
 /** The protected environment every publish job enters. */
 export const RELEASE_ENVIRONMENT = "release";
 
 /** The workflow whose runs may attest release artifacts. */
 export const RELEASE_WORKFLOW = ".github/workflows/release.yml";
+
+/** Files checked by preflight to ensure pre-release placeholders are removed before tagging. */
+export const PREFLIGHT_DOCS_FILES = ["README.md", "crates/urollup/src/skills/SKILL.md"];
+
+const UNPUBLISHED_DOC_PATTERN = /not published yet|\(once published\)|no published release yet/i;
 
 /**
  * Variables that carry a publishing or GitHub credential, or the OIDC token endpoint. The
@@ -166,7 +168,7 @@ export async function waitForRegistries(ctx, readDecisions, { channels = ["crate
 }
 
 // ---------------------------------------------------------------------------------------
-// The tag: its target, its type and its signature
+// The tag: its target and its type
 
 /** Parse `git ls-remote` output for one tag into its object and its peeled commit. */
 export function parseLsRemote(text, tag) {
@@ -203,7 +205,7 @@ export function peelRemoteTag(ctx, tag) {
 export function verifyTagTarget(ctx, { tag, commit }) {
   const peeled = peelRemoteTag(ctx, tag);
   if (!peeled.annotated) {
-    fail(`${tag} is a lightweight tag; a release tag must be annotated (and signed)`);
+    fail(`${tag} is a lightweight tag; a release tag must be annotated`);
   }
   if (peeled.commit !== commit) {
     fail(`${tag} now names ${peeled.commit}, not the release commit ${commit}; refusing to write`);
@@ -211,26 +213,7 @@ export function verifyTagTarget(ctx, { tag, commit }) {
   return peeled;
 }
 
-/**
- * Verify a tag object's SSH signature against the committed allowed-signers file. Git
- * selects the signer by key, so the file needs no e-mail address. `object` is the tag
- * object's ID; without one, the fully qualified `refs/tags/<tag>` is checked, never the
- * short name, which a stray ref such as `refs/<tag>` could shadow. Throws when the file is
- * missing, the tag is unsigned, or no allowed key made the signature.
- */
-export function verifyTagSignature(ctx, { tag, object, signersFile }) {
-  if (!existsSync(signersFile)) {
-    fail(`${path.relative(ctx.root, signersFile)} does not exist; add the maintainer's SSH signing key before tagging (docs/publishing.md)`);
-  }
-  const result = ctx.run("git", ["-c", `gpg.ssh.allowedSignersFile=${signersFile}`, "verify-tag", object ?? `refs/tags/${tag}`], { env: withoutCredentials(ctx.env), cwd: ctx.root });
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-  if (result.error || result.status !== 0) {
-    fail(`${tag} does not carry a signature from an allowed release signer: ${output || result.error?.message || `exit ${result.status}`}`);
-  }
-  return output;
-}
-
-/** The `tag` header of an annotated tag object: the name it was signed under. */
+/** The `tag` header of an annotated tag object: the name it was created under. */
 export function tagObjectName(text) {
   return text.match(/^tag (.+)$/m)?.[1] ?? null;
 }
@@ -245,16 +228,14 @@ export function taggerDate(text) {
 }
 
 /**
- * Verify that the local tag is exactly the release's signed tag: the object `ls-remote`
- * reported (`object`), naming the release commit (`commit`), signed under the release
- * tag's own name, with a signature from an allowed signer. Without the name check, a
- * signed tag made for something else could be re-pointed as the release ref (review B1).
- * After the first comparison every command names the object ID, never the tag name, so a
- * stray ref such as `refs/<tag>` cannot send a check to another object (review C1).
- * Returns `{signature, object, taggerDate}`: the signature line Git printed, and the object
- * ID and tagger time the approver compares with the tag they signed (review C6).
+ * Verify that the local tag is exactly the release's annotated tag: the object `ls-remote`
+ * reported (`object`), naming the release commit (`commit`), and made under the release
+ * tag's own name. After the first comparison every command names the object ID, never the
+ * tag name, so a stray ref such as `refs/<tag>` cannot send a check to another object.
+ * Returns `{object, taggerDate}`: the object ID and tagger time the approver compares
+ * with the tag they pushed before approving the `release` environment.
  */
-export function verifyReleaseTag(ctx, { tag, object, commit, signersFile }) {
+export function verifyReleaseTag(ctx, { tag, object, commit }) {
   const git = (...args) => execIn(ctx, "git", args, { label: `git ${args.join(" ")}` }).trim();
   if (!/^[0-9a-f]{40}$/.test(object ?? "")) {
     fail(`the remote's ${tag} object ${JSON.stringify(object)} is not an object ID`);
@@ -268,22 +249,21 @@ export function verifyReleaseTag(ctx, { tag, object, commit, signersFile }) {
     fail(`${tag} points at ${target}, not the release commit ${commit}`);
   }
   if (git("cat-file", "-t", object) !== "tag") {
-    fail(`${tag} is a lightweight tag; a release tag must be annotated and signed`);
+    fail(`${tag} is a lightweight tag; a release tag must be annotated`);
   }
   const text = git("cat-file", "tag", object);
   const name = tagObjectName(text);
   if (name !== tag) {
-    fail(`the signed object at ${tag} was made for the tag ${JSON.stringify(name)}, not ${tag}`);
+    fail(`the tag object at ${tag} was made for the tag ${JSON.stringify(name)}, not ${tag}`);
   }
-  const signature = verifyTagSignature(ctx, { tag, object, signersFile });
-  return { signature, object, taggerDate: taggerDate(text) };
+  return { object, taggerDate: taggerDate(text) };
 }
 
 /**
- * The maintainer's pre-push check of a local release tag: the same binding and signature
- * checks `plan` makes on the pushed tag, against the signers file and workspace version
- * at the tagged commit, plus the gate's rule that the commit is on main. Run it before
- * `git push`, because a pushed tag cannot be moved once the ruleset protects it.
+ * The maintainer's pre-push check of a local release tag: the same binding checks `plan`
+ * makes on the pushed tag, against the workspace version at the tagged commit, plus the
+ * gate's rule that the commit is on main. Run it before `git push`, because a pushed tag
+ * cannot be moved once the ruleset protects it.
  */
 export function verifyLocalReleaseTag(ctx, { tag, version }) {
   const git = (...args) => execIn(ctx, "git", args, { label: `git ${args.join(" ")}` });
@@ -301,19 +281,8 @@ export function verifyLocalReleaseTag(ctx, { tag, version }) {
   } else {
     notes.push("origin/main is not fetched here, so the main check was skipped");
   }
-  const dir = mkdtempSync(path.join(ctx.tmpdir, "urollup-signers-"));
-  try {
-    const signersFile = path.join(dir, "allowed-signers");
-    const signers = ctx.run("git", ["show", `${commit}:${RELEASE_SIGNERS_FILE}`], { env: withoutCredentials(ctx.env), cwd: ctx.root });
-    if (signers.status !== 0) {
-      fail(`the tagged commit has no ${RELEASE_SIGNERS_FILE}; commit the maintainer's signing key first`);
-    }
-    writeFileSync(signersFile, signers.stdout);
-    const verified = verifyReleaseTag(ctx, { tag, object, commit, signersFile });
-    return { tag, object, commit, signature: verified.signature, taggerDate: verified.taggerDate, notes };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const verified = verifyReleaseTag(ctx, { tag, object, commit });
+  return { tag, object, commit, taggerDate: verified.taggerDate, notes };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -703,23 +672,6 @@ function releaseDetails(bundle, manifest) {
 // ---------------------------------------------------------------------------------------
 // Publication (tag runs only, inside the protected release environment)
 
-/** Stage the draft GitHub Release with the bundle's assets. */
-export async function stageGithub(ctx, { bundle }) {
-  const { manifest, assets } = loadBundle(bundle);
-  requirePublishRun(ctx, manifest);
-  const result = await stageGithubRelease({
-    repository: ctx.env.GITHUB_REPOSITORY,
-    ...releaseDetails(bundle, manifest),
-    files: assets,
-    token: releaseWriteToken(ctx),
-    fetchImpl: ctx.fetchImpl,
-    sleep: ctx.sleep,
-    beforeWrite: async () => verifyTagTarget(ctx, manifest),
-  });
-  ctx.log([`- GitHub Release draft ${result.releaseId}: ${describeDecision(result.staged)}${result.reconciled.length ? `; reset ${result.reconciled.join(", ")}` : ""}${result.repaired.length ? `; re-uploaded ${result.repaired.join(", ")}` : ""}`]);
-  return result;
-}
-
 /**
  * Publish both crates, or resume a partial publication, with the rehearsed bytes. The
  * crates.io token is taken out of the environment first; `cargo package` runs without it
@@ -827,7 +779,11 @@ export async function publishPypi(ctx, { bundle }) {
   return { before, after, files };
 }
 
-/** Make the staged draft public once both registries hold exactly the planned files. */
+/**
+ * Stage/reconcile the GitHub Release and make it public once both registries hold
+ * exactly the planned files. Combines idempotent draft staging + asset verification +
+ * publication into one `release` environment gate (matching xflock's 2-gate model).
+ */
 export async function publishGithub(ctx, { bundle, registryWait } = {}) {
   const { manifest, assets } = loadBundle(bundle);
   requirePublishRun(ctx, manifest);
@@ -841,16 +797,29 @@ export async function publishGithub(ctx, { bundle, registryWait } = {}) {
   if (registries.some((decision) => decision.state !== "identical-complete")) {
     fail(`both registries must verify before the release is public:\n${registries.map(describeDecision).join("\n")}`);
   }
-  const result = await publishGithubRelease({
+  const details = releaseDetails(bundle, manifest);
+  const beforeWrite = async () => verifyTagTarget(ctx, manifest);
+  const staged = await stageGithubRelease({
     repository: ctx.env.GITHUB_REPOSITORY,
-    ...releaseDetails(bundle, manifest),
+    ...details,
     files: assets,
     token,
     fetchImpl: ctx.fetchImpl,
-    beforeWrite: async () => verifyTagTarget(ctx, manifest),
+    sleep: ctx.sleep,
+    beforeWrite,
   });
-  ctx.log([`- GitHub Release ${result.releaseId}: ${result.alreadyPublic ? "already public" : "published"}`]);
-  return result;
+  const result = await publishGithubRelease({
+    repository: ctx.env.GITHUB_REPOSITORY,
+    ...details,
+    files: assets,
+    token,
+    fetchImpl: ctx.fetchImpl,
+    beforeWrite,
+  });
+  ctx.log([
+    `- GitHub Release ${result.releaseId}: ${result.alreadyPublic ? "already public" : "published"}${staged.reconciled.length ? `; reset ${staged.reconciled.join(", ")}` : ""}${staged.repaired.length ? `; re-uploaded ${staged.repaired.join(", ")}` : ""}`,
+  ]);
+  return { ...result, staged: staged.staged, repaired: staged.repaired, reconciled: staged.reconciled };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1059,61 +1028,21 @@ export async function evidence(ctx, { bundle, probes, out, registryWait } = {}) 
   return record;
 }
 
-/**
- * Attach the evidence the `attest-evidence` job attested to the public release. The file
- * must describe this bundle's version, tag, commit and manifest, and is never replaced.
- */
-export async function attachEvidence(ctx, { bundle, evidenceDir }) {
-  const { manifest, assets } = loadBundle(bundle);
-  requirePublishRun(ctx, manifest);
-  const file = path.join(evidenceDir, "release-evidence.json");
-  const data = readFileSync(file);
-  const record = JSON.parse(data.toString("utf8"));
-  const manifestDigest = assets.find((asset) => asset.name === "release-manifest.json").sha256;
-  if (record.complete !== true || record.version !== manifest.version || record.tag !== manifest.tag || record.commit !== manifest.commit || record.manifest_sha256 !== manifestDigest) {
-    fail("release-evidence.json does not describe this release's bundle");
-  }
-  const token = releaseWriteToken(ctx);
-  const repository = ctx.env.GITHUB_REPOSITORY;
-  const observed = await observeGithubRelease(repository, manifest.tag, { token, includeDrafts: true, fetchImpl: ctx.fetchImpl });
-  if (observed.status !== "present" || observed.draft) {
-    fail(`the ${manifest.tag} release must be public before its evidence is attached`);
-  }
-  const existing = observed.assets.find((asset) => asset.name === "release-evidence.json");
-  if (existing) {
-    if (existing.sha256 !== sha256(data)) {
-      fail("a different release-evidence.json is already attached; evidence is never replaced");
-    }
-    ctx.log(["- release-evidence.json is already attached and identical"]);
-    return { attached: false };
-  }
-  verifyTagTarget(ctx, manifest);
-  const response = await ctx.fetchImpl(`https://uploads.github.com/repos/${repository}/releases/${observed.id}/assets?name=release-evidence.json`, {
-    method: "POST",
-    headers: { "User-Agent": USER_AGENT, Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/vnd.github+json" },
-    body: data,
-  });
-  if (!response.ok) {
-    fail(`attaching release-evidence.json returned HTTP ${response.status}`);
-  }
-  ctx.log(["- Attached release-evidence.json"]);
-  return { attached: true };
-}
-
 // ---------------------------------------------------------------------------------------
-// Local maintainer preflight and post-publish audit (inspired by fdu's maintainer.py)
+// Local maintainer preflight and post-publish audit (inspired by fdu and xflock)
 
 /** Exit status for `postcheck` when nothing failed but async propagation is still pending. */
 export const POSTCHECK_PENDING_EXIT = 3;
 
 /**
- * Local read-only preflight before signing or pushing a release tag. Checks clean git
- * state on `origin/main`, dated `CHANGELOG.md`, `.github/release-allowed-signers`, free
- * registry names (or unused version), and GitHub `release` environment / tag rulesets.
+ * Local read-only preflight before creating or pushing a release tag. Checks clean git
+ * state on `origin/main`, dated `CHANGELOG.md`, no unpublished placeholder text in
+ * user-facing docs (`README.md`, `SKILL.md`), free registry names (or unused version),
+ * and GitHub `release` environment / `v*` tag rulesets.
  */
 export async function runPreflight(
   ctx,
-  { version, repository = "jlevy/urollup", changelogText, allowUnreleased = false, firstRelease = true, token } = {},
+  { version, repository = "jlevy/urollup", changelogText, allowUnreleased = false, firstRelease = true, token, docsFiles = PREFLIGHT_DOCS_FILES } = {},
 ) {
   const tag = tagForVersion(version);
   const pep440 = pep440Version(version);
@@ -1158,26 +1087,26 @@ export async function runPreflight(
     record("changelog", false, error.message);
   }
 
-  // 4. Release signing key file committed on HEAD (matching verify-tag and CI plan).
-  const signersShow = ctx.run("git", ["show", `HEAD:${RELEASE_SIGNERS_FILE}`], { cwd: ctx.root, env: withoutCredentials(ctx.env) });
-  if (signersShow.error || signersShow.status !== 0) {
-    const existsOnDisk = existsSync(path.join(ctx.root, RELEASE_SIGNERS_FILE));
-    record(
-      "signers",
-      false,
-      existsOnDisk
-        ? `${RELEASE_SIGNERS_FILE} exists on disk but is not committed on HEAD`
-        : `${RELEASE_SIGNERS_FILE} is not committed on HEAD`,
-    );
+  // 4. User-facing docs must not contain unpublished placeholders when tagging.
+  if (allowUnreleased) {
+    record("release-docs", true, "skipped (--allow-unreleased)");
   } else {
-    const lines = (signersShow.stdout ?? "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line !== "" && !line.startsWith("#"));
-    if (lines.length === 0) {
-      record("signers", false, `${RELEASE_SIGNERS_FILE} on HEAD lists no signing keys`);
+    const docIssues = [];
+    for (const relPath of docsFiles) {
+      const fullPath = path.join(ctx.root, relPath);
+      if (!existsSync(fullPath)) {
+        docIssues.push(`${relPath} is missing`);
+        continue;
+      }
+      const match = readFileSync(fullPath, "utf8").match(UNPUBLISHED_DOC_PATTERN);
+      if (match) {
+        docIssues.push(`${relPath} still contains ${JSON.stringify(match[0])}`);
+      }
+    }
+    if (docIssues.length > 0) {
+      record("release-docs", false, docIssues.join("; "));
     } else {
-      record("signers", true, `${RELEASE_SIGNERS_FILE} on HEAD lists ${lines.length} signing key(s)`);
+      record("release-docs", true, `${docsFiles.join(", ")} contain no unpublished placeholders`);
     }
   }
 
@@ -1254,7 +1183,7 @@ export async function runPostcheck(ctx, { version, repository = "jlevy/urollup",
   const checks = [];
   const record = (name, status, detail) => checks.push({ name, status, detail });
 
-  // 1. GitHub Release + assets + late evidence attachment.
+  // 1. GitHub Release + assets.
   const gh = await observeGithubRelease(repository, tag, { token, includeDrafts: true, fetchImpl: ctx.fetchImpl });
   if (gh.status === "absent" || gh.status === "unavailable") {
     record("github-release", "pending", gh.status === "absent" ? `${tag} release not visible yet` : gh.reason ?? "GitHub API unavailable");
@@ -1265,10 +1194,8 @@ export async function runPostcheck(ctx, { version, repository = "jlevy/urollup",
     const missingCore = expectedCoreAssets.filter((name) => !assetNames.has(name));
     if (missingCore.length > 0) {
       record("github-release", "fail", `${tag} is public but missing ${missingCore.join(", ")}`);
-    } else if (!assetNames.has("release-evidence.json")) {
-      record("github-release", "pending", `${tag} is public with all ${expectedCoreAssets.length} core assets; waiting for release-evidence.json`);
     } else {
-      record("github-release", "ok", `${tag} is public with all ${expectedCoreAssets.length} core assets and release-evidence.json`);
+      record("github-release", "ok", `${tag} is public with all ${expectedCoreAssets.length} core assets`);
     }
   }
 
