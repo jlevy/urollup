@@ -1,5 +1,6 @@
 //! Session discovery, exact current-session detection and hierarchy selection.
 
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -222,7 +223,8 @@ impl SessionIndex {
                 continue;
             }
             let analytical = parsed_analytical.as_ref() == Some(id);
-            let native = text.is_some_and(|value| native_selectors(session).contains(value));
+            let native =
+                text.is_some_and(|value| native_selectors(session).iter().any(|s| s == value));
             let source_path = session.source_paths.iter().any(|source| {
                 source == path
                     || canonical.as_ref().is_some_and(|selected| {
@@ -240,6 +242,7 @@ impl SessionIndex {
     /// Applies session selectors, agent filters and hierarchy scope.
     pub fn select(&self, query: &SelectionQuery) -> Result<BTreeSet<AnalyticalId>, SelectionError> {
         let has_explicit_session = query.current.is_some() || !query.sessions.is_empty();
+        let has_project_filter = !query.projects.is_empty() || !query.exclude_projects.is_empty();
         let mut clauses = Vec::new();
         if let Some(current) = &query.current {
             clauses
@@ -271,17 +274,25 @@ impl SessionIndex {
                     .collect(),
             );
         }
-        // Without explicit `--session`/`--current` selectors, `--project` seeds the selection
-        // before optional `--scope descendants` expansion (so `--project P --scope descendants`
-        // keeps cross-project descendants spawned by `P` threads). With an explicit session
-        // selector, apply `--project` after `with_descendants` so
-        // `--session <parent> --scope descendants --project <child_project>` selects matching
-        // descendants within the parent's subtree.
-        if !has_explicit_session && !query.projects.is_empty() {
+        // Without explicit `--session`/`--current` selectors, `--project`/`--exclude-project`
+        // seeds the selection before optional `--scope descendants` expansion (so
+        // `--project P --scope descendants` keeps cross-project descendants spawned by `P`
+        // threads). With an explicit session selector, apply `--project` after
+        // `with_descendants` so `--session <parent> --scope descendants --project <child>`
+        // selects matching descendants within the parent's subtree. `--exclude-project` also
+        // filters post-expansion so explicitly excluded projects never leak back in via
+        // descendant expansion.
+        if !has_explicit_session && has_project_filter {
             clauses.push(
                 self.sessions
                     .iter()
-                    .filter(|(_, session)| session_matches_projects(session, &query.projects))
+                    .filter(|(_, session)| {
+                        session_matches_project_filter(
+                            session,
+                            &query.projects,
+                            &query.exclude_projects,
+                        )
+                    })
                     .map(|(id, _)| id.clone())
                     .collect(),
             );
@@ -308,9 +319,19 @@ impl SessionIndex {
         }
         if has_explicit_session && !query.projects.is_empty() {
             selected.retain(|id| {
-                self.sessions
-                    .get(id)
-                    .is_some_and(|session| session_matches_projects(session, &query.projects))
+                self.sessions.get(id).is_some_and(|session| {
+                    session_matches_project_filter(
+                        session,
+                        &query.projects,
+                        &query.exclude_projects,
+                    )
+                })
+            });
+        } else if !query.exclude_projects.is_empty() {
+            selected.retain(|id| {
+                self.sessions.get(id).is_some_and(|session| {
+                    !session_matches_any_pattern(session, &query.exclude_projects)
+                })
             });
         }
         Ok(selected)
@@ -406,14 +427,14 @@ fn finish_resolve(
 /// in O(M + N) time and canonicalizes paths lazily at most once per index.
 struct SelectorLookup<'a> {
     sessions: &'a BTreeMap<AnalyticalId, IndexedSession>,
-    by_native: HashMap<&'a str, Vec<&'a AnalyticalId>>,
+    by_native: HashMap<Cow<'a, str>, Vec<&'a AnalyticalId>>,
     by_path: HashMap<&'a Path, Vec<&'a AnalyticalId>>,
     by_canonical: Option<HashMap<PathBuf, Vec<&'a AnalyticalId>>>,
 }
 
 impl<'a> SelectorLookup<'a> {
     fn new(sessions: &'a BTreeMap<AnalyticalId, IndexedSession>) -> Self {
-        let mut by_native: HashMap<&'a str, Vec<&'a AnalyticalId>> =
+        let mut by_native: HashMap<Cow<'a, str>, Vec<&'a AnalyticalId>> =
             HashMap::with_capacity(sessions.len());
         let mut by_path: HashMap<&'a Path, Vec<&'a AnalyticalId>> =
             HashMap::with_capacity(sessions.len());
@@ -478,9 +499,77 @@ impl<'a> SelectorLookup<'a> {
     }
 }
 
-fn session_matches_projects(session: &IndexedSession, projects: &BTreeSet<String>) -> bool {
+/// Matches `text` against a glob `pattern` supporting `*` (zero or more Unicode scalar
+/// values) and `?` (any single Unicode scalar value).
+///
+/// Uses an iterative two-pointer algorithm without recursion or heap allocation, avoiding
+/// catastrophic backtracking on adversarial patterns such as `*a*a*a*b`.
+pub fn glob_matches(mut pattern: &str, mut text: &str) -> bool {
+    let mut star_pattern: Option<&str> = None;
+    let mut star_text = "";
+    loop {
+        let mut text_chars = text.chars();
+        let Some(tc) = text_chars.next() else {
+            return pattern.trim_start_matches('*').is_empty();
+        };
+        let mut pattern_chars = pattern.chars();
+        if let Some(pc) = pattern_chars.next() {
+            if pc == '*' {
+                pattern = pattern.trim_start_matches('*');
+                star_pattern = Some(pattern);
+                star_text = text;
+                continue;
+            }
+            if pc == '?' || pc == tc {
+                pattern = pattern_chars.as_str();
+                text = text_chars.as_str();
+                continue;
+            }
+        }
+        let Some(sp) = star_pattern else {
+            return false;
+        };
+        let mut star_chars = star_text.chars();
+        if star_chars.next().is_none() {
+            return false;
+        }
+        star_text = star_chars.as_str();
+        text = star_text;
+        pattern = sp;
+    }
+}
+
+/// Whether `project` (using `"unknown"` when a thread's project is
+/// [`crate::ledger::entities::Basis::Unknown`]) matches the combined `--project` include
+/// patterns and `--exclude-project` exclude patterns.
+///
+/// Every pattern is matched with [`glob_matches`] against `project`, so:
+/// - `--project "xflock*"` matches `xflock` and `xflock-rs` and does not match `"unknown"`.
+/// - `--exclude-project "tmp-*"` excludes `tmp-foo` and does not exclude `"unknown"`.
+/// - `--project unknown` / `--exclude-project unknown` matches `"unknown"` explicitly.
+/// - `--project "*"` matches every project including `"unknown"`.
+pub fn project_matches_filter(
+    project: &str,
+    projects: &BTreeSet<String>,
+    exclude_projects: &BTreeSet<String>,
+) -> bool {
+    let included = projects.is_empty() || projects.iter().any(|pat| glob_matches(pat, project));
+    let excluded = exclude_projects.iter().any(|pat| glob_matches(pat, project));
+    included && !excluded
+}
+
+fn session_matches_project_filter(
+    session: &IndexedSession,
+    projects: &BTreeSet<String>,
+    exclude_projects: &BTreeSet<String>,
+) -> bool {
     let project = session.thread.project.value().map_or("unknown", String::as_str);
-    projects.contains(project)
+    project_matches_filter(project, projects, exclude_projects)
+}
+
+fn session_matches_any_pattern(session: &IndexedSession, patterns: &BTreeSet<String>) -> bool {
+    let project = session.thread.project.value().map_or("unknown", String::as_str);
+    patterns.iter().any(|pat| glob_matches(pat, project))
 }
 
 /// The native thread ID whose rollouts a Codex thread owns: a Codex source locator starts
@@ -492,24 +581,27 @@ fn codex_locator_thread(agent: Agent, thread: &Thread) -> Option<&str> {
     }
 }
 
-fn native_selectors(session: &IndexedSession) -> BTreeSet<&str> {
-    let mut selectors = BTreeSet::new();
+fn native_selectors(session: &IndexedSession) -> Vec<Cow<'_, str>> {
+    let mut selectors = Vec::new();
     match session.agent {
         Agent::Claude => {
             if let Some(agent) = session.thread.native_key.get("agent_id") {
-                selectors.insert(agent.as_str());
-            } else if let Some(session) = session.thread.native_key.get("session_id") {
-                selectors.insert(session.as_str());
+                selectors.push(Cow::Borrowed(agent.as_str()));
+                if let Some(sess) = session.thread.native_key.get("session_id") {
+                    selectors.push(Cow::Owned(format!("{sess}/{agent}")));
+                }
+            } else if let Some(sess) = session.thread.native_key.get("session_id") {
+                selectors.push(Cow::Borrowed(sess.as_str()));
             }
         }
         Agent::Codex => {
             if let Some(thread) = session.thread.native_key.get("thread_id") {
-                selectors.insert(thread.as_str());
+                selectors.push(Cow::Borrowed(thread.as_str()));
             }
         }
         Agent::Antigravity => {
             if let Some(conv) = session.thread.native_key.get("conversation_id") {
-                selectors.insert(conv.as_str());
+                selectors.push(Cow::Borrowed(conv.as_str()));
             }
         }
         Agent::Pi => {}
@@ -653,9 +745,13 @@ pub struct SelectionQuery {
     pub all: bool,
     /// Agent filters; repeated agents form a union and intersect other flags.
     pub agents: BTreeSet<Agent>,
-    /// Project filters; repeated projects form a union and intersect other flags.
-    /// `"unknown"` matches threads whose project is [`crate::ledger::entities::Basis::Unknown`].
+    /// Project filters (exact names or `*`/`?` globs); repeated projects form a union and
+    /// intersect other flags. `"unknown"` matches threads whose project is
+    /// [`crate::ledger::entities::Basis::Unknown`].
     pub projects: BTreeSet<String>,
+    /// Excluded project filters (exact names or `*`/`?` globs); any thread whose project
+    /// matches one of these patterns is excluded from the selection.
+    pub exclude_projects: BTreeSet<String>,
     /// Explicit hierarchy scope, or the design default when omitted.
     pub scope: Option<Scope>,
 }
@@ -1438,7 +1534,128 @@ mod tests {
                 ..SelectionQuery::default()
             })
             .expect("filter descendants scope");
-        assert_eq!(filter_desc, BTreeSet::from([parent, child, grandchild]));
+        assert_eq!(
+            filter_desc,
+            BTreeSet::from([parent.clone(), child.clone(), grandchild.clone()])
+        );
         assert!(!filter_desc.contains(&unrelated));
+
+        // 6. `--project` + `--exclude-project` with `--scope descendants`: excludes `squares`
+        // while keeping `parent` (`other`) and non-excluded descendant `grandchild` (`fdu`).
+        let filter_desc_excl = index
+            .select(&SelectionQuery {
+                projects: BTreeSet::from(["oth*".to_owned()]),
+                exclude_projects: BTreeSet::from(["squ*".to_owned()]),
+                scope: Some(Scope::Descendants),
+                ..SelectionQuery::default()
+            })
+            .expect("filter descendants with exclude");
+        assert_eq!(filter_desc_excl, BTreeSet::from([parent, grandchild]));
+        assert!(!filter_desc_excl.contains(&child));
+        assert!(!filter_desc_excl.contains(&unrelated));
+    }
+
+    #[test]
+    fn glob_matches_covers_wildcards_unicode_and_adversarial_inputs() {
+        use super::{glob_matches, project_matches_filter};
+
+        assert!(glob_matches("", ""));
+        assert!(!glob_matches("", "a"));
+        assert!(glob_matches("*", ""));
+        assert!(glob_matches("***", ""));
+        assert!(!glob_matches("?", ""));
+        assert!(glob_matches("?", "a"));
+        assert!(glob_matches("?", "é"));
+        assert!(!glob_matches("?", "ab"));
+        assert!(glob_matches("xflock*", "xflock"));
+        assert!(glob_matches("xflock*", "xflock-rs"));
+        assert!(!glob_matches("xflock*", "unknown"));
+        assert!(glob_matches("proj-?-*", "proj-a-123"));
+        assert!(!glob_matches("proj-?-*", "proj-ab-123"));
+        assert!(glob_matches("*core*", "urollup-core-v1"));
+        assert!(!glob_matches("*core", "urollup-core-v1"));
+
+        // Adversarial catastrophic-backtracking shape completes immediately.
+        let pat = format!("{}b", "*a".repeat(200));
+        let txt = format!("{}c", "a".repeat(2000));
+        assert!(!glob_matches(&pat, &txt));
+        let txt_match = format!("{}b", "a".repeat(2000));
+        assert!(glob_matches(&pat, &txt_match));
+
+        // Combined include/exclude semantics including `unknown`.
+        let inc = BTreeSet::from(["xflock*".to_owned()]);
+        let exc = BTreeSet::from(["*-old".to_owned()]);
+        assert!(project_matches_filter("xflock", &inc, &exc));
+        assert!(project_matches_filter("xflock-rs", &inc, &exc));
+        assert!(!project_matches_filter("xflock-old", &inc, &exc));
+        assert!(!project_matches_filter("unknown", &inc, &exc));
+
+        let only_exc = BTreeSet::from(["tmp-*".to_owned()]);
+        assert!(project_matches_filter("unknown", &BTreeSet::new(), &only_exc));
+        assert!(!project_matches_filter("tmp-scratch", &BTreeSet::new(), &only_exc));
+        assert!(!project_matches_filter(
+            "unknown",
+            &BTreeSet::new(),
+            &BTreeSet::from(["unknown".to_owned()])
+        ));
+    }
+
+    #[test]
+    fn qualified_session_slash_agent_selector_disambiguates_subagents() {
+        use std::collections::BTreeMap;
+
+        use super::{IndexedSession, Thread, agent_thread_identity};
+        use crate::ledger::entities::Basis;
+        use crate::ledger::scope::IdentityBasis;
+
+        let make_sub = |session: &str, agent: &str| {
+            let native = format!("{session}/{agent}");
+            let identity = agent_thread_identity(Agent::Claude, &native).expect("identity");
+            let id = identity.id.clone();
+            let mut native_key = BTreeMap::new();
+            native_key.insert("session_id".to_owned(), session.to_owned());
+            native_key.insert("agent_id".to_owned(), agent.to_owned());
+            let thread = Thread {
+                identity,
+                basis: IdentityBasis::Native,
+                aliases: Vec::new(),
+                native_key,
+                source: Basis::Observed("subagent".to_owned()),
+                initiator: Basis::Unknown,
+                purpose: Basis::Unknown,
+                execution_environment: Basis::Observed("local".to_owned()),
+                project: Basis::Observed("proj".to_owned()),
+                account: Basis::Unknown,
+                evidence: Vec::new(),
+            };
+            (id, IndexedSession { thread, agent: Agent::Claude, source_paths: Vec::new() })
+        };
+
+        let mut index = SessionIndex::default();
+        let (id1, s1) = make_sub("sess-one", "agent-shared");
+        let (id2, s2) = make_sub("sess-two", "agent-shared");
+        index.sessions.insert(id1.clone(), s1);
+        index.sessions.insert(id2.clone(), s2);
+
+        // Bare agent ID is ambiguous across both sessions.
+        assert!(matches!(
+            index.resolve(OsStr::new("agent-shared")),
+            Err(SelectionError::AmbiguousSelector { count: 2, .. })
+        ));
+        // Qualified `<session>/<agent>` resolves uniquely in both `resolve` and `SelectorLookup`.
+        assert_eq!(index.resolve(OsStr::new("sess-one/agent-shared")).unwrap(), id1);
+        assert_eq!(index.resolve(OsStr::new("sess-two/agent-shared")).unwrap(), id2);
+
+        let both = index
+            .select(&SelectionQuery {
+                sessions: vec![
+                    OsString::from("sess-one/agent-shared"),
+                    OsString::from("sess-two/agent-shared"),
+                ],
+                scope: Some(Scope::SelfOnly),
+                ..SelectionQuery::default()
+            })
+            .expect("multi-selector lookup resolves qualified subagent selectors");
+        assert_eq!(both, BTreeSet::from([id1, id2]));
     }
 }

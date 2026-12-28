@@ -234,6 +234,7 @@ fn percent_budget_works_without_helper_programs_and_keeps_home_untouched() {
             "--source",
             source,
             "--no-default-sources",
+            "--no-cache",
             "--format",
             "json",
             "--max-ram",
@@ -2924,4 +2925,1965 @@ fn prices_and_pricing_file_overrides_price_unknown_models_and_fail_closed_on_err
     ]);
     assert_eq!(code, Some(2), "overlapping overrides must exit 2: {err}");
     assert!(err.contains("overlapping effective rates"), "{err}");
+}
+
+#[test]
+fn project_glob_and_exclude_project_work_across_commands_and_descendants() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let ag_root = sandbox.path().join("antigravity");
+    let write_conv = |id: &str, tokens: u64| {
+        let dir = ag_root.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&dir).expect("logs dir");
+        std::fs::write(
+            dir.join("transcript.jsonl"),
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-12-09T10:00:00Z","model":"gemini-4-neon-high","input_tokens":{tokens},"cache_read_tokens":0,"output_tokens":0}}"#
+            ) + "\n",
+        )
+        .expect("write transcript");
+    };
+    let c_alpha = "11111111-1111-4111-8111-00000000a001";
+    let c_beta = "11111111-1111-4111-8111-00000000a002";
+    let c_tmp = "11111111-1111-4111-8111-00000000a003";
+    let c_other = "11111111-1111-4111-8111-00000000a004";
+    let c_unknown = "11111111-1111-4111-8111-00000000a005";
+    write_conv(c_alpha, 100);
+    write_conv(c_beta, 200);
+    write_conv(c_tmp, 400);
+    write_conv(c_other, 800);
+    write_conv(c_unknown, 1600);
+
+    // Hierarchy: c_alpha (proj-alpha) -> c_tmp (proj-tmp) -> c_other (other-one)
+    let db = rusqlite::Connection::open(ag_root.join("conversation_summaries.db")).expect("db");
+    db.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT
+        )",
+        [],
+    )
+    .expect("create table");
+    for (id, parent, uri) in [
+        (c_alpha, "", r#"["file:///Users/dev/wrk/proj-alpha"]"#),
+        (c_beta, "", r#"["file:///Users/dev/wrk/proj-beta"]"#),
+        (c_tmp, c_alpha, r#"["file:///Users/dev/wrk/proj-tmp"]"#),
+        (c_other, c_tmp, r#"["file:///Users/dev/wrk/other-one"]"#),
+        (c_unknown, "", "[]"),
+    ] {
+        db.execute("INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '')", (id, parent, uri))
+            .expect("insert");
+    }
+    drop(db);
+
+    let src = ag_root.to_str().unwrap();
+    let run = |extra: &[&str]| -> (Option<i32>, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args(["--source", src, "--no-default-sources", "--no-cache", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("urollup runs");
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).expect("utf8 stdout"),
+            String::from_utf8(out.stderr).expect("utf8 stderr"),
+        )
+    };
+
+    // 1. `--project "proj-*"` matches proj-alpha (100) + proj-beta (200) + proj-tmp (400) = 700, NOT unknown.
+    let (code, stdout, err) = run(&["report", "--project", "proj-*", "--format", "json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(doc["totals"]["tokens"]["total"], 700);
+
+    // 2. `--exclude-project "other*"` excludes other-one (800) and keeps proj-* + unknown = 2300.
+    let (code, stdout, err) = run(&["report", "--exclude-project", "other*", "--format", "json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(doc["totals"]["tokens"]["total"], 2300);
+    assert_eq!(doc["query"]["exclude_projects"], serde_json::json!(["other*"]));
+
+    // 3. Combined `--project "proj-*" --exclude-project "*-tmp"` -> proj-alpha (100) + proj-beta (200) = 300.
+    let (code, stdout, err) =
+        run(&["report", "--project", "proj-*", "--exclude-project", "*-tmp", "--format", "json"]);
+    assert_eq!(code, Some(0), "{err}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(doc["totals"]["tokens"]["total"], 300);
+
+    // 4. `--project "proj-a*" --exclude-project "proj-tmp" --scope descendants` keeps
+    //    c_alpha (100) and grandchild c_other (800) = 900, excluding c_tmp (400).
+    let (code, stdout, err) = run(&[
+        "report",
+        "--project",
+        "proj-a*",
+        "--exclude-project",
+        "proj-tmp",
+        "--scope",
+        "descendants",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(doc["totals"]["tokens"]["total"], 900);
+
+    // 5. Human and Markdown headers render `Exclude projects`.
+    let (code, human, err) = run(&["report", "--exclude-project", "other*", "--format", "table"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(human.contains("Exclude projects other*"), "{human}");
+    let (code, md, err) = run(&["report", "--exclude-project", "other*", "--format", "markdown"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(md.contains("**Exclude projects:** `other*`"), "{md}");
+}
+
+#[test]
+fn sqlite_cache_and_since_pruning_match_uncached_across_all_agents() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // Claude: old session (Sept 1), resumed session on Sept 10 that replays Sept 1, and old unrelated session.
+    let claude_root = sandbox.path().join("claude/projects/-Users-dev-proj");
+    std::fs::create_dir_all(&claude_root).expect("claude dir");
+    let claude_old = claude_root.join("sess-old.jsonl");
+    std::fs::write(
+        &claude_old,
+        concat!(
+            r#"{"type":"assistant","uuid":"u-old-1","sessionId":"sess-old","requestId":"r-old-1","cwd":"/Users/dev/proj-old","timestamp":"2026-09-01T10:00:00Z","message":{"id":"m-old-1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write claude old");
+    std::fs::write(
+        claude_root.join("sess-orig.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-orig-1","sessionId":"sess-orig","requestId":"r-orig-1","cwd":"/Users/dev/proj-new","timestamp":"2026-09-01T12:00:00Z","message":{"id":"m-orig-1","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write claude orig");
+    std::fs::write(
+        claude_root.join("sess-resumed.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-orig-1","sessionId":"sess-orig","requestId":"r-orig-1","cwd":"/Users/dev/proj-new","timestamp":"2026-09-01T12:00:00Z","message":{"id":"m-orig-1","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u-res-2","sessionId":"sess-resumed","requestId":"r-res-2","cwd":"/Users/dev/proj-new","timestamp":"2026-09-10T12:00:00Z","message":{"id":"m-res-2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":30}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write claude resumed");
+
+    // Codex: old unrelated rollout (Sept 1), plus Sept 1 parent -> Sept 10 child spawn.
+    let codex_dir = sandbox.path().join("codex/sessions/2026/09/01");
+    std::fs::create_dir_all(&codex_dir).expect("codex dir");
+    let cx_old = "019f0000-0000-7000-8000-007000000001";
+    let cx_par = "019f0000-0000-7000-8000-007000000002";
+    let cx_ch = "019f0000-0000-7000-8000-007000000003";
+    std::fs::write(
+        codex_dir.join(format!("rollout-2026-09-01T10-00-00-{cx_old}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj-old"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj-old","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":80,"cached_input_tokens":0,"output_tokens":15,"reasoning_output_tokens":0,"total_tokens":95}},"last_token_usage":{{"input_tokens":80,"cached_input_tokens":0,"output_tokens":15,"reasoning_output_tokens":0,"total_tokens":95}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_old
+        ),
+    )
+    .expect("write codex old");
+    std::fs::write(
+        codex_dir.join(format!("rollout-2026-09-01T11-00-00-{cx_par}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T11:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj-new"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T11:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj-new","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T11:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":60,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":70}},"last_token_usage":{{"input_tokens":60,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":70}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_par
+        ),
+    )
+    .expect("write codex par");
+    std::fs::write(
+        codex_dir.join(format!("rollout-2026-09-10T11-00-00-{cx_ch}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-10T11:00:00Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj-new"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T11:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj-new","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T11:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":140,"cached_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":0,"total_tokens":165}},"last_token_usage":{{"input_tokens":140,"cached_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":0,"total_tokens":165}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_ch,
+            par = cx_par
+        ),
+    )
+    .expect("write codex child");
+
+    // Antigravity: old conversation (Sept 1) and recent conversation (Sept 10).
+    let ag_root = sandbox.path().join("antigravity");
+    for (id, ts, tok) in [
+        ("11111111-1111-4111-8111-00000000b001", "2026-09-01T10:00:00Z", 75),
+        ("11111111-1111-4111-8111-00000000b002", "2026-09-10T10:00:00Z", 125),
+    ] {
+        let dir = ag_root.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&dir).expect("ag dir");
+        std::fs::write(
+            dir.join("transcript.jsonl"),
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","step_index":0,"created_at":"{ts}","model":"gemini-4-neon-high","input_tokens":{tok},"cache_read_tokens":0,"output_tokens":10}}"#
+            ) + "\n",
+        )
+        .expect("write ag");
+    }
+
+    let claude_src = sandbox.path().join("claude");
+    let codex_src = sandbox.path().join("codex");
+    let run_with = |extra: &[&str], stats: bool| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+        cmd.args(extra)
+            .args([
+                "--source",
+                claude_src.to_str().unwrap(),
+                "--source",
+                codex_src.to_str().unwrap(),
+                "--source",
+                ag_root.to_str().unwrap(),
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir);
+        if stats {
+            cmd.env("UROLLUP_STATS", "1");
+        } else {
+            cmd.env_remove("UROLLUP_STATS");
+        }
+        cmd.output().expect("urollup runs")
+    };
+
+    // 1. Uncached baselines.
+    let uncached_all = run_with(&["report", "--all", "--no-cache"], false);
+    assert_eq!(uncached_all.status.code(), Some(0));
+    let uncached_since =
+        run_with(&["report", "--all", "--since", "2026-09-05", "--no-cache"], false);
+    assert_eq!(uncached_since.status.code(), Some(0));
+    let uncached_since_doc: serde_json::Value =
+        serde_json::from_slice(&uncached_since.stdout).expect("json");
+
+    // 2. Cold cached run populates SQLite cache.
+    let cold = run_with(&["report", "--all"], true);
+    assert_eq!(cold.status.code(), Some(0), "{}", String::from_utf8_lossy(&cold.stderr));
+    assert_eq!(cold.stdout, uncached_all.stdout, "cold cached == uncached");
+    let cold_err = String::from_utf8_lossy(&cold.stderr);
+    assert!(cold_err.contains("stats: cache hits=0 misses=8 pruned=0 degraded=0"), "{cold_err}");
+    assert!(cache_dir.join("discovery-v1.sqlite").is_file());
+
+    // 3. Warm cached `--all` hits all 8 files and matches byte-for-byte.
+    let warm = run_with(&["report", "--all"], true);
+    assert_eq!(warm.status.code(), Some(0));
+    assert_eq!(warm.stdout, uncached_all.stdout, "warm cached == uncached");
+    let warm_err = String::from_utf8_lossy(&warm.stderr);
+    assert!(warm_err.contains("stats: cache hits=8 misses=0 pruned=0 degraded=0"), "{warm_err}");
+
+    // 4. Warm cached `--since 2026-09-05` prunes the 3 unrelated old files (1 Claude + 1 Codex + 1 AG)
+    //    while keeping the Sept 1 -> Sept 10 resumed Claude & spawned Codex components!
+    let pruned = run_with(&["report", "--all", "--since", "2026-09-05"], true);
+    assert_eq!(pruned.status.code(), Some(0), "{}", String::from_utf8_lossy(&pruned.stderr));
+    let pruned_err = String::from_utf8_lossy(&pruned.stderr);
+    assert!(pruned_err.contains("pruned=3"), "expected 3 pruned old components: {pruned_err}");
+    let pruned_doc: serde_json::Value = serde_json::from_slice(&pruned.stdout).expect("json");
+    assert_eq!(pruned_doc["totals"], uncached_since_doc["totals"], "pruned totals == unpruned");
+    assert_eq!(pruned_doc["pricing"], uncached_since_doc["pricing"], "pruned pricing == unpruned");
+    assert_eq!(
+        pruned_doc["breakdowns"], uncached_since_doc["breakdowns"],
+        "pruned breakdowns == unpruned"
+    );
+    assert_eq!(pruned_doc["diagnostics"], serde_json::json!([]));
+
+    // 5. Appending a new Sept 11 record to `sess-old.jsonl` invalidates its cache entry immediately.
+    let mut existing = std::fs::read_to_string(&claude_old).expect("read old");
+    existing.push_str(
+        r#"{"type":"assistant","uuid":"u-old-2","sessionId":"sess-old","requestId":"r-old-2","cwd":"/Users/dev/proj-old","timestamp":"2026-09-11T10:00:00Z","message":{"id":"m-old-2","model":"claude-opus-5-5","usage":{"input_tokens":300,"output_tokens":50}}}"#,
+    );
+    existing.push('\n');
+    std::fs::write(&claude_old, existing).expect("append old");
+
+    let uncached_after =
+        run_with(&["report", "--all", "--since", "2026-09-05", "--no-cache"], false);
+    let cached_after = run_with(&["report", "--all", "--since", "2026-09-05"], true);
+    assert_eq!(cached_after.status.code(), Some(0));
+    let after_err = String::from_utf8_lossy(&cached_after.stderr);
+    assert!(after_err.contains("hits=7 misses=1"), "modified file must miss cache: {after_err}");
+    let uncached_after_doc: serde_json::Value =
+        serde_json::from_slice(&uncached_after.stdout).expect("json");
+    let cached_after_doc: serde_json::Value =
+        serde_json::from_slice(&cached_after.stdout).expect("json");
+    assert_eq!(cached_after_doc["totals"], uncached_after_doc["totals"]);
+
+    // 6. Corrupt cache degrades cleanly without failing, and `--rebuild-cache` recovers.
+    let db_file = cache_dir.join("discovery-v1.sqlite");
+    std::fs::write(&db_file, b"corrupted-not-sqlite").expect("corrupt db");
+    let degraded = run_with(&["report", "--all", "--since", "2026-09-05"], true);
+    assert_eq!(degraded.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&degraded.stderr).contains("degraded=1"),
+        "{}",
+        String::from_utf8_lossy(&degraded.stderr)
+    );
+    assert_eq!(degraded.stdout, uncached_after.stdout);
+
+    let rebuilt = run_with(&["report", "--all", "--rebuild-cache"], true);
+    assert_eq!(rebuilt.status.code(), Some(0));
+    let rebuilt_err = String::from_utf8_lossy(&rebuilt.stderr);
+    assert!(rebuilt_err.contains("hits=0 misses=8 pruned=0 degraded=0"), "{rebuilt_err}");
+}
+
+#[test]
+fn qualified_session_slash_agent_selector_works_in_cli_process() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let proj = sandbox.path().join("projects/-Users-dev-proj");
+    for (sess, tok) in [("sess-one", 111_u64), ("sess-two", 222_u64)] {
+        let sub = proj.join(sess).join("subagents");
+        std::fs::create_dir_all(&sub).expect("sub dir");
+        std::fs::write(
+            proj.join(format!("{sess}.jsonl")),
+            format!(
+                r#"{{"type":"assistant","uuid":"u-{sess}","sessionId":"{sess}","requestId":"r-{sess}","cwd":"/Users/dev/proj","timestamp":"2026-10-01T10:00:00Z","message":{{"id":"m-{sess}","model":"claude-opus-5-5","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+            ) + "\n",
+        )
+        .expect("main");
+        std::fs::write(
+            sub.join("agent-shared.jsonl"),
+            format!(
+                r#"{{"type":"assistant","isSidechain":true,"agentId":"shared","uuid":"u-sub-{sess}","sessionId":"{sess}","requestId":"r-sub-{sess}","cwd":"/Users/dev/proj","timestamp":"2026-10-01T10:01:00Z","message":{{"id":"m-sub-{sess}","model":"claude-opus-5-5","usage":{{"input_tokens":{tok},"output_tokens":0}}}}}}"#
+            ) + "\n",
+        )
+        .expect("sub");
+    }
+
+    let src = sandbox.path().to_str().unwrap();
+    // Bare `shared` is ambiguous -> usage error (exit 2).
+    let ambig = urollup(&[
+        "report",
+        "--session",
+        "shared",
+        "--source",
+        src,
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(ambig.status.code(), Some(2));
+
+    // Qualified `<session>/<agent>` selects each subagent uniquely!
+    for (selector, expected) in [("sess-one/shared", 111), ("sess-two/shared", 222)] {
+        let out = urollup(&[
+            "report",
+            "--session",
+            selector,
+            "--source",
+            src,
+            "--no-default-sources",
+            "--no-cache",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(doc["totals"]["tokens"]["total"], expected, "{selector}");
+    }
+}
+
+#[test]
+fn explicit_source_accepts_usage_free_legacy_dir_and_rejects_empty_dir() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+
+    // 1. Directory with 2025 usage-free legacy JSON files -> exits 0 with non-fatal warning.
+    let legacy_json = sandbox.path().join("legacy-json");
+    std::fs::create_dir_all(&legacy_json).expect("dir");
+    std::fs::write(legacy_json.join("rollout-2025.json"), r#"{"id":"legacy","items":[]}"#)
+        .expect("write");
+    let out = urollup(&[
+        "report",
+        "--source",
+        legacy_json.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(doc["totals"]["requests"]["owned"], 0);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("warning:"),
+        "expected non-fatal warning on stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Directory with message-only unrecognized JSONL -> exits 0 with non-fatal warning.
+    let legacy_jsonl = sandbox.path().join("legacy-jsonl");
+    std::fs::create_dir_all(&legacy_jsonl).expect("dir");
+    std::fs::write(
+        legacy_jsonl.join("messages.jsonl"),
+        "{\"role\":\"user\",\"content\":\"hello\"}\n",
+    )
+    .expect("write");
+    let out2 = urollup(&[
+        "report",
+        "--source",
+        legacy_jsonl.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(out2.status.code(), Some(0), "{}", String::from_utf8_lossy(&out2.stderr));
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("warning:"));
+
+    // 3. Truly empty directory still errors with exit 1.
+    let empty_dir = sandbox.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).expect("empty dir");
+    let err_out = urollup(&[
+        "report",
+        "--source",
+        empty_dir.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(err_out.status.code(), Some(1));
+    assert!(err_out.stdout.is_empty());
+
+    // 4. Directory containing only non-log files (e.g. `.txt`) still errors with exit 1.
+    let txt_dir = sandbox.path().join("only-txt");
+    std::fs::create_dir_all(&txt_dir).expect("txt dir");
+    std::fs::write(txt_dir.join("notes.txt"), "not a usage log\n").expect("write txt");
+    let txt_out = urollup(&[
+        "report",
+        "--source",
+        txt_dir.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(txt_out.status.code(), Some(1));
+    assert!(txt_out.stdout.is_empty());
+}
+
+#[test]
+fn single_claude_subagent_file_source_matches_project_root_subagent_selection() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let proj = sandbox.path().join("projects/-Users-dev-proj");
+    let sub_dir = proj.join("sess-alpha/subagents");
+    std::fs::create_dir_all(&sub_dir).expect("sub dir");
+    std::fs::write(
+        proj.join("sess-alpha.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-m","sessionId":"sess-alpha","requestId":"r-m","cwd":"/Users/dev/proj","timestamp":"2026-10-01T10:00:00Z","message":{"id":"m-m","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write main");
+    let sub_line = concat!(
+        r#"{"type":"assistant","isSidechain":true,"agentId":"xyz9","uuid":"u-s","sessionId":"sess-alpha","requestId":"r-s","cwd":"/Users/dev/proj","timestamp":"2026-10-01T10:01:00Z","message":{"id":"m-s","model":"claude-opus-5-5","usage":{"input_tokens":120,"output_tokens":30}}}"#,
+        "\n"
+    );
+    let sub_file = sub_dir.join("agent-xyz9.jsonl");
+    std::fs::write(&sub_file, sub_line).expect("write sub");
+
+    let via_root = urollup(&[
+        "sessions",
+        "--source",
+        sandbox.path().to_str().unwrap(),
+        "--session",
+        "sess-alpha/xyz9",
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+    ]);
+    assert_eq!(via_root.status.code(), Some(0), "{}", String::from_utf8_lossy(&via_root.stderr));
+    let root_doc: serde_json::Value = serde_json::from_slice(&via_root.stdout).expect("json");
+
+    let via_file = urollup(&[
+        "sessions",
+        "--source",
+        sub_file.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+    ]);
+    assert_eq!(via_file.status.code(), Some(0), "{}", String::from_utf8_lossy(&via_file.stderr));
+    let file_doc: serde_json::Value = serde_json::from_slice(&via_file.stdout).expect("json");
+
+    assert_eq!(root_doc["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(file_doc["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(file_doc["rows"][0]["thread"], root_doc["rows"][0]["thread"]);
+    assert_eq!(file_doc["rows"][0]["session"], serde_json::json!("sess-alpha/xyz9"));
+    assert_eq!(file_doc["rows"][0]["tokens"], root_doc["rows"][0]["tokens"]);
+}
+
+#[test]
+fn current_fast_path_matches_full_walk_across_claude_codex_and_antigravity() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // Claude: target session + subagent + unrelated session.
+    let claude_root = sandbox.path().join("claude/projects/-Users-dev-proj");
+    let claude_sub = claude_root.join("cl-curr/subagents");
+    std::fs::create_dir_all(&claude_sub).expect("claude sub");
+    std::fs::write(
+        claude_root.join("cl-curr.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-cl-1","sessionId":"cl-curr","requestId":"r-cl-1","cwd":"/Users/dev/proj","timestamp":"2026-10-05T10:00:00Z","message":{"id":"m-cl-1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .expect("cl main");
+    std::fs::write(
+        claude_sub.join("agent-sub1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","isSidechain":true,"agentId":"sub1","uuid":"u-cl-2","sessionId":"cl-curr","requestId":"r-cl-2","cwd":"/Users/dev/proj","timestamp":"2026-10-05T10:01:00Z","message":{"id":"m-cl-2","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .expect("cl sub");
+    std::fs::write(
+        claude_root.join("cl-other.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-cl-3","sessionId":"cl-other","requestId":"r-cl-3","cwd":"/Users/dev/proj","timestamp":"2026-10-05T10:02:00Z","message":{"id":"m-cl-3","model":"claude-opus-5-5","usage":{"input_tokens":999,"output_tokens":999}}}"#,
+            "\n"
+        ),
+    )
+    .expect("cl other");
+
+    // Codex: parent + spawned child + unrelated rollout.
+    let codex_home = sandbox.path().join("codex");
+    let codex_day = codex_home.join("sessions/2026/10/05");
+    std::fs::create_dir_all(&codex_day).expect("codex dir");
+    let cx_curr = "019f0000-0000-7000-8000-008000000001";
+    let cx_child = "019f0000-0000-7000-8000-008000000002";
+    let cx_other = "019f0000-0000-7000-8000-008000000003";
+    for (id, parent, tok) in
+        [(cx_curr, None, 200_u64), (cx_child, Some(cx_curr), 50), (cx_other, None, 999)]
+    {
+        let par_json = parent.map_or(String::new(), |p| format!(r#","parent_thread_id":"{p}""#));
+        std::fs::write(
+            codex_day.join(format!("rollout-2026-10-05T10-00-00-{id}.jsonl")),
+            format!(
+                concat!(
+                    r#"{{"timestamp":"2026-10-05T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"{par}}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":"2026-10-05T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":"2026-10-05T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{tok},"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":{tot}}},"last_token_usage":{{"input_tokens":{tok},"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":{tot}}}}}}}}}"#,
+                    "\n"
+                ),
+                id = id,
+                par = par_json,
+                tok = tok,
+                tot = tok + 10
+            ),
+        )
+        .expect("write codex");
+    }
+
+    // Antigravity: parent + child in conversation_summaries.db + unrelated.
+    let ag_home = sandbox.path().join("antigravity");
+    let ag_curr = "11111111-1111-4111-8111-00000000c001";
+    let ag_child = "11111111-1111-4111-8111-00000000c002";
+    let ag_other = "11111111-1111-4111-8111-00000000c003";
+    for (id, tok) in [(ag_curr, 300_u64), (ag_child, 70), (ag_other, 999)] {
+        let dir = ag_home.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&dir).expect("ag dir");
+        std::fs::write(
+            dir.join("transcript.jsonl"),
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-10-05T10:00:00Z","model":"gemini-4-neon-high","input_tokens":{tok},"cache_read_tokens":0,"output_tokens":10}}"#
+            ) + "\n",
+        )
+        .expect("write ag");
+    }
+    let db = rusqlite::Connection::open(ag_home.join("conversation_summaries.db")).expect("db");
+    db.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT
+        )",
+        [],
+    )
+    .expect("create table");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, '', '[\"file:///Users/dev/proj\"]', '')",
+        [ag_curr],
+    )
+    .expect("ins curr");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, '[\"file:///Users/dev/proj\"]', 'sub')",
+        (ag_child, ag_curr),
+    )
+    .expect("ins child");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, '', '[\"file:///Users/dev/proj\"]', '')",
+        [ag_other],
+    )
+    .expect("ins other");
+    drop(db);
+
+    let claude_config = sandbox.path().join("claude");
+    let run_env = |args: &[&str], env_var: Option<(&str, &str)>| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+        cmd.args(args)
+            .args(["--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_STATS", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .env("CLAUDE_CONFIG_DIR", &claude_config)
+            .env("CODEX_HOME", &codex_home)
+            .env("ANTIGRAVITY_APP_DATA_DIR", &ag_home)
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("PI_SESSION_ID")
+            .env_remove("PI_SESSION_FILE");
+        if let Some((k, v)) = env_var {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("urollup runs")
+    };
+
+    // Warm the cache first so Codex's cache-backed `--current` fast path activates.
+    let warm = run_env(&["report", "--all"], None);
+    assert_eq!(warm.status.code(), Some(0), "{}", String::from_utf8_lossy(&warm.stderr));
+
+    for (agent, env_key, id, expected_desc_total, expected_self_total) in [
+        ("claude", "CLAUDE_CODE_SESSION_ID", "cl-curr", 170_u64, 120_u64),
+        ("codex", "CODEX_THREAD_ID", cx_curr, 270, 210),
+        ("antigravity", "ANTIGRAVITY_CONVERSATION_ID", ag_curr, 390, 310),
+    ] {
+        // Descendants scope: `--current` matches `--session --no-cache` full walk!
+        let fast = run_env(&["report", "--current", "--scope", "descendants"], Some((env_key, id)));
+        assert_eq!(
+            fast.status.code(),
+            Some(0),
+            "{agent}: {}",
+            String::from_utf8_lossy(&fast.stderr)
+        );
+        let fast_err = String::from_utf8_lossy(&fast.stderr);
+        if agent == "codex" {
+            // Codex `--scope descendants` does a full Codex-only walk (skipping Claude &
+            // Antigravity completely) so newly spawned subagents/forks are never missed.
+            assert!(
+                fast_err.contains("agent=claude sources=0")
+                    && fast_err.contains("agent=antigravity sources=0"),
+                "codex --current must still skip other agents: {fast_err}"
+            );
+        } else {
+            assert!(
+                fast_err.contains(&format!("stats: discovery_fast_path={agent}")),
+                "expected fast path for {agent}: {fast_err}"
+            );
+        }
+        let full =
+            run_env(&["report", "--session", id, "--scope", "descendants", "--no-cache"], None);
+        assert_eq!(full.status.code(), Some(0));
+        let fast_doc: serde_json::Value = serde_json::from_slice(&fast.stdout).expect("json");
+        let full_doc: serde_json::Value = serde_json::from_slice(&full.stdout).expect("json");
+        assert_eq!(fast_doc["totals"]["tokens"]["total"], expected_desc_total, "{agent} desc");
+        assert_eq!(fast_doc["totals"], full_doc["totals"], "{agent} fast == full");
+        assert_eq!(fast_doc["pricing"], full_doc["pricing"], "{agent} pricing fast == full");
+
+        // Self scope: Claude and Antigravity activate their direct-probe fast paths, while
+        // Codex runs a Codex-only walk (skipping Claude & Antigravity) so incoming
+        // child/fork rollouts and `payload.session_id` rollouts are never omitted.
+        let fast_self = run_env(&["report", "--current", "--scope", "self"], Some((env_key, id)));
+        assert_eq!(fast_self.status.code(), Some(0));
+        let self_err = String::from_utf8_lossy(&fast_self.stderr);
+        if agent == "codex" {
+            assert!(
+                self_err.contains("agent=claude sources=0")
+                    && self_err.contains("agent=antigravity sources=0"),
+                "codex --current --scope self must skip other agents: {self_err}"
+            );
+        } else {
+            assert!(
+                self_err.contains(&format!("stats: discovery_fast_path={agent}")),
+                "expected --scope self fast path for {agent}: {self_err}"
+            );
+        }
+        let self_doc: serde_json::Value = serde_json::from_slice(&fast_self.stdout).expect("json");
+        assert_eq!(self_doc["totals"]["tokens"]["total"], expected_self_total, "{agent} self");
+    }
+
+    // Newly spawned Codex subagent (created AFTER cache warming) must NEVER be missed by
+    // `--current --scope descendants`, and a newly added Codex twin/duplicate for `cx_curr`
+    // must NEVER be missed by `--current --scope self`.
+    let cx_new_sub = "019f0000-0000-7000-8000-008000000009";
+    std::fs::write(
+        codex_day.join(format!("rollout-2026-10-05T10-05-00-{cx_new_sub}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-10-05T10:05:00Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:05:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:05:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":45,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":50}},"last_token_usage":{{"input_tokens":45,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":50}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_new_sub,
+            par = cx_curr,
+        ),
+    )
+    .expect("write newly spawned codex subagent");
+
+    let desc_after_spawn = run_env(
+        &["report", "--current", "--scope", "descendants"],
+        Some(("CODEX_THREAD_ID", cx_curr)),
+    );
+    assert_eq!(desc_after_spawn.status.code(), Some(0));
+    let desc_doc: serde_json::Value =
+        serde_json::from_slice(&desc_after_spawn.stdout).expect("json");
+    assert_eq!(
+        desc_doc["totals"]["tokens"]["total"], 320,
+        "newly spawned Codex subagent (+50) must be included in --current --scope descendants"
+    );
+
+    // Add a duplicate rollout in `archived_sessions/` for `cx_curr` after cache warming;
+    // `--current --scope self` must still discover it and match `--session --no-cache`.
+    let archived = codex_home.join("archived_sessions");
+    std::fs::create_dir_all(&archived).expect("archived dir");
+    std::fs::copy(
+        codex_day.join(format!("rollout-2026-10-05T10-00-00-{cx_curr}.jsonl")),
+        archived.join(format!("rollout-2026-10-05T10-00-00-{cx_curr}.jsonl")),
+    )
+    .expect("copy archived twin");
+    let self_with_dup =
+        run_env(&["report", "--current", "--scope", "self"], Some(("CODEX_THREAD_ID", cx_curr)));
+    let full_self_with_dup =
+        run_env(&["report", "--session", cx_curr, "--scope", "self", "--no-cache"], None);
+    assert_eq!(self_with_dup.status.code(), Some(0));
+    let self_dup_doc: serde_json::Value =
+        serde_json::from_slice(&self_with_dup.stdout).expect("json");
+    let full_dup_doc: serde_json::Value =
+        serde_json::from_slice(&full_self_with_dup.stdout).expect("json");
+    assert_eq!(self_dup_doc["totals"], full_dup_doc["totals"]);
+    assert_eq!(self_dup_doc["diagnostics"], full_dup_doc["diagnostics"]);
+}
+
+#[test]
+fn partial_runs_and_header_peeks_do_not_poison_cache_entries() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // Codex parent + child where child has a `FormatDrift` (future cli_version) so complete
+    // cache row sets `may_have_external_copies = 1`, plus an orphan subdir missing parent.
+    let codex_home = sandbox.path().join("codex");
+    let day = codex_home.join("sessions/2026/09/01");
+    std::fs::create_dir_all(&day).expect("day dir");
+    let cx_par = "019f0000-0000-7000-8000-009000000001";
+    let cx_child = "019f0000-0000-7000-8000-009000000002";
+    let child_path = day.join(format!("rollout-2026-09-01T10-05-00-{cx_child}.jsonl"));
+    std::fs::write(
+        day.join(format!("rollout-2026-09-01T10-00-00-{cx_par}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj-a"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj-a","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}},"last_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_par
+        ),
+    )
+    .expect("write parent");
+    std::fs::write(
+        &child_path,
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:05:00Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj-a","cli_version":"99.0.0"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:05:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj-a","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:05:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":40,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":50}},"last_token_usage":{{"input_tokens":40,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":50}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_child,
+            par = cx_par
+        ),
+    )
+    .expect("write child");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args(["--no-default-sources", "--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // 1. Run a single-file partial `--source` on the child alone (orphaned) FIRST:
+    //    must NOT populate a poisoned row that hides parent linkage or safety flags.
+    let single = run(&["report", "--all", "--source", child_path.to_str().unwrap()]);
+    assert_eq!(single.status.code(), Some(0));
+
+    // 2. Full run populates complete cache rows (with `may_have_external_copies = 1` on child
+    //    because of `FormatDrift`).
+    let full = run(&["report", "--all", "--source", codex_home.to_str().unwrap()]);
+    assert_eq!(full.status.code(), Some(0));
+
+    // 3. A `--project other` run triggers Codex header peeks on `child_path` (which is marked
+    //    `may_have_external_copies = 1` so `narrow_codex_by_project_with_cache` re-peeks it and
+    //    emits a `header_upsert`). `put_if_absent_batch` must NOT clobber the complete row!
+    let proj_other =
+        run(&["report", "--project", "other", "--source", codex_home.to_str().unwrap()]);
+    assert_eq!(proj_other.status.code(), Some(0));
+
+    // 4. Subsequent `--all --since 2026-09-10` with cache MUST still match `--no-cache`
+    //    (including the `FormatDrift` diagnostic from the older child file!).
+    let cached_since = run(&[
+        "report",
+        "--all",
+        "--since",
+        "2026-09-10",
+        "--source",
+        codex_home.to_str().unwrap(),
+    ]);
+    let uncached_since = run(&[
+        "report",
+        "--all",
+        "--since",
+        "2026-09-10",
+        "--no-cache",
+        "--source",
+        codex_home.to_str().unwrap(),
+    ]);
+    assert_eq!(cached_since.status.code(), Some(0));
+    assert_eq!(uncached_since.status.code(), Some(0));
+    let cached_doc: serde_json::Value =
+        serde_json::from_slice(&cached_since.stdout).expect("cached json");
+    let uncached_doc: serde_json::Value =
+        serde_json::from_slice(&uncached_since.stdout).expect("uncached json");
+    assert_eq!(cached_doc["diagnostics"], uncached_doc["diagnostics"]);
+    assert_eq!(cached_doc["coverage"], uncached_doc["coverage"]);
+    assert_eq!(cached_doc["totals"], uncached_doc["totals"]);
+    assert!(
+        !cached_doc["diagnostics"].as_array().unwrap().is_empty(),
+        "FormatDrift diagnostic must survive warm cache + header peek + --since"
+    );
+}
+
+#[test]
+fn since_pruning_is_sound_for_backdated_antigravity_and_late_claude_foreign_session() {
+    use std::fmt::Write as _;
+
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // 1. Backdated Antigravity file: file mtime is in 2020, while `created_at` is 2026-09-10.
+    let ag_root = sandbox.path().join("antigravity");
+    let ag_id = "11111111-1111-4111-8111-00000000d001";
+    let ag_dir = ag_root.join("brain").join(ag_id).join(".system_generated/logs");
+    std::fs::create_dir_all(&ag_dir).expect("ag dir");
+    let ag_file = ag_dir.join("transcript.jsonl");
+    std::fs::write(
+        &ag_file,
+        concat!(
+            r#"{"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-09-10T10:00:00Z","model":"gemini-4-neon-high","input_tokens":123,"cache_read_tokens":0,"output_tokens":7}"#,
+            "\n"
+        ),
+    )
+    .expect("write ag");
+    let old_mtime =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+    std::fs::File::options()
+        .write(true)
+        .open(&ag_file)
+        .expect("open ag")
+        .set_modified(old_mtime)
+        .expect("backdate mtime");
+
+    // 2. Claude: old original session (Sept 1), plus an uncached resumed session whose foreign
+    //    `sessionId` only appears past line 32 (line 36).
+    let claude_root = sandbox.path().join("claude");
+    let claude_proj = claude_root.join("projects/-Users-dev-proj");
+    std::fs::create_dir_all(&claude_proj).expect("claude dir");
+    std::fs::write(
+        claude_proj.join("sess-orig.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-orig-late","sessionId":"sess-orig","requestId":"r-orig-late","cwd":"/Users/dev/proj","timestamp":"2026-09-01T10:00:00Z","message":{"id":"m-orig-late","model":"claude-opus-5-5","usage":{"input_tokens":80,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write orig");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args([
+                "--source",
+                ag_root.to_str().unwrap(),
+                "--source",
+                claude_root.to_str().unwrap(),
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // Warm cache with only `ag_file` and `sess-orig.jsonl` present.
+    let warm = run(&["report", "--all"]);
+    assert_eq!(warm.status.code(), Some(0));
+
+    // Now add a brand-new (uncached!) Claude resumed file with 35 filler lines before a
+    // replayed record referencing `sess-orig` at line 36 (past the 32-line peek window!).
+    let mut resumed_body = String::new();
+    for i in 0..35 {
+        let _ = writeln!(
+            resumed_body,
+            r#"{{"type":"user","sessionId":"sess-late-resume","timestamp":"2026-09-10T10:00:{i:02}Z","message":{{"role":"user","content":"pad-{i}"}}}}"#
+        );
+    }
+    // Replayed Sept 1 record referencing `sess-orig` (should be excluded as copy, NOT double-counted,
+    // and NOT emit `copy-without-original` because `sess-orig.jsonl` must NOT be pruned!).
+    resumed_body.push_str(
+        r#"{"type":"assistant","uuid":"u-orig-late","sessionId":"sess-orig","requestId":"r-orig-late","cwd":"/Users/dev/proj","timestamp":"2026-09-10T10:01:00Z","message":{"id":"m-orig-late","model":"claude-opus-5-5","usage":{"input_tokens":80,"output_tokens":20}}}"#,
+    );
+    resumed_body.push('\n');
+    resumed_body.push_str(
+        r#"{"type":"assistant","uuid":"u-own-late","sessionId":"sess-late-resume","requestId":"r-own-late","cwd":"/Users/dev/proj","timestamp":"2026-09-10T10:02:00Z","message":{"id":"m-own-late","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":10}}}"#,
+    );
+    resumed_body.push('\n');
+    std::fs::write(claude_proj.join("sess-late-resume.jsonl"), resumed_body)
+        .expect("write late resumed");
+
+    let uncached = run(&["report", "--all", "--since", "2026-09-05", "--no-cache"]);
+    let cached = run(&["report", "--all", "--since", "2026-09-05"]);
+    assert_eq!(uncached.status.code(), Some(0));
+    assert_eq!(cached.status.code(), Some(0));
+
+    let uncached_doc: serde_json::Value =
+        serde_json::from_slice(&uncached.stdout).expect("uncached json");
+    let cached_doc: serde_json::Value =
+        serde_json::from_slice(&cached.stdout).expect("cached json");
+
+    // Backdated Antigravity (130) + Claude own request (210) = 340 tokens under BOTH modes!
+    assert_eq!(uncached_doc["totals"]["tokens"]["total"], 340);
+    assert_eq!(cached_doc["totals"], uncached_doc["totals"]);
+    assert_eq!(cached_doc["coverage"], uncached_doc["coverage"]);
+    assert_eq!(cached_doc["diagnostics"], uncached_doc["diagnostics"]);
+}
+
+#[test]
+fn since_pruning_preserves_older_limit_observations_coverage_gaps_and_format_drift() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+    let codex_home = sandbox.path().join("codex");
+    let day = codex_home.join("sessions/2026/09/01");
+    std::fs::create_dir_all(&day).expect("codex dir");
+
+    // Older file 1 (Sept 1): carries a `rate_limits` ProviderLimitObservation.
+    let cx_limit = "019f0000-0000-7000-8000-00a000000001";
+    std::fs::write(
+        day.join(format!("rollout-2026-09-01T09-00-00-{cx_limit}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T09:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T09:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T09:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}},"last_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}}}},"rate_limits":{{"limit_id":"codex","primary":{{"used_percent":42.0,"window_minutes":300,"resets_at":1788264000}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_limit
+        ),
+    )
+    .expect("write limit file");
+
+    // Older file 2 (Sept 1): carries a `CoverageGap` (inclusive input underflow: input < cached).
+    let cx_gap = "019f0000-0000-7000-8000-00a000000002";
+    std::fs::write(
+        day.join(format!("rollout-2026-09-01T10-00-00-{cx_gap}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":10,"cached_input_tokens":50,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":15}},"last_token_usage":{{"input_tokens":10,"cached_input_tokens":50,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":15}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_gap
+        ),
+    )
+    .expect("write gap file");
+
+    // Older file 3 (Sept 1): carries a `FormatDrift` diagnostic (future `cli_version`).
+    let cx_drift = "019f0000-0000-7000-8000-00a000000003";
+    std::fs::write(
+        day.join(format!("rollout-2026-09-01T11-00-00-{cx_drift}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T11:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj","cli_version":"99.0.0"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T11-00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T11-00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":25}},"last_token_usage":{{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":25}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_drift
+        ),
+    )
+    .expect("write drift file");
+
+    // Recent file (Sept 10): clean session inside `--since`.
+    let cx_recent = "019f0000-0000-7000-8000-00a000000004";
+    std::fs::write(
+        day.join(format!("rollout-2026-09-10T10-00-00-{cx_recent}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-10T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":0,"total_tokens":125}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":0,"total_tokens":125}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_recent
+        ),
+    )
+    .expect("write recent file");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args([
+                "--source",
+                codex_home.to_str().unwrap(),
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // Warm the cache first.
+    let warm = run(&["report", "--all"]);
+    assert_eq!(warm.status.code(), Some(0));
+
+    // Compare warm cached `--all --since 2026-09-05` vs `--no-cache`.
+    let uncached = run(&["report", "--all", "--since", "2026-09-05", "--no-cache"]);
+    let cached = run(&["report", "--all", "--since", "2026-09-05"]);
+    assert_eq!(uncached.status.code(), Some(0));
+    assert_eq!(cached.status.code(), Some(0));
+
+    let uncached_doc: serde_json::Value =
+        serde_json::from_slice(&uncached.stdout).expect("uncached json");
+    let cached_doc: serde_json::Value =
+        serde_json::from_slice(&cached.stdout).expect("cached json");
+
+    assert_eq!(cached_doc["totals"], uncached_doc["totals"]);
+    assert_eq!(cached_doc["coverage"], uncached_doc["coverage"]);
+    assert_eq!(cached_doc["diagnostics"], uncached_doc["diagnostics"]);
+    assert!(
+        cached_doc["coverage"]["limit_observations"].as_u64().unwrap_or(0) >= 1,
+        "older limit observation must remain counted: {}",
+        cached_doc["coverage"]
+    );
+    assert!(
+        !cached_doc["coverage"]["gaps"].as_array().unwrap().is_empty(),
+        "older coverage gap must remain reported: {}",
+        cached_doc["coverage"]
+    );
+    assert!(
+        cached_doc["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "format-drift"),
+        "older format-drift diagnostic must remain reported: {}",
+        cached_doc["diagnostics"]
+    );
+}
+
+#[test]
+fn codex_since_pruning_and_current_handle_unsafe_cached_links_and_multiline_headers() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+    let codex_home = sandbox.path().join("codex");
+    let day = codex_home.join("sessions/2026/09/01");
+    std::fs::create_dir_all(&day).expect("codex dir");
+
+    let parent_id = "019f0000-0000-7000-8000-00b100000001";
+    let child_id = "019f0000-0000-7000-8000-00b100000002";
+    let multiline_child_id = "019f0000-0000-7000-8000-00b100000003";
+
+    let parent_path = day.join(format!("rollout-2026-09-01T10-00-00-{parent_id}.jsonl"));
+    let parent_backup = sandbox.path().join("parent-backup.jsonl");
+    let child_path = day.join(format!("rollout-2026-09-10T10-00-00-{child_id}.jsonl"));
+    let multiline_child_path =
+        day.join(format!("rollout-2026-09-10T11-00-00-{multiline_child_id}.jsonl"));
+
+    std::fs::write(
+        &parent_path,
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}}}}}}}}"#,
+                "\n"
+            ),
+            id = parent_id
+        ),
+    )
+    .expect("write parent");
+
+    let empty_claude = sandbox.path().join("empty-claude/projects");
+    let empty_ag = sandbox.path().join("empty-ag/brain");
+    std::fs::create_dir_all(&empty_claude).expect("empty claude dir");
+    std::fs::create_dir_all(&empty_ag).expect("empty ag dir");
+
+    let run = |args: &[&str], env_var: Option<(&str, &str)>| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+        cmd.args(args)
+            .args(["--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .env("CODEX_HOME", &codex_home)
+            .env("CLAUDE_CONFIG_DIR", sandbox.path().join("empty-claude"))
+            .env("ANTIGRAVITY_APP_DATA_DIR", sandbox.path().join("empty-ag"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("PI_SESSION_ID")
+            .env_remove("PI_SESSION_FILE");
+        if let Some((k, v)) = env_var {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("urollup runs")
+    };
+
+    // Part 1 (B1.1): Warm cache with `parent` alone (clean, last_ts_ns < since).
+    assert_eq!(run(&["report", "--all"], None).status.code(), Some(0));
+
+    // Move `parent` aside, add `child`, and warm cache so `child` is cached with
+    // `may_have_external_copies = true` (from `ThreadOrphan`) and `linked_threads = []`.
+    std::fs::rename(&parent_path, &parent_backup).expect("move parent away");
+    std::fs::write(
+        &child_path,
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-10T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}},"last_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":60}}}}}}}}"#,
+                "\n"
+            ),
+            id = child_id,
+            par = parent_id
+        ),
+    )
+    .expect("write child");
+    assert_eq!(run(&["report", "--all"], None).status.code(), Some(0));
+
+    // Restore `parent` (preserving its inode/mtime so it STILL hits its clean cache row,
+    // while `child` hits its unsafe cache row with `linked_threads = []`).
+    std::fs::rename(&parent_backup, &parent_path).expect("restore parent");
+
+    let cached_since = run(&["report", "--all", "--since", "2026-09-05"], None);
+    let uncached_since = run(&["report", "--all", "--since", "2026-09-05", "--no-cache"], None);
+    assert_eq!(cached_since.status.code(), Some(0));
+    assert_eq!(uncached_since.status.code(), Some(0));
+    let cached_doc: serde_json::Value =
+        serde_json::from_slice(&cached_since.stdout).expect("cached json");
+    let uncached_doc: serde_json::Value =
+        serde_json::from_slice(&uncached_since.stdout).expect("uncached json");
+    assert_eq!(cached_doc["diagnostics"], serde_json::json!([]), "no spurious thread-orphan");
+    assert_eq!(cached_doc["diagnostics"], uncached_doc["diagnostics"]);
+    assert_eq!(cached_doc["coverage"], uncached_doc["coverage"]);
+    assert_eq!(cached_doc["totals"], uncached_doc["totals"]);
+
+    // Part 2 (B1.2): Add a brand-new uncached child with a leading `turn_context` on line 1
+    // and foreign parent `session_meta` on line 2 before its own `session_meta` on line 3.
+    std::fs::write(
+        &multiline_child_path,
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-10T11:00:00Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{par}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T11:00:01Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-10T11:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":30,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":35}},"last_token_usage":{{"input_tokens":30,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":35}}}}}}}}"#,
+                "\n"
+            ),
+            id = multiline_child_id,
+            par = parent_id
+        ),
+    )
+    .expect("write multiline child");
+
+    // Remove `child_path` so only `parent` (clean cached) + `multiline_child` (uncached) exist.
+    std::fs::remove_file(&child_path).expect("remove first child");
+
+    let cached_ml = run(&["report", "--all", "--since", "2026-09-05"], None);
+    let uncached_ml = run(&["report", "--all", "--since", "2026-09-05", "--no-cache"], None);
+    assert_eq!(cached_ml.status.code(), Some(0));
+    assert_eq!(uncached_ml.status.code(), Some(0));
+    let cached_ml_doc: serde_json::Value =
+        serde_json::from_slice(&cached_ml.stdout).expect("cached ml json");
+    let uncached_ml_doc: serde_json::Value =
+        serde_json::from_slice(&uncached_ml.stdout).expect("uncached ml json");
+    assert_eq!(cached_ml_doc["diagnostics"], uncached_ml_doc["diagnostics"]);
+    assert_eq!(cached_ml_doc["coverage"], uncached_ml_doc["coverage"]);
+    assert_eq!(cached_ml_doc["totals"], uncached_ml_doc["totals"]);
+    assert!(
+        !cached_ml_doc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "thread-orphan"),
+        "multiline child must not emit thread-orphan under --since: {}",
+        cached_ml_doc["diagnostics"]
+    );
+
+    // Also verify `--current --scope self` inside `multiline_child` matches `--session --no-cache`.
+    let current_ml = run(
+        &["report", "--current", "--scope", "self"],
+        Some(("CODEX_THREAD_ID", multiline_child_id)),
+    );
+    let session_ml =
+        run(&["report", "--session", multiline_child_id, "--scope", "self", "--no-cache"], None);
+    assert_eq!(current_ml.status.code(), Some(0));
+    assert_eq!(session_ml.status.code(), Some(0));
+    let current_ml_doc: serde_json::Value =
+        serde_json::from_slice(&current_ml.stdout).expect("current ml json");
+    let session_ml_doc: serde_json::Value =
+        serde_json::from_slice(&session_ml.stdout).expect("session ml json");
+    assert_eq!(current_ml_doc["totals"], session_ml_doc["totals"]);
+    assert_eq!(current_ml_doc["coverage"], session_ml_doc["coverage"]);
+    assert_eq!(current_ml_doc["diagnostics"], session_ml_doc["diagnostics"]);
+}
+
+#[test]
+fn antigravity_current_fast_path_in_child_conversation_includes_parent_without_thread_orphan() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let ag_home = sandbox.path().join("antigravity");
+    let gp = "11111111-1111-4111-8111-00000000b201";
+    let par = "11111111-1111-4111-8111-00000000b202";
+    let child = "11111111-1111-4111-8111-00000000b203";
+    let grand = "11111111-1111-4111-8111-00000000b204";
+    let other = "11111111-1111-4111-8111-00000000b205";
+
+    for (id, tok) in [(gp, 100_u64), (par, 200), (child, 300), (grand, 40), (other, 999)] {
+        let dir = ag_home.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&dir).expect("ag dir");
+        std::fs::write(
+            dir.join("transcript.jsonl"),
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-10-05T10:00:00Z","model":"gemini-4-neon-high","input_tokens":{tok},"cache_read_tokens":0,"output_tokens":10}}"#
+            ) + "\n",
+        )
+        .expect("write ag");
+    }
+    let db = rusqlite::Connection::open(ag_home.join("conversation_summaries.db")).expect("db");
+    db.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT
+        )",
+        [],
+    )
+    .expect("create table");
+    for (cid, parent) in [(gp, ""), (par, gp), (child, par), (grand, child), (other, "")] {
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, '[\"file:///Users/dev/proj\"]', '')",
+            (cid, parent),
+        )
+        .expect("insert summary");
+    }
+    drop(db);
+
+    std::fs::create_dir_all(sandbox.path().join("empty-claude/projects"))
+        .expect("empty claude dir");
+    std::fs::create_dir_all(sandbox.path().join("empty-codex/sessions")).expect("empty codex dir");
+
+    let run = |args: &[&str], current: Option<&str>| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+        cmd.args(args)
+            .args(["--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_STATS", "1")
+            .env("ANTIGRAVITY_APP_DATA_DIR", &ag_home)
+            .env("CLAUDE_CONFIG_DIR", sandbox.path().join("empty-claude"))
+            .env("CODEX_HOME", sandbox.path().join("empty-codex"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("PI_SESSION_ID")
+            .env_remove("PI_SESSION_FILE");
+        if let Some(cid) = current {
+            cmd.env("ANTIGRAVITY_CONVERSATION_ID", cid);
+        }
+        cmd.output().expect("urollup runs")
+    };
+
+    for (scope, expected_total) in [("self", 310_u64), ("descendants", 360_u64)] {
+        let fast = run(&["report", "--current", "--scope", scope], Some(child));
+        let full = run(&["report", "--session", child, "--scope", scope, "--no-cache"], None);
+        assert_eq!(fast.status.code(), Some(0), "{}", String::from_utf8_lossy(&fast.stderr));
+        assert_eq!(full.status.code(), Some(0));
+        let fast_err = String::from_utf8_lossy(&fast.stderr);
+        assert!(
+            fast_err.contains("stats: discovery_fast_path=antigravity"),
+            "expected antigravity fast path for --scope {scope}: {fast_err}"
+        );
+        let fast_doc: serde_json::Value = serde_json::from_slice(&fast.stdout).expect("fast json");
+        let full_doc: serde_json::Value = serde_json::from_slice(&full.stdout).expect("full json");
+        assert_eq!(fast_doc["totals"]["tokens"]["total"], expected_total);
+        assert_eq!(fast_doc["diagnostics"], serde_json::json!([]), "no spurious thread-orphan");
+        assert_eq!(fast_doc["diagnostics"], full_doc["diagnostics"]);
+        assert_eq!(fast_doc["coverage"], full_doc["coverage"]);
+        assert_eq!(fast_doc["totals"], full_doc["totals"]);
+    }
+}
+
+#[test]
+fn project_filter_with_since_preserves_source_is_active_coverage_and_diagnostics() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // Claude: clean old `proj-a` session (Sept 1), no `proj-a` session >= Sept 5, plus an
+    // old `proj-b` file carrying a malformed line (`malformed-line` + `CoverageGap` + partial
+    // coverage). Under `--project proj-a --since 2026-09-05`, `selected` contains `S_old`, so
+    // `source_is_active(claude)` is `true` and agent-level coverage/diagnostics must survive!
+    let claude_root = sandbox.path().join("claude");
+    let claude_a = claude_root.join("projects/-Users-dev-proj-a");
+    let claude_b = claude_root.join("projects/-Users-dev-proj-b");
+    std::fs::create_dir_all(&claude_a).expect("claude a");
+    std::fs::create_dir_all(&claude_b).expect("claude b");
+    std::fs::write(
+        claude_a.join("sess-a-old.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-a-1","sessionId":"sess-a-old","requestId":"r-a-1","cwd":"/Users/dev/proj-a","timestamp":"2026-09-01T10:00:00Z","message":{"id":"m-a-1","model":"claude-opus-5-5","usage":{"input_tokens":80,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write claude a");
+    std::fs::write(
+        claude_b.join("sess-b-copy.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-b-1","sessionId":"sess-b-copy","requestId":"r-b-1","cwd":"/Users/dev/proj-b","timestamp":"2026-09-01T10:00:00Z","message":{"id":"m-b-1","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u-b-1","sessionId":"sess-b-copy","requestId":"r-b-1","cwd":"/Users/dev/proj-b","timestamp":"2026-09-01T10:00:05Z","message":{"id":"m-b-1","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write claude b");
+
+    // Codex: clean old `proj-a` rollout (Sept 1), plus a damaged `.jsonl.gz` rollout (0
+    // indexed threads, emitting subject-less `source-incomplete` and thread-less
+    // `unreadable-source` gap, flipping `coverage.complete` to `false`).
+    let codex_home = sandbox.path().join("codex");
+    let codex_day = codex_home.join("sessions/2026/09/01");
+    std::fs::create_dir_all(&codex_day).expect("codex dir");
+    let cx_a = "019f0000-0000-7000-8000-00b300000001";
+    let cx_bad = "019f0000-0000-7000-8000-00b300000002";
+    std::fs::write(
+        codex_day.join(format!("rollout-2026-09-01T10-00-00-{cx_a}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj-a"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj-a","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":70,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":80}},"last_token_usage":{{"input_tokens":70,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":80}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_a
+        ),
+    )
+    .expect("write codex a");
+    std::fs::write(
+        codex_day.join(format!("rollout-2026-09-01T10-05-00-{cx_bad}.jsonl.gz")),
+        b"corrupt-gzip-payload",
+    )
+    .expect("write corrupt codex gz");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args([
+                "--source",
+                claude_root.to_str().unwrap(),
+                "--source",
+                codex_home.to_str().unwrap(),
+                "--no-default-sources",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // Warm the cache.
+    assert_eq!(run(&["report", "--all"]).status.code(), Some(0));
+
+    // Compare warm cached vs `--no-cache` on both `report` and `sessions`.
+    for cmd in ["report", "sessions"] {
+        let cached = run(&[cmd, "--project", "proj-a", "--since", "2026-09-05"]);
+        let uncached = run(&[cmd, "--project", "proj-a", "--since", "2026-09-05", "--no-cache"]);
+        assert_eq!(cached.status.code(), Some(0));
+        assert_eq!(uncached.status.code(), Some(0));
+        let cached_doc: serde_json::Value =
+            serde_json::from_slice(&cached.stdout).expect("cached json");
+        let uncached_doc: serde_json::Value =
+            serde_json::from_slice(&uncached.stdout).expect("uncached json");
+        assert_eq!(cached_doc["coverage"], uncached_doc["coverage"], "{cmd} coverage");
+        assert_eq!(cached_doc["diagnostics"], uncached_doc["diagnostics"], "{cmd} diagnostics");
+        assert_eq!(cached_doc["totals"], uncached_doc["totals"], "{cmd} totals");
+        if cmd == "sessions" {
+            assert_eq!(cached_doc["rows"], serde_json::json!([]));
+            assert_eq!(cached_doc["rows"], uncached_doc["rows"]);
+        }
+        assert_eq!(
+            cached_doc["coverage"]["complete"],
+            serde_json::json!(false),
+            "{cmd} must stay partial because of unreadable Codex source: {}",
+            cached_doc["coverage"]
+        );
+        assert!(
+            cached_doc["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "source-incomplete"),
+            "{cmd} must keep subject-less source-incomplete diagnostic: {}",
+            cached_doc["diagnostics"]
+        );
+    }
+}
+
+#[test]
+fn current_scope_self_matches_full_walk_for_codex_child_limits_and_claude_sibling_subagents() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // Part 1 (B4a): Codex parent + child with `rate_limits` + unrelated rollout linked only
+    // via `payload.session_id` (filename stem differs from `cx_par`).
+    let codex_home = sandbox.path().join("codex");
+    let codex_day = codex_home.join("sessions/2026/10/05");
+    std::fs::create_dir_all(&codex_day).expect("codex dir");
+    let cx_par = "019f0000-0000-7000-8000-00b400000001";
+    let cx_child = "019f0000-0000-7000-8000-00b400000002";
+    let cx_alias = "019f0000-0000-7000-8000-00b400000003";
+    std::fs::write(
+        codex_day.join(format!("rollout-2026-10-05T10-00-00-{cx_par}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-10-05T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_par
+        ),
+    )
+    .expect("write cx_par");
+    std::fs::write(
+        codex_day.join(format!("rollout-2026-10-05T10-01-00-{cx_child}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-10-05T10:01:00Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:01:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:01:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":40,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":50}},"last_token_usage":{{"input_tokens":40,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":50}}}},"rate_limits":{{"limit_id":"codex","primary":{{"used_percent":30.0,"window_minutes":300,"resets_at":1791200000}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_child,
+            par = cx_par
+        ),
+    )
+    .expect("write cx_child");
+    std::fs::write(
+        codex_day.join(format!("rollout-2026-10-05T10-02-00-{cx_alias}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-10-05T10:02:00Z","type":"session_meta","payload":{{"id":"{id}","session_id":"{par}","cwd":"/Users/dev/proj","cli_version":"99.0.0"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:02:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:02:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":25}},"last_token_usage":{{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":25}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_alias,
+            par = cx_par
+        ),
+    )
+    .expect("write cx_alias");
+
+    // Part 2 (B4b): Claude session with a nested `progress` copy whose original subagent
+    // transcript was copied under a sibling session's `other/subagents/` directory.
+    let claude_config = sandbox.path().join("claude");
+    let claude_proj = claude_config.join("projects/-Users-dev-proj");
+    let sibling_sub = claude_proj.join("sess-other/subagents");
+    std::fs::create_dir_all(&sibling_sub).expect("sibling subagents");
+    std::fs::write(
+        claude_proj.join("sess-target.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-main-1","sessionId":"sess-target","requestId":"r-main-1","cwd":"/Users/dev/proj","timestamp":"2026-10-05T10:00:00Z","message":{"id":"m-main-1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n",
+            r#"{"type":"progress","uuid":"u-prog-1","sessionId":"sess-target","timestamp":"2026-10-05T10:01:00Z","data":{"type":"agent_progress","agentId":"subx","message":{"type":"assistant","uuid":"u-subx-1","requestId":"r-subx-1","timestamp":"2026-10-05T10:01:00Z","message":{"id":"m-subx-1","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":10}}}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write sess-target");
+    std::fs::write(
+        sibling_sub.join("agent-subx.jsonl"),
+        concat!(
+            r#"{"type":"assistant","isSidechain":true,"agentId":"subx","uuid":"u-subx-1","sessionId":"sess-target","requestId":"r-subx-1","cwd":"/Users/dev/proj","timestamp":"2026-10-05T10:01:00Z","message":{"id":"m-subx-1","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write sibling subagent");
+
+    std::fs::create_dir_all(sandbox.path().join("empty-ag/brain")).expect("empty ag dir");
+
+    let run = |args: &[&str], env_var: Option<(&str, &str)>| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+        cmd.args(args)
+            .args(["--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .env("CLAUDE_CONFIG_DIR", &claude_config)
+            .env("CODEX_HOME", &codex_home)
+            .env("ANTIGRAVITY_APP_DATA_DIR", sandbox.path().join("empty-ag"))
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("PI_SESSION_ID")
+            .env_remove("PI_SESSION_FILE");
+        if let Some((k, v)) = env_var {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("urollup runs")
+    };
+
+    // Warm cache first, then compare `--current --scope self` against `--session --scope self --no-cache`.
+    assert_eq!(run(&["report", "--all"], None).status.code(), Some(0));
+
+    let codex_current_out =
+        run(&["report", "--current", "--scope", "self"], Some(("CODEX_THREAD_ID", cx_par)));
+    let codex_full_out =
+        run(&["report", "--session", cx_par, "--scope", "self", "--no-cache"], None);
+    assert_eq!(codex_current_out.status.code(), Some(0));
+    assert_eq!(codex_full_out.status.code(), Some(0));
+    let codex_current_doc: serde_json::Value =
+        serde_json::from_slice(&codex_current_out.stdout).expect("codex current json");
+    let codex_full_doc: serde_json::Value =
+        serde_json::from_slice(&codex_full_out.stdout).expect("codex full json");
+    assert_eq!(codex_current_doc["totals"], codex_full_doc["totals"]);
+    assert_eq!(codex_current_doc["coverage"], codex_full_doc["coverage"]);
+    assert_eq!(codex_current_doc["diagnostics"], codex_full_doc["diagnostics"]);
+    assert_eq!(codex_current_doc["coverage"]["limit_observations"], serde_json::json!(1));
+    assert!(
+        codex_current_doc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "format-drift"),
+        "payload.session_id rollout's format-drift must stay in component: {}",
+        codex_current_doc["diagnostics"]
+    );
+
+    let claude_current_out = run(
+        &["report", "--current", "--scope", "self"],
+        Some(("CLAUDE_CODE_SESSION_ID", "sess-target")),
+    );
+    let claude_full_out =
+        run(&["report", "--session", "sess-target", "--scope", "self", "--no-cache"], None);
+    assert_eq!(claude_current_out.status.code(), Some(0));
+    assert_eq!(claude_full_out.status.code(), Some(0));
+    let claude_current_doc: serde_json::Value =
+        serde_json::from_slice(&claude_current_out.stdout).expect("claude current json");
+    let claude_full_doc: serde_json::Value =
+        serde_json::from_slice(&claude_full_out.stdout).expect("claude full json");
+    assert_eq!(claude_current_doc["totals"], claude_full_doc["totals"]);
+    assert_eq!(claude_current_doc["coverage"], claude_full_doc["coverage"]);
+    assert_eq!(claude_current_doc["diagnostics"], claude_full_doc["diagnostics"]);
+    assert_eq!(
+        claude_current_doc["diagnostics"],
+        serde_json::json!([]),
+        "sibling subagent original must resolve nested copy without diagnostic"
+    );
+}
+
+#[test]
+fn directory_source_subsets_do_not_poison_cache_and_deleted_parent_emits_thread_orphan_under_since()
+{
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+
+    // Part 1 (B5a): Antigravity orphan conversation whose `conversation_summaries.db` sits
+    // at `<ag_home>`, warmed first via a directory subset `--source <ag_home>/brain/<orphan>`.
+    let ag_home = sandbox.path().join("antigravity");
+    let ag_orphan = "11111111-1111-4111-8111-00000000b501";
+    let ag_missing_par = "11111111-1111-4111-8111-00000000b500";
+    let ag_par = "11111111-1111-4111-8111-00000000b502";
+    let ag_child = "11111111-1111-4111-8111-00000000b503";
+    for (id, tok) in [(ag_orphan, 50_u64), (ag_par, 100), (ag_child, 60)] {
+        let dir = ag_home.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&dir).expect("ag dir");
+        std::fs::write(
+            dir.join("transcript.jsonl"),
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","step_index":0,"created_at":"2026-09-01T10:00:00Z","model":"gemini-4-neon-high","input_tokens":{tok},"cache_read_tokens":0,"output_tokens":10}}"#
+            ) + "\n",
+        )
+        .expect("write ag");
+    }
+    let db = rusqlite::Connection::open(ag_home.join("conversation_summaries.db")).expect("db");
+    db.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT
+        )",
+        [],
+    )
+    .expect("create table");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, '[\"file:///Users/dev/proj\"]', '')",
+        (ag_orphan, ag_missing_par),
+    )
+    .expect("ins orphan");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, '', '[\"file:///Users/dev/proj\"]', '')",
+        [ag_par],
+    )
+    .expect("ins ag_par");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, '[\"file:///Users/dev/proj\"]', '')",
+        (ag_child, ag_par),
+    )
+    .expect("ins ag_child");
+    drop(db);
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args(["--no-default-sources", "--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // Subset directory run on `<ag_home>/brain/<ag_orphan>` (no `conversation_summaries.db`!).
+    let subset_dir = ag_home.join("brain").join(ag_orphan);
+    assert_eq!(
+        run(&["report", "--all", "--source", subset_dir.to_str().unwrap()]).status.code(),
+        Some(0)
+    );
+
+    // Full-root `--since` run must NOT be poisoned by the subset run: `thread-orphan` must appear!
+    let cached_subset =
+        run(&["report", "--all", "--since", "2026-09-10", "--source", ag_home.to_str().unwrap()]);
+    let uncached_subset = run(&[
+        "report",
+        "--all",
+        "--since",
+        "2026-09-10",
+        "--no-cache",
+        "--source",
+        ag_home.to_str().unwrap(),
+    ]);
+    assert_eq!(cached_subset.status.code(), Some(0));
+    assert_eq!(uncached_subset.status.code(), Some(0));
+    let cached_subset_doc: serde_json::Value =
+        serde_json::from_slice(&cached_subset.stdout).expect("cached subset");
+    let uncached_subset_doc: serde_json::Value =
+        serde_json::from_slice(&uncached_subset.stdout).expect("uncached subset");
+    assert_eq!(cached_subset_doc["diagnostics"], uncached_subset_doc["diagnostics"]);
+    assert!(
+        cached_subset_doc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "thread-orphan"),
+        "subset --source run must not hide thread-orphan on full-root --since: {}",
+        cached_subset_doc["diagnostics"]
+    );
+
+    // Part 2 (B5b): Codex parent + child (Sept 1) alongside Antigravity `ag_par` + `ag_child`
+    // (Sept 1). Warm cache cleanly, then delete BOTH parent files and verify `--since` keeps
+    // both newly orphaned children and emits `thread-orphan` identically to `--no-cache`.
+    let codex_home = sandbox.path().join("codex");
+    let codex_day = codex_home.join("sessions/2026/09/01");
+    std::fs::create_dir_all(&codex_day).expect("codex dir");
+    let cx_par = "019f0000-0000-7000-8000-00b500000001";
+    let cx_child = "019f0000-0000-7000-8000-00b500000002";
+    let cx_par_path = codex_day.join(format!("rollout-2026-09-01T10-00-00-{cx_par}.jsonl"));
+    std::fs::write(
+        &cx_par_path,
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":80,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":90}},"last_token_usage":{{"input_tokens":80,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":90}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_par
+        ),
+    )
+    .expect("write cx_par");
+    std::fs::write(
+        codex_day.join(format!("rollout-2026-09-01T10-05-00-{cx_child}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-09-01T10:05:00Z","type":"session_meta","payload":{{"id":"{id}","parent_thread_id":"{par}","cwd":"/Users/dev/proj"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:05:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/proj","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-09-01T10:05:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":40,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":50}},"last_token_usage":{{"input_tokens":40,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":50}}}}}}}}"#,
+                "\n"
+            ),
+            id = cx_child,
+            par = cx_par
+        ),
+    )
+    .expect("write cx_child");
+
+    // Warm full cache across both Codex and Antigravity.
+    assert_eq!(
+        run(&[
+            "report",
+            "--all",
+            "--source",
+            codex_home.to_str().unwrap(),
+            "--source",
+            ag_home.to_str().unwrap(),
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Delete both parent files while leaving the cached clean children untouched.
+    std::fs::remove_file(&cx_par_path).expect("delete codex parent");
+    std::fs::remove_dir_all(ag_home.join("brain").join(ag_par)).expect("delete ag parent");
+
+    let cached_orphan = run(&[
+        "report",
+        "--all",
+        "--since",
+        "2026-09-10",
+        "--source",
+        codex_home.to_str().unwrap(),
+        "--source",
+        ag_home.to_str().unwrap(),
+    ]);
+    let uncached_orphan = run(&[
+        "report",
+        "--all",
+        "--since",
+        "2026-09-10",
+        "--no-cache",
+        "--source",
+        codex_home.to_str().unwrap(),
+        "--source",
+        ag_home.to_str().unwrap(),
+    ]);
+    assert_eq!(cached_orphan.status.code(), Some(0));
+    assert_eq!(uncached_orphan.status.code(), Some(0));
+    let cached_orphan_doc: serde_json::Value =
+        serde_json::from_slice(&cached_orphan.stdout).expect("cached orphan");
+    let uncached_orphan_doc: serde_json::Value =
+        serde_json::from_slice(&uncached_orphan.stdout).expect("uncached orphan");
+    assert_eq!(cached_orphan_doc["diagnostics"], uncached_orphan_doc["diagnostics"]);
+    assert_eq!(cached_orphan_doc["coverage"], uncached_orphan_doc["coverage"]);
+    assert_eq!(cached_orphan_doc["totals"], uncached_orphan_doc["totals"]);
+    // 3 thread-orphans total: `ag_orphan`, `ag_child`, and `cx_child`!
+    let orphan_diag = cached_orphan_doc["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "thread-orphan")
+        .expect("expected thread-orphan diagnostic");
+    assert_eq!(orphan_diag["count"], serde_json::json!(3));
+}
+
+#[test]
+fn claude_deleted_parent_subagent_preserves_project_since_witness_and_diagnostics() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let cache_dir = sandbox.path().join("cache");
+    let claude_home = sandbox.path().join("claude");
+    let proj_dir = claude_home.join("projects/-wrk-proj-a");
+    let sub_dir = proj_dir.join("aaa-parent/subagents");
+    std::fs::create_dir_all(&sub_dir).expect("claude sub dir");
+
+    let parent_path = proj_dir.join("aaa-parent.jsonl");
+    std::fs::write(
+        &parent_path,
+        concat!(
+            r#"{"type":"assistant","uuid":"u-p1","sessionId":"aaa-parent","cwd":"/wrk/proj-a","timestamp":"2026-09-01T10:00:00Z","message":{"id":"msg_p1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"toolu_sub1","name":"Agent","input":{}}],"usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write parent");
+
+    // Subagent lives in a subdirectory of parent's cwd (`/wrk/proj-a/subpkg`): while the
+    // parent exists it inherits `proj-a`; once the parent file is deleted it resolves to
+    // `subpkg`.
+    std::fs::write(
+        sub_dir.join("agent-a1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","isSidechain":true,"agentId":"a1","uuid":"u-a1","sessionId":"aaa-parent","cwd":"/wrk/proj-a/subpkg","timestamp":"2026-09-01T10:01:00Z","message":{"id":"msg_a1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":50,"output_tokens":5}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write subagent");
+    std::fs::write(sub_dir.join("agent-a1.meta.json"), r#"{"toolUseId":"toolu_sub1"}"#)
+        .expect("write meta");
+
+    // Second older `proj-a` session that sorts after `aaa-parent`.
+    std::fs::write(
+        proj_dir.join("zzz-old2.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-o2","sessionId":"zzz-old2","cwd":"/wrk/proj-a","timestamp":"2026-09-01T11:00:00Z","message":{"id":"msg_o2","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":80,"output_tokens":8}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write old2");
+
+    // Newer unrelated `proj-b` session with an interior malformed line (agent-level gap
+    // and subject-less `malformed-line` diagnostic).
+    std::fs::write(
+        proj_dir.join("zzz-bad.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u-b1","sessionId":"zzz-bad","cwd":"/wrk/proj-b","timestamp":"2026-09-15T10:00:00Z","message":{"id":"msg_b1","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":40,"output_tokens":4}}}"#,
+            "\n",
+            "{not valid json\n",
+            r#"{"type":"assistant","uuid":"u-b2","sessionId":"zzz-bad","cwd":"/wrk/proj-b","timestamp":"2026-09-15T10:01:00Z","message":{"id":"msg_b2","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"bye"}],"usage":{"input_tokens":40,"output_tokens":4}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write bad");
+
+    let run = |extra: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urollup"))
+            .args(extra)
+            .args(["--no-default-sources", "--format", "json", "--timezone", "UTC"])
+            .env("NO_COLOR", "1")
+            .env("UROLLUP_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("urollup runs")
+    };
+
+    // 1. Warm the cache with a full run while `aaa-parent.jsonl` is still present.
+    let warm = run(&["report", "--all", "--source", claude_home.to_str().unwrap()]);
+    assert_eq!(warm.status.code(), Some(0));
+
+    // 2. Delete the parent session file, leaving `agent-a1.jsonl` orphaned.
+    std::fs::remove_file(&parent_path).expect("remove parent");
+
+    // 3. Verify `cached == uncached` for BOTH `--project proj-a` (would have used stale
+    //    `Guaranteed` hint on `agent-a1` and pruned `zzz-old2`) and `--project subpkg`
+    //    (would have used stale `Excluded` hint on `agent-a1` and pruned it).
+    for project in ["proj-a", "subpkg"] {
+        let cached = run(&[
+            "report",
+            "--source",
+            claude_home.to_str().unwrap(),
+            "--project",
+            project,
+            "--since",
+            "2026-09-05",
+        ]);
+        let uncached = run(&[
+            "report",
+            "--source",
+            claude_home.to_str().unwrap(),
+            "--project",
+            project,
+            "--since",
+            "2026-09-05",
+            "--no-cache",
+        ]);
+        assert_eq!(cached.status.code(), Some(0));
+        assert_eq!(uncached.status.code(), Some(0));
+        let cached_doc: serde_json::Value =
+            serde_json::from_slice(&cached.stdout).expect("cached json");
+        let uncached_doc: serde_json::Value =
+            serde_json::from_slice(&uncached.stdout).expect("uncached json");
+        assert_eq!(
+            cached_doc["diagnostics"], uncached_doc["diagnostics"],
+            "diagnostics diverged for --project {project}"
+        );
+        assert_eq!(
+            cached_doc["coverage"], uncached_doc["coverage"],
+            "coverage diverged for --project {project}"
+        );
+        assert_eq!(
+            cached_doc["totals"], uncached_doc["totals"],
+            "totals diverged for --project {project}"
+        );
+        assert!(
+            cached_doc["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "malformed-line"),
+            "expected malformed-line diagnostic for --project {project}: {}",
+            cached_doc["diagnostics"]
+        );
+    }
 }

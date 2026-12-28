@@ -995,6 +995,8 @@ mod tests {
                 root: PathBuf::from("root"),
                 locator: format!("s{index}"),
                 files,
+                primary_meta: None,
+                canonical_primary: None,
             });
         }
         discovery

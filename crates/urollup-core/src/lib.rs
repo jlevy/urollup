@@ -18,6 +18,7 @@
 pub mod accounting;
 pub mod adapters;
 pub mod artifacts;
+pub mod cache;
 pub mod ledger;
 pub mod progress;
 pub mod query;
