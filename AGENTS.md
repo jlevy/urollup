@@ -131,8 +131,8 @@ stack. `EvidenceRef` is 16 bytes and worker line buffers are bounded (`uro-as4a`
 (`uro-t8ws`) landed.
 The
 [release readiness record](docs/project/specs/active/plan-2026-09-16-first-release-publishing.md#current-readiness-and-critical-path)
-owns the current Stack #39 status, open correctness/acceptance gates and remaining
-milestone work; update status there rather than restating it here.
+owns the current release readiness status, open correctness/acceptance gates and
+remaining milestone work; update status there rather than restating it here.
 Publishing waits on milestone acceptance.
 There is one exploration (a Rust log throughput spike) under
 `explorations/log-throughput/`. urollup will be a Rust CLI and local read-only web UI

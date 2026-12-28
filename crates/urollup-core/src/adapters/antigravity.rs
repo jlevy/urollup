@@ -910,6 +910,27 @@ struct LoadedSummaries {
 /// Maximum ancestor lookups per summary DB to bound work on untrusted/deeply branched DBs.
 const MAX_ANCESTOR_LOOKUPS: usize = 10_000;
 
+/// Returns `(canonical_root, db_path)` when `root/conversation_summaries.db` exists as a
+/// regular file (or a symlink to a regular file) strictly contained within `canonical_root`.
+pub(crate) fn discover_summary_db_for_root(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let direct = root.join("conversation_summaries.db");
+    let meta = fs::symlink_metadata(&direct).ok()?;
+    let candidate = if meta.file_type().is_symlink() {
+        let target = fs::canonicalize(&direct).ok()?;
+        let target_meta = fs::symlink_metadata(&target).ok()?;
+        if !target.starts_with(&canonical_root) || !target_meta.file_type().is_file() {
+            return None;
+        }
+        target
+    } else if meta.file_type().is_file() {
+        fs::canonicalize(&direct).unwrap_or(direct)
+    } else {
+        return None;
+    };
+    Some((canonical_root, candidate))
+}
+
 /// Discovers and reads optional `conversation_summaries.db` files strictly contained inside
 /// `app_data_roots` (never escaping `--source .../brain` to a parent directory, and
 /// rejecting symlinks whose canonical target leaves their declared root).
@@ -922,24 +943,10 @@ fn load_summary_metadata(
     if wanted_conversations.is_empty() {
         return Ok(LoadedSummaries::default());
     }
-    let mut db_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    for root in app_data_roots {
-        let Ok(canonical_root) = fs::canonicalize(root) else { continue };
-        let direct = root.join("conversation_summaries.db");
-        let Ok(meta) = fs::symlink_metadata(&direct) else { continue };
-        let candidate = if meta.file_type().is_symlink() {
-            let Ok(target) = fs::canonicalize(&direct) else { continue };
-            if !target.starts_with(&canonical_root) || !target.is_file() {
-                continue;
-            }
-            target
-        } else if meta.is_file() {
-            fs::canonicalize(&direct).unwrap_or(direct)
-        } else {
-            continue;
-        };
-        db_paths.insert(candidate);
-    }
+    let db_paths: BTreeSet<PathBuf> = app_data_roots
+        .iter()
+        .filter_map(|root| discover_summary_db_for_root(root).map(|(_, db)| db))
+        .collect();
 
     let mut summaries = BTreeMap::new();
     let mut diagnostics = Vec::new();
@@ -1183,7 +1190,7 @@ fn conversation_id_is_indexed(conn: &Connection) -> Result<bool, rusqlite::Error
     Ok(saw_search)
 }
 
-fn open_readonly_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
+pub(crate) fn open_readonly_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if let Ok(conn) = Connection::open_with_flags(path, flags)
         && conn.query_row("SELECT 1", [], |_| Ok(())).is_ok()
@@ -1306,14 +1313,35 @@ fn workspace_from_uris(raw: &str) -> Option<WorkspaceProject> {
     workspace_from_uri(trimmed)
 }
 
-fn workspace_from_uri(uri: &str) -> Option<WorkspaceProject> {
-    let without_fragment = uri.split('#').next().unwrap_or(uri);
+/// Decodes a `file://` (or `file://localhost/`) URI or plain path into a local path string,
+/// stripping any `#fragment` and `?query`, percent-decoding UTF-8 sequences, and dropping the
+/// leading `/` before a Windows drive letter (`/C:/...` -> `C:/...`).
+pub(crate) fn decode_file_uri_path(uri: &str) -> String {
+    let trimmed = uri.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
     let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
-    let path_str = without_query
-        .strip_prefix("file://localhost")
-        .or_else(|| without_query.strip_prefix("file://"))
-        .unwrap_or(without_query);
+    let path_str = if let Some(rest) = without_query.strip_prefix("file://") {
+        if rest.get(.."localhost".len()).is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+            && rest.as_bytes().get("localhost".len()).is_none_or(|&byte| byte == b'/')
+        {
+            &rest["localhost".len()..]
+        } else {
+            rest
+        }
+    } else {
+        without_query
+    };
     let decoded = percent_decode(path_str);
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        decoded[1..].to_owned()
+    } else {
+        decoded
+    }
+}
+
+fn workspace_from_uri(uri: &str) -> Option<WorkspaceProject> {
+    let decoded = decode_file_uri_path(uri);
     let segments = super::normalized_path_segments(&decoded);
     if let Some(worktree) = super::classify_antigravity_worktree_segments(&segments) {
         return Some(match worktree {

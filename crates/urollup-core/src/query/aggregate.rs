@@ -2,14 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::accounting::pricing::builtin::{builtin_price_table, default_pricing_policy};
@@ -1029,11 +1028,7 @@ fn build_session_rows(
         };
         let source_paths: Vec<String> = indexed
             .map(|session| {
-                session
-                    .source_paths
-                    .iter()
-                    .map(|path| path.to_string_lossy().replace('\\', "/"))
-                    .collect()
+                session.source_paths.iter().map(|path| format_source_path(path)).collect()
             })
             .unwrap_or_default();
         let source_path = source_paths.first().cloned();
@@ -1730,14 +1725,41 @@ const META_MAX_CWD_BYTES: usize = 4096;
 /// Maximum rows scanned from an Antigravity `conversation_summaries.db` table during `--with-meta`.
 const META_MAX_SUMMARY_DB_ROWS: usize = 1_000_000;
 
+/// Formats a discovered source file path with forward slashes while preserving Windows
+/// verbatim prefixes (`\\?\C:\...` -> `C:/...`, `\\?\UNC\server\share\...` ->
+/// `//server/share/...`) instead of corrupting `\\?\` into `//?/`.
+fn format_source_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\").or_else(|| raw.strip_prefix(r"\\?\unc\")) {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+        verbatim.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    }
+}
+
 /// Populates opt-in [`SessionMetaInfo`] (`title`, `first_prompt`, `cwd`) on `rows` via a
 /// bounded post-selection peek over each selected session's source files and (for
-/// Antigravity) sibling `conversation_summaries.db`.
+/// Antigravity) `conversation_summaries.db` files strictly contained within
+/// `antigravity_roots`.
 ///
-/// Only called when `--with-meta` is explicitly passed. Unowned rows and sessions with no
-/// extractable metadata keep `meta: None`. Read, decompression, JSON, and SQLite errors are
-/// ignored defensively so metadata extraction never aborts a completed `sessions` query.
-pub fn populate_session_meta(rows: &mut [SessionRow], index: &SessionIndex) {
+/// Only called when `--with-meta` is explicitly passed for structured output formats.
+/// Unowned rows and sessions with no extractable metadata keep `meta: None`. Read,
+/// decompression, JSON, and SQLite errors are ignored defensively so metadata extraction
+/// never aborts a completed `sessions` query.
+pub fn populate_session_meta(
+    rows: &mut [SessionRow],
+    index: &SessionIndex,
+    antigravity_roots: &[PathBuf],
+) {
+    let root_dbs: Vec<(PathBuf, PathBuf, PathBuf)> = antigravity_roots
+        .iter()
+        .filter_map(|root| {
+            crate::adapters::antigravity::discover_summary_db_for_root(root)
+                .map(|(canonical_root, db_path)| (root.clone(), canonical_root, db_path))
+        })
+        .collect();
     // Batch Antigravity `conversation_summaries.db` lookups so each DB opens at most once.
     let mut ag_wanted: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     for row in rows.iter() {
@@ -1748,7 +1770,7 @@ pub fn populate_session_meta(rows: &mut [SessionRow], index: &SessionIndex) {
             continue;
         }
         let Some(conv_id) = indexed.native_id() else { continue };
-        if let Some(db_path) = find_antigravity_summary_db(&indexed.source_paths) {
+        if let Some(db_path) = find_antigravity_summary_db(&indexed.source_paths, &root_dbs) {
             ag_wanted.entry(db_path).or_default().insert(conv_id);
         }
     }
@@ -1767,7 +1789,7 @@ pub fn populate_session_meta(rows: &mut [SessionRow], index: &SessionIndex) {
         let info = match indexed.agent {
             Agent::Claude => extract_claude_meta(&indexed.source_paths),
             Agent::Codex => extract_codex_meta(&indexed.source_paths),
-            Agent::Antigravity => extract_antigravity_meta(indexed, &ag_db_cache),
+            Agent::Antigravity => extract_antigravity_meta(indexed, &root_dbs, &ag_db_cache),
             Agent::Pi => SessionMetaInfo::default(),
         };
         row.meta = (!info.is_empty()).then_some(info);
@@ -1831,19 +1853,15 @@ fn logical_stem(path: &Path) -> PathBuf {
 }
 
 fn read_bounded_lines(path: &Path, max_bytes: u64, mut on_line: impl FnMut(&[u8]) -> bool) -> bool {
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(Some(file)) = crate::sources::reader::open_regular_file(path) else {
         return false;
     };
-    let reader: Box<dyn Read> = match Representation::of_path(path).unwrap_or(Representation::Plain)
-    {
-        Representation::Plain => Box::new(file.take(max_bytes)),
-        Representation::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file).take(max_bytes)),
-        Representation::Zstd => match zstd::stream::read::Decoder::new(file) {
-            Ok(decoder) => Box::new(decoder.take(max_bytes)),
-            Err(_) => return false,
-        },
+    let representation = Representation::of_path(path).unwrap_or(Representation::Plain);
+    let admission = crate::ledger::admission::MemoryAdmission::unlimited();
+    let Ok(decoded) = crate::sources::reader::decode(file, representation, &admission) else {
+        return false;
     };
-    let mut buffered = BufReader::new(reader);
+    let mut buffered = decoded.take(max_bytes);
     let mut line = Vec::new();
     let mut read_any = false;
     loop {
@@ -2034,48 +2052,30 @@ struct AntigravityDbMeta {
     cwd: Option<String>,
 }
 
-fn find_antigravity_summary_db(paths: &[PathBuf]) -> Option<PathBuf> {
+fn find_antigravity_summary_db(
+    paths: &[PathBuf],
+    root_dbs: &[(PathBuf, PathBuf, PathBuf)],
+) -> Option<PathBuf> {
+    if root_dbs.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, &PathBuf)> = None;
     for path in paths {
-        for ancestor in path.ancestors().skip(1) {
-            if ancestor.file_name().is_some_and(|name| name == "brain")
-                && let Some(parent) = ancestor.parent()
-            {
-                let candidate = parent.join("conversation_summaries.db");
-                if candidate.is_file() {
-                    return Some(candidate);
+        let canonical = fs::canonicalize(path).ok();
+        for (raw_root, canonical_root, db_path) in root_dbs {
+            let matches = match canonical.as_deref() {
+                Some(canon) => canon.starts_with(canonical_root),
+                None => path.starts_with(raw_root) || path.starts_with(canonical_root),
+            };
+            if matches {
+                let depth = canonical_root.components().count();
+                if best.is_none_or(|(best_depth, _)| depth > best_depth) {
+                    best = Some((depth, db_path));
                 }
             }
         }
-        for ancestor in path.ancestors().skip(1).take(4) {
-            let candidate = ancestor.join("conversation_summaries.db");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
     }
-    None
-}
-
-fn open_readonly_meta_sqlite(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if let Ok(conn) = Connection::open_with_flags(path, flags)
-        && conn.query_row("SELECT 1", [], |_| Ok(())).is_ok()
-    {
-        return Ok(conn);
-    }
-    let raw = path.to_string_lossy();
-    let slashed = raw.replace('\\', "/");
-    let mut encoded = String::with_capacity(slashed.len());
-    for ch in slashed.chars() {
-        match ch {
-            '?' => encoded.push_str("%3f"),
-            '#' => encoded.push_str("%23"),
-            '%' => encoded.push_str("%25"),
-            other => encoded.push(other),
-        }
-    }
-    let uri = format!("file:{encoded}?immutable=1");
-    Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+    best.map(|(_, db_path)| db_path.clone())
 }
 
 fn load_antigravity_db_meta(
@@ -2086,7 +2086,7 @@ fn load_antigravity_db_meta(
     if wanted.is_empty() {
         return result;
     }
-    let Ok(conn) = open_readonly_meta_sqlite(db_path) else {
+    let Ok(conn) = crate::adapters::antigravity::open_readonly_sqlite(db_path) else {
         return result;
     };
     if conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).is_err()
@@ -2188,57 +2188,19 @@ fn extract_first_workspace_cwd(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_owned())
     }?;
-    let stripped = first_uri.trim().strip_prefix("file://").unwrap_or(first_uri.trim());
-    let decoded = percent_decode_utf8(stripped);
-    let bytes = decoded.as_bytes();
-    let cleaned = if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
-        &decoded[1..]
-    } else {
-        &decoded
-    };
-    normalize_meta_cwd(cleaned)
-}
-
-fn percent_decode_utf8(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-}
-
-const fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    let decoded = crate::adapters::antigravity::decode_file_uri_path(&first_uri);
+    normalize_meta_cwd(&decoded)
 }
 
 fn extract_antigravity_meta(
     indexed: &IndexedSession,
+    root_dbs: &[(PathBuf, PathBuf, PathBuf)],
     db_cache: &BTreeMap<PathBuf, BTreeMap<String, AntigravityDbMeta>>,
 ) -> SessionMetaInfo {
     let db_meta = indexed
         .native_id()
         .and_then(|conv_id| {
-            find_antigravity_summary_db(&indexed.source_paths)
+            find_antigravity_summary_db(&indexed.source_paths, root_dbs)
                 .and_then(|db_path| db_cache.get(&db_path))
                 .and_then(|entries| entries.get(&conv_id))
         })
@@ -4168,7 +4130,7 @@ mod tests {
         .unwrap();
         assert!(doc.rows.iter().all(|row| row.meta.is_none()), "meta must be None by default");
 
-        super::populate_session_meta(&mut doc.rows, &index);
+        super::populate_session_meta(&mut doc.rows, &index, &[ag_home]);
         let by_agent =
             |agent: &str| doc.rows.iter().find(|row| row.agent == agent).expect("row for agent");
         let claude_meta = by_agent("claude").meta.as_ref().expect("claude meta");
@@ -4259,5 +4221,198 @@ mod tests {
             sess.rows.iter().find(|r| r.thread.as_deref() == Some(&worker.to_string())).unwrap();
         assert_eq!(coord_row.tokens.total, Some(220));
         assert_eq!(worker_row.tokens.total, Some(55));
+    }
+
+    #[test]
+    fn format_source_path_preserves_windows_verbatim_and_unc_prefixes() {
+        use std::path::Path;
+
+        assert_eq!(
+            super::format_source_path(Path::new("/Users/dev/.claude/projects/repo/s1.jsonl")),
+            "/Users/dev/.claude/projects/repo/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(r"C:\Users\dev\.claude\projects\repo\s1.jsonl")),
+            "C:/Users/dev/.claude/projects/repo/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(
+                r"\\?\C:\Users\dev\.claude\projects\repo\s1.jsonl"
+            )),
+            "C:/Users/dev/.claude/projects/repo/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(r"\\?\UNC\server\share\logs\s1.jsonl")),
+            "//server/share/logs/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(r"\\?\unc\server\share\logs\s1.jsonl")),
+            "//server/share/logs/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(r"\\server\share\logs\s1.jsonl")),
+            "//server/share/logs/s1.jsonl"
+        );
+    }
+
+    #[test]
+    fn extract_first_workspace_cwd_handles_localhost_query_fragment_and_windows_drive() {
+        assert_eq!(
+            super::extract_first_workspace_cwd("file://localhost/Users/dev/proj?a=1#top")
+                .as_deref(),
+            Some("/Users/dev/proj")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd("file://LOCALHOST/Users/dev/my%20proj?x=1#section")
+                .as_deref(),
+            Some("/Users/dev/my proj")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd(
+                r#"["file://localhost/C:/Users/dev/my%20proj?k=v#frag"]"#
+            )
+            .as_deref(),
+            Some("C:/Users/dev/my proj")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd(r#"["file:///C%3A/Users/dev/repo#head"]"#)
+                .as_deref(),
+            Some("C:/Users/dev/repo")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd("file:///Users/dev/my%20repo?foo=bar").as_deref(),
+            Some("/Users/dev/my repo")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd("file://localhost-other/share/proj").as_deref(),
+            Some("localhost-other/share/proj")
+        );
+    }
+
+    #[test]
+    fn populate_session_meta_does_not_escape_antigravity_root_or_follow_escaping_symlink() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let ag_home = sandbox.path().join("antigravity");
+        let brain_root = ag_home.join("brain");
+        let conv_id = "33333333-3333-4333-8333-000000000001";
+        let logs_dir = brain_root.join(conv_id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-10-05T10:00:00Z","content":"Brain-scoped prompt"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-10-05T10:00:05Z","model":"gemini-4-neon-high","input_tokens":30,"cache_read_tokens":0,"output_tokens":5}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let parent_db = ag_home.join("conversation_summaries.db");
+        let db = rusqlite::Connection::open(&parent_db).unwrap();
+        db.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT,
+                title TEXT
+            )",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', '[\"file:///Users/dev/secret\"]', '', 'Parent Secret Title')",
+            [conv_id],
+        )
+        .unwrap();
+        drop(db);
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&parent_db, brain_root.join("conversation_summaries.db"))
+            .unwrap();
+
+        let ag = crate::adapters::antigravity::ingest_root(&brain_root).unwrap();
+        let mut index = SessionIndex::default();
+        index.add(Agent::Antigravity, &ag).unwrap();
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let selected =
+            index.select(&SelectionQuery { all: true, ..SelectionQuery::default() }).unwrap();
+        let sources = [QuerySource { agent: Agent::Antigravity, ingested: &ag }];
+        let mut doc = sessions(
+            &sources,
+            &index,
+            &selected,
+            true,
+            QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz),
+            &tz,
+        )
+        .unwrap();
+
+        // Scoped to `brain_root`: must NOT climb to `ag_home/conversation_summaries.db` and
+        // must NOT follow the escaping symlink placed inside `brain_root`.
+        super::populate_session_meta(&mut doc.rows, &index, std::slice::from_ref(&brain_root));
+        let meta = doc.rows[0].meta.as_ref().expect("transcript prompt meta");
+        assert_eq!(meta.first_prompt.as_deref(), Some("Brain-scoped prompt"));
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.cwd, None);
+
+        // When `ag_home` itself is declared as a root, its direct DB is read normally.
+        super::populate_session_meta(&mut doc.rows, &index, &[ag_home]);
+        let meta = doc.rows[0].meta.as_ref().expect("db + prompt meta");
+        assert_eq!(meta.title.as_deref(), Some("Parent Secret Title"));
+        assert_eq!(meta.cwd.as_deref(), Some("/Users/dev/secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_lines_and_populate_session_meta_refuse_fifo_and_symlink_without_hanging() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+
+        // 1. Direct FIFO and symlink checks on `read_bounded_lines`.
+        let fifo = sandbox.path().join("pipe.jsonl");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success(), "mkfifo creates the FIFO");
+        assert!(!super::read_bounded_lines(&fifo, super::META_PEEK_BYTES, |_| true));
+
+        let real_file = sandbox.path().join("real.jsonl");
+        std::fs::write(&real_file, "{\"type\":\"user\"}\n").unwrap();
+        let link = sandbox.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real_file, &link).unwrap();
+        assert!(!super::read_bounded_lines(&link, super::META_PEEK_BYTES, |_| true));
+
+        // 2. Replacing an ingested session's source file with a FIFO before `populate_session_meta`
+        //    must return immediately without hanging and leave `meta: None`.
+        let claude_dir = sandbox.path().join("claude/projects/-Users-dev-repo");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let session_file = claude_dir.join("s1.jsonl");
+        std::fs::write(
+            &session_file,
+            r#"{"type":"assistant","uuid":"u1","sessionId":"s1","requestId":"r1","cwd":"/Users/dev/repo","timestamp":"2026-10-05T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        )
+        .unwrap();
+        let claude = claude_project::ingest_root(&sandbox.path().join("claude/projects")).unwrap();
+        let mut index = SessionIndex::default();
+        index.add(Agent::Claude, &claude).unwrap();
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let selected =
+            index.select(&SelectionQuery { all: true, ..SelectionQuery::default() }).unwrap();
+        let sources = [QuerySource { agent: Agent::Claude, ingested: &claude }];
+        let mut doc = sessions(
+            &sources,
+            &index,
+            &selected,
+            true,
+            QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz),
+            &tz,
+        )
+        .unwrap();
+
+        std::fs::remove_file(&session_file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&session_file).status().unwrap();
+        assert!(made.success(), "mkfifo replaces source file with a FIFO");
+
+        super::populate_session_meta(&mut doc.rows, &index, &[]);
+        assert!(doc.rows[0].meta.is_none());
     }
 }

@@ -141,8 +141,10 @@ structured output), `--agent`, `--project`/`--exclude-project` glob filtering,
 `--no-cache`/`--rebuild-cache`, `--last` / `--top` bounds, and compact tables.
 Weekly or monthly commands, combined multi-dimension grouping, reusable cached
 snapshots, tool counts, usage durations and status-line/block views remain planned.
-Each command rereads the logs, and multiple `report --group-by` dimensions produce
-separate breakdowns rather than combined calendar-by-model tables.
+A local rebuildable SQLite metadata cache speeds up discovery and pre-decode pruning,
+while full decoded snapshot caching remains planned (matching log files are still
+decoded per run), and multiple `report --group-by` dimensions produce separate
+breakdowns rather than combined calendar-by-model tables.
 The [usage analysis guide](docs/usage-analysis.md) explains the current commands, cache
 and pricing semantics, and the planned reusable workflow.
 

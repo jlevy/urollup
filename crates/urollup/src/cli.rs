@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -778,6 +778,7 @@ struct Corpus {
     claude: Ingested,
     codex: Ingested,
     antigravity: Ingested,
+    antigravity_roots: Vec<PathBuf>,
     included_agents: BTreeSet<Agent>,
     index: SessionIndex,
 }
@@ -1273,7 +1274,10 @@ impl Corpus {
             }
             progress.enter(ProgressPhase::Summarizing);
         }
-        Ok((Self { claude, codex, antigravity, included_agents, index }, warnings))
+        Ok((
+            Self { claude, codex, antigravity, antigravity_roots, included_agents, index },
+            warnings,
+        ))
     }
 
     fn sources(&self) -> Vec<QuerySource<'_>> {
@@ -3985,23 +3989,74 @@ fn extra_sources_from_env(value: Option<&OsStr>) -> Vec<PathBuf> {
     std::env::split_paths(raw).filter(|path| !path.as_os_str().is_empty()).collect()
 }
 
+/// Maximum byte size accepted from `--sessions-from` or `--sources-from` (file or stdin).
+const MAX_LIST_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_list_input(
     path: &Path,
     stdin: &mut dyn io::Read,
     flag: &str,
 ) -> Result<(String, String), Failure> {
+    read_list_input_with_limit(path, stdin, flag, MAX_LIST_INPUT_BYTES)
+}
+
+fn read_list_input_with_limit(
+    path: &Path,
+    stdin: &mut dyn io::Read,
+    flag: &str,
+    max_bytes: u64,
+) -> Result<(String, String), Failure> {
     if path == Path::new("-") {
         let mut bytes = Vec::new();
-        stdin
+        Read::take(stdin, max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|error| Failure::runtime(format!("cannot read {flag} from stdin: {error}")))?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err(Failure::usage(format!(
+                "{flag} stdin input exceeds maximum size of {max_bytes} bytes"
+            )));
+        }
         let text = String::from_utf8(bytes)
             .map_err(|_| Failure::usage(format!("{flag} stdin input is not valid UTF-8")))?;
         Ok((text, format!("{flag} -")))
     } else {
-        let bytes = fs::read(path).map_err(|error| {
+        let meta = fs::metadata(path).map_err(|error| {
             Failure::runtime(format!("cannot read {flag} file {}: {error}", path.display()))
         })?;
+        if !meta.is_file() {
+            return Err(Failure::usage(format!(
+                "{flag} path {} must be a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() > max_bytes {
+            return Err(Failure::usage(format!(
+                "{flag} file {} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            )));
+        }
+        let file = fs::File::open(path).map_err(|error| {
+            Failure::runtime(format!("cannot read {flag} file {}: {error}", path.display()))
+        })?;
+        let opened_meta = file.metadata().map_err(|error| {
+            Failure::runtime(format!("cannot read {flag} file {}: {error}", path.display()))
+        })?;
+        if !opened_meta.is_file() {
+            return Err(Failure::usage(format!(
+                "{flag} path {} must be a regular file",
+                path.display()
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| {
+            Failure::runtime(format!("cannot read {flag} file {}: {error}", path.display()))
+        })?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err(Failure::usage(format!(
+                "{flag} file {} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            )));
+        }
         let text = String::from_utf8(bytes).map_err(|_| {
             Failure::usage(format!("{flag} file {} is not valid UTF-8", path.display()))
         })?;
@@ -4013,8 +4068,9 @@ fn load_sources_from_lists(
     inline: &[PathBuf],
     sources_from: &[PathBuf],
     stdin: &mut dyn io::Read,
-) -> Result<Vec<PathBuf>, Failure> {
+) -> Result<(Vec<PathBuf>, usize), Failure> {
     let mut resolved = inline.to_vec();
+    let mut from_list_count = 0_usize;
     for path in sources_from {
         let (content, _origin) = read_list_input(path, stdin, "--sources-from")?;
         for line in content.lines() {
@@ -4024,9 +4080,10 @@ fn load_sources_from_lists(
                 continue;
             }
             resolved.push(PathBuf::from(trimmed));
+            from_list_count += 1;
         }
     }
-    Ok(resolved)
+    Ok((resolved, from_list_count))
 }
 
 fn load_sessions_from_lists(
@@ -4146,7 +4203,11 @@ fn execute(
         .map_err(|error| Failure::usage(error.to_string()))?;
     let window = TimeWindow::parse(args.since.as_deref(), args.until.as_deref(), &timezone)
         .map_err(|error| Failure::usage(error.to_string()))?;
-    let effective_sources = load_sources_from_lists(&args.sources, &args.sources_from, stdin)?;
+    let (effective_sources, sources_from_count) =
+        load_sources_from_lists(&args.sources, &args.sources_from, stdin)?;
+    if !args.sources_from.is_empty() && sources_from_count == 0 && args.sources.is_empty() {
+        return Err(Failure::usage("--sources-from did not contain any source paths"));
+    }
     let extra_sources = if args.no_default_sources {
         Vec::new()
     } else {
@@ -4415,8 +4476,13 @@ fn execute(
                 price_table,
             )
             .map_err(|error| Failure::runtime(error.to_string()))?;
-            if sessions_args.with_meta {
-                populate_session_meta(&mut document.rows, &corpus.index);
+            if sessions_args.with_meta
+                && matches!(
+                    args.output.format,
+                    OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Yaml
+                )
+            {
+                populate_session_meta(&mut document.rows, &corpus.index, &corpus.antigravity_roots);
             }
             let text = match args.output.format {
                 OutputFormat::Table | OutputFormat::Text => {
@@ -6778,5 +6844,270 @@ mod tests {
             super::extra_sources_from_env(Some(&joined)),
             vec![PathBuf::from("/a/claude"), PathBuf::from("/b/codex")]
         );
+    }
+
+    #[test]
+    fn sources_from_rejects_empty_and_comment_only_lists_with_usage_exit() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let empty_file = sandbox.path().join("empty.txt");
+        fs::write(&empty_file, "# only a comment\n   \n").expect("write comment-only file");
+
+        // Comment-only `--sources-from <file>` on `report` must exit 2 instead of falling
+        // through to `--current` detection.
+        let mut cursor = io::Cursor::new(&b""[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "report",
+                "--sources-from",
+                empty_file.to_str().unwrap(),
+                "--no-default-sources",
+                "--no-cache",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Usage);
+        assert!(
+            String::from_utf8_lossy(&stderr)
+                .contains("--sources-from did not contain any source paths"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        // Empty `--sources-from -` via stdin also exits 2.
+        let mut cursor = io::Cursor::new(&b"\n\t\n"[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            ["urollup", "report", "--sources-from", "-", "--no-default-sources", "--no-cache"],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Usage);
+        assert!(
+            String::from_utf8_lossy(&stderr)
+                .contains("--sources-from did not contain any source paths"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    #[test]
+    fn read_list_input_rejects_oversized_and_non_regular_inputs_with_usage_exit() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+
+        // Oversized stdin exceeds MAX_LIST_INPUT_BYTES -> Exit::Usage (2).
+        let oversized = vec![b'a'; usize::try_from(super::MAX_LIST_INPUT_BYTES + 1).unwrap()];
+        let mut cursor = io::Cursor::new(oversized.as_slice());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            ["urollup", "report", "--sources-from", "-", "--no-default-sources", "--no-cache"],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Usage);
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("exceeds maximum size"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        // Oversized file via `read_list_input_with_limit` -> Exit::Usage (2).
+        let list_file = sandbox.path().join("list.txt");
+        fs::write(&list_file, "0123456789abcdef").expect("write list");
+        let mut empty_stdin = io::Cursor::new(&b""[..]);
+        let err =
+            super::read_list_input_with_limit(&list_file, &mut empty_stdin, "--sources-from", 8)
+                .expect_err("must reject file over byte cap");
+        assert_eq!(err.exit, Exit::Usage);
+        assert!(err.message.contains("exceeds maximum size"), "{}", err.message);
+
+        // Directory passed as list file -> Exit::Usage (2).
+        let mut cursor = io::Cursor::new(&b""[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "report",
+                "--sources-from",
+                sandbox.path().to_str().unwrap(),
+                "--no-default-sources",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Usage);
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("must be a regular file"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        // FIFO passed as list file -> Exit::Usage (2) without blocking.
+        #[cfg(unix)]
+        {
+            let fifo = sandbox.path().join("list.fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+            assert!(made.success(), "mkfifo creates FIFO");
+            let mut cursor = io::Cursor::new(&b""[..]);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let exit = super::run_with_stdin(
+                [
+                    "urollup",
+                    "report",
+                    "--sessions-from",
+                    fifo.to_str().unwrap(),
+                    "--no-default-sources",
+                ],
+                &mut cursor,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(exit, Exit::Usage);
+            assert!(
+                String::from_utf8_lossy(&stderr).contains("must be a regular file"),
+                "{}",
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_with_meta_cli_respects_antigravity_source_root_boundary_and_human_format_gate() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let ag_home = sandbox.path().join("antigravity");
+        let brain_root = ag_home.join("brain");
+        let conv_id = "44444444-4444-4444-8444-000000000001";
+        let logs_dir = brain_root.join(conv_id).join(".system_generated/logs");
+        fs::create_dir_all(&logs_dir).expect("logs dir");
+        fs::write(
+            logs_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-10-05T10:00:00Z","content":"Scoped CLI prompt"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-10-05T10:00:05Z","model":"gemini-4-neon-high","input_tokens":40,"cache_read_tokens":0,"output_tokens":10}"#,
+                "\n"
+            ),
+        )
+        .expect("write transcript");
+
+        let parent_db = ag_home.join("conversation_summaries.db");
+        let db = rusqlite::Connection::open(&parent_db).expect("open db");
+        db.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT,
+                title TEXT
+            )",
+            [],
+        )
+        .expect("create table");
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', '[\"file://localhost/Users/dev/secret?v=1#top\"]', '', 'Outside Root Title')",
+            [conv_id],
+        )
+        .expect("insert row");
+        drop(db);
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&parent_db, brain_root.join("conversation_summaries.db"))
+            .expect("create escaping symlink");
+
+        // Passing `--source <tmp>/antigravity/brain` must NOT escape to parent DB or follow
+        // the escaping symlink inside `brain`.
+        let mut cursor = io::Cursor::new(&b""[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "sessions",
+                "--source",
+                brain_root.to_str().unwrap(),
+                "--no-default-sources",
+                "--no-cache",
+                "--with-meta",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Success, "{}", String::from_utf8_lossy(&stderr));
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("json");
+        let meta = &doc["rows"][0]["meta"];
+        assert_eq!(meta["first_prompt"], "Scoped CLI prompt");
+        assert!(meta.get("title").is_none() || meta["title"].is_null(), "got {meta}");
+        assert!(meta.get("cwd").is_none() || meta["cwd"].is_null(), "got {meta}");
+
+        // Passing `--source <tmp>/antigravity` DOES allow its contained DB and decodes
+        // `file://localhost/...?v=1#top`.
+        let mut cursor = io::Cursor::new(&b""[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "sessions",
+                "--source",
+                ag_home.to_str().unwrap(),
+                "--no-default-sources",
+                "--no-cache",
+                "--with-meta",
+                "--format",
+                "json",
+                "--timezone",
+                "UTC",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Success, "{}", String::from_utf8_lossy(&stderr));
+        let doc: serde_json::Value = serde_json::from_slice(&stdout).expect("json");
+        let meta = &doc["rows"][0]["meta"];
+        assert_eq!(meta["title"], "Outside Root Title");
+        assert_eq!(meta["cwd"], "/Users/dev/secret");
+
+        // Human format (`--format table --with-meta`) succeeds cleanly while skipping meta peeks.
+        let mut cursor = io::Cursor::new(&b""[..]);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::run_with_stdin(
+            [
+                "urollup",
+                "sessions",
+                "--source",
+                ag_home.to_str().unwrap(),
+                "--no-default-sources",
+                "--no-cache",
+                "--with-meta",
+                "--format",
+                "table",
+                "--timezone",
+                "UTC",
+            ],
+            &mut cursor,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(exit, Exit::Success, "{}", String::from_utf8_lossy(&stderr));
+        let rendered = String::from_utf8_lossy(&stdout);
+        assert!(!rendered.contains("Outside Root Title"), "{rendered}");
     }
 }
