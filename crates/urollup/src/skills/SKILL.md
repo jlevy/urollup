@@ -63,12 +63,17 @@ urollup report --session <session-id-or-log-path> --scope descendants
 # Daily calendar rollup (trailing 14 active days)
 urollup daily --all --last 14
 
-# Per-session inventory (top 20 by token volume)
+# Per-session inventory (top 20 by token volume; add --with-meta for title/first_prompt/cwd in JSON/JSONL/YAML)
 urollup sessions --all --top 20
+urollup sessions --all --with-meta --format json --timezone UTC
 
-# Filter by agent, project, local date window, and timezone
+# Filter by agent, project globs, exclusion globs, local date window, and timezone
 urollup report --all --full --agent claude,codex --since 2026-12-01 --until 2026-12-31 --timezone UTC
-urollup report --project my-repo --full --format text
+urollup report --project "my-repo*" --exclude-project "tmp-*" --full --format text
+
+# Pipeable session and source lists (supports optional <selector>\t<since>[\t<until>] rows)
+urollup report --sessions-from sessions.tsv --format json --timezone UTC
+urollup report --all --sources-from roots.txt --no-default-sources
 
 # Machine-readable structured outputs for scripts or analysis
 urollup report --all --full --format json
@@ -78,6 +83,12 @@ urollup report --all --full --format markdown --top 20
 
 # Isolated run against explicit log roots or files only
 urollup report --all --source <log-root-or-file> --no-default-sources
+
+# Multi-host / remote-VM rollup via local rsync mirror + UROLLUP_EXTRA_SOURCES
+rsync -az vm1:~/.claude/projects/ ~/urollup-remotes/vm1/claude/projects/
+rsync -az vm1:~/.codex/sessions/ ~/urollup-remotes/vm1/codex/sessions/
+export UROLLUP_EXTRA_SOURCES="$HOME/urollup-remotes/vm1/claude:$HOME/urollup-remotes/vm1/codex"
+urollup report --all --full --format text --top 20
 ```
 
 Run `urollup --help` or `urollup <command> --help` for the complete flag reference.
@@ -86,12 +97,13 @@ Run `urollup --help` or `urollup <command> --help` for the complete flag referen
 
 | Surface | Options |
 | --- | --- |
-| Commands | `report` (default `--current`, or `--all` with `--source` or `--project`), `daily` (default `--all`), `sessions` (default `--all`), `skill` (`--install`, `--user`, `--agent-base <DIR>`) |
-| Selection | `--current`, `--session <SELECTOR>` (repeatable), `--all`, `--scope self\|descendants`, `--agent claude\|codex\|antigravity` (repeatable/comma), `--project <PROJECT>` (repeatable/comma; `unknown` matches unattributed threads), `--since <DATE_OR_INSTANT>`, `--until <DATE_OR_INSTANT>`, `--timezone <IANA>` |
+| Commands | `report` (default `--current`, or `--all` with `--source`, `--sources-from`, `--project`, or `--exclude-project`), `daily` (default `--all`), `sessions` (default `--all`), `skill` (`--install`, `--user`, `--agent-base <DIR>`) |
+| Selection | `--current`, `--session <SELECTOR>` (repeatable), `--sessions-from <PATH\|->` (repeatable; `#` comments, blank lines, optional `\t<since>[\t<until>]`), `--all`, `--scope self\|descendants`, `--agent claude\|codex\|antigravity` (repeatable/comma), `--project <PATTERN>` / `--exclude-project <PATTERN>` (repeatable/comma `*`/`?` globs; `unknown` matches unattributed threads), `--since <DATE_OR_INSTANT>`, `--until <DATE_OR_INSTANT>`, `--timezone <IANA>` |
 | Views (`report`) | `--full` (shorthand for `--view full`), `--view summary,breakdowns,daily,agents,sessions,full`, `--group-by agent,project,account,model,effort` |
+| Sessions Metadata | `sessions` structured rows expose `source_path`, `source_paths`, `parent_thread`, `parent_session`; pass `--with-meta` (off by default) to opt into `meta` (`title`, `first_prompt`, `cwd`) |
 | Row Bounds | `--last <N\|all>` (`daily`, or `report` with `daily`/`agents`/`full`; `--full` defaults to trailing 14 active days unless `--last` or `--since`/`--until` is set), `--top <N>` (`report` and `sessions`; rolls remaining rows into an `other` row in human/Markdown output while keeping JSON/JSONL/YAML complete) |
 | Formats | `--format table\|text\|markdown\|md\|json\|jsonl\|yaml`, `--bar-size <N>` (default `10` for `text`, `0` for `table`; `0` hides bars; 8-step fractional Unicode bars, peak-scaled on `daily`), `--exact` (exact comma-separated token integers in human/Markdown output instead of scaled `K`/`M`/`B`/`T` units), `--compact`, `--no-cost`, `--color auto\|always\|never`, `--no-progress` |
-| Pricing & Sources | `--require-priced`, `--source <PATH>` (repeatable), `--no-default-sources`, `--max-ram <SIZE\|PCT>`, `--max-rows <N>` |
+| Pricing, Cache & Sources | `--prices <PATH>` (alias `--pricing-file`, repeatable `urollup:PriceTable/v1` JSON override), `--require-priced`, `--source <PATH>` (repeatable), `--sources-from <PATH\|->` (repeatable), `--no-default-sources`, `--no-cache`, `--rebuild-cache`, `--max-ram <SIZE\|PCT>`, `--max-rows <N>` |
 
 Key behavioral rules:
 
@@ -109,7 +121,11 @@ Key behavioral rules:
 - `--since` accepts `YYYY-MM-DD` (inclusive local start of day) or RFC 3339 timestamps;
   `--until` accepts `YYYY-MM-DD` (inclusive local end of day) or RFC 3339 timestamps
   (exclusive).
-- `UROLLUP_JOBS=<1..256>` tunes parallel decode workers; `UROLLUP_MAX_RAM` sets the
+- `UROLLUP_EXTRA_SOURCES` adds OS-separated extra source roots alongside default
+  discovery (ignored when `--no-default-sources` is set).
+  `UROLLUP_CACHE_DIR` overrides the local SQLite discovery cache directory (`--no-cache`
+  disables it; `--rebuild-cache` resets it).
+  `UROLLUP_JOBS=<1..256>` tunes parallel decode workers; `UROLLUP_MAX_RAM` sets the
   default per-agent observation row ceiling (default: 25% of physical RAM, or 2 GiB
   fallback); `UROLLUP_STATS=1` prints privacy-safe phase timings and row counts to
   stderr.
@@ -132,11 +148,13 @@ Always check these invariants before reporting or automating on `urollup` output
   present). `reasoning` is a subset of `output` (never add it to `total`). `cache_write`
   partitions across `cache_write_5m`, `cache_write_1h`, and `cache_write_unspecified`.
 - **List-price estimates vs billing**: cost figures are offline API list-price estimates
-  from the embedded catalog (`urollup-2026.12`), not provider invoices or subscription
-  charges. Always check `pricing` coverage (`priced_requests`,
-  `default_assumed_requests`, `partially_priced_requests`, `unpriced_requests`,
-  `priced_tokens`, `unpriced_tokens`). Pass `--require-priced` when unpriced requests
-  must fail the command (exit `3`).
+  from the embedded catalog (`urollup-2026.12`) plus any custom JSON overrides passed
+  via `--prices <PATH>` (alias `--pricing-file`, `urollup:PriceTable/v1`, recorded under
+  `pricing.overrides` with `version` and `sha256`), not provider invoices or
+  subscription charges.
+  Always check `pricing` coverage (`priced_requests`, `default_assumed_requests`,
+  `partially_priced_requests`, `unpriced_requests`, `priced_tokens`, `unpriced_tokens`).
+  Pass `--require-priced` when unpriced requests must fail the command (exit `3`).
 - **Ownership, scope, and multi-model overlap**: `RequestCounts` splits requests by
   ownership into `owned`, `ambiguous`, and `unknown`; descendant inclusion is controlled
   by `--scope self|descendants` (while `inclusive_input_tokens` means

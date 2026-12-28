@@ -341,6 +341,7 @@ gives each dialect’s fields, counters and linkage.
 | Claude Code | `claude-stream` | Saved `claude -p --output-format stream-json` output | No |
 | Codex | `codex-rollout` | Thread rollouts, plain, zstd- or gzip-compressed, active or archived | Yes |
 | Codex | `codex-exec` | Saved `codex exec --json` output | No |
+| Gemini Antigravity | `antigravity` | Conversation transcripts (`transcript.jsonl`) and optional read-only `conversation_summaries.db` metadata under `~/.gemini/antigravity` | Yes |
 | Pi | `pi-session` | Tree-structured session files written by the `pi` coding agent | Yes, once validated |
 | Pi | `pi-events` | Saved `pi --mode json` output | No |
 | Gemini CLI | `gemini-session` | Append-only chat mutation logs for a main session or one subagent | Yes, once validated |
@@ -350,6 +351,7 @@ gives each dialect’s fields, counters and linkage.
 | --- | --- | --- | --- |
 | Claude Code | `~/.claude/projects`, and `$XDG_CONFIG_HOME/claude/projects` (default `~/.config/claude/projects`) when present | `CLAUDE_CONFIG_DIR`, reading its `projects/` | `UROLLUP_CLAUDE_CONFIG_DIRS` |
 | Codex | `~/.codex/sessions` and `~/.codex/archived_sessions` | `CODEX_HOME` | `UROLLUP_CODEX_HOMES` |
+| Gemini Antigravity | `~/.gemini/antigravity` | `ANTIGRAVITY_APP_DATA_DIR` | `UROLLUP_ANTIGRAVITY_DIRS` |
 | Pi | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` plus `sessions/` | `UROLLUP_PI_SESSION_DIRS` |
 | Gemini CLI | `~/.gemini/tmp`, whose `<project>/chats/` directories hold the sessions | `GEMINI_CLI_HOME`, reading its `.gemini/tmp` | `UROLLUP_GEMINI_DIRS` |
 
@@ -358,13 +360,15 @@ gives each dialect’s fields, counters and linkage.
   Harness run directories are described in [§2.6](#26-harness-captures).
 - **Precedence:** the urollup override wins, then the native variable, then the
   defaults. Overrides list paths joined by the platform path separator.
-  `--source` adds roots or artifacts; a directory it names is walked, and each file or
-  `*.urollup/` folder is identified by content, a dialect from its first records or an
-  artifact from its contract header; `--no-default-sources` removes defaults and
-  variables. A missing default root is skipped, and a missing root named by a flag or
-  variable exits 1. Locations no variable describes, such as Pi’s `--session-dir` or a
-  Pi `settings.json` `sessionDir` (flat directories that mix working directories), need
-  `--source`.
+  `UROLLUP_EXTRA_SOURCES` adds extra source roots alongside default discovery (ignored
+  when `--no-default-sources` is set).
+  `--source` and `--sources-from <file|->` add roots or artifacts; a directory they name
+  is walked, and each file or `*.urollup/` folder is identified by content, a dialect
+  from its first records or an artifact from its contract header; `--no-default-sources`
+  removes defaults, agent override variables, and `UROLLUP_EXTRA_SOURCES`. A missing
+  default root is skipped, and a missing root named by a flag or variable exits 1.
+  Locations no variable describes, such as Pi’s `--session-dir` or a Pi `settings.json`
+  `sessionDir` (flat directories that mix working directories), need `--source`.
 - **Gemini CLI project buckets:** a bucket is `tmp/<slug>`, the project basename
   slugified with a `-<n>` suffix on collision, and older releases used
   `tmp/<sha256 of the project root>`; the migration copies rather than moves, so both
@@ -446,10 +450,12 @@ rather than silently skipping data.
   detected.
 - A `.jsonl` file and its `.jsonl.zst` and `.jsonl.gz` twins are one logical source
   whose representation changed, not two sources; for a Codex rollout they share a thread
-  and rollout ID. The plain file is read first, then zstd, then gzip.
-  Each other file whose first record differs is reported as a different, unread source,
-  and one whose first record cannot be read, because its data does not decode or it
-  holds only an oversized record, is reported as unreadable.
+  and rollout ID. The plain file is read first, then zstd, then gzip; when a verified
+  compressed twin is more complete than a truncated plain file, urollup prefers the more
+  complete twin and records a `twin-extent-mismatch` (`source-incomplete`) coverage
+  failure (`uro-wwrr`). Each other file whose first record differs is reported as a
+  different, unread source, and one whose first record cannot be read, because its data
+  does not decode or it holds only an oversized record, is reported as unreadable.
   Only a file whose stream ends before its first record, as every prefix of a valid
   stream and so a compressor’s unfinished output does, is neither a verified twin nor a
   loss. When the file read has no complete record but another file of the source has one,
@@ -557,7 +563,10 @@ review decision ([§9.2](#structural-command-summary)).
 ### 2.5 Capture Store and Cache
 
 **Status:** Confirmed ([Decision 8](#decision-8-capture-store-and-cache) and
-[Decision 9](#decision-9-capture-scope)); cache reads are Later (Phase 2).
+[Decision 9](#decision-9-capture-scope)); the local rebuildable SQLite discovery
+metadata cache (`crates/urollup-core/src/cache.rs`, `discovery-v1.sqlite`,
+`UROLLUP_CACHE_DIR`, `--no-cache`, `--rebuild-cache`) is implemented in 0.1, while the
+durable capture store and capture-cache read path remain planned for later milestones.
 
 Captured records are kept in a durable local **capture store**, on by default.
 It preserves re-extractable usage data after agents delete their logs, so usage survives
@@ -1564,22 +1573,21 @@ Matching and coverage:
 - Codex records service tier only in `thread_settings_applied` events, which short
   rollouts can lack; pricing never takes a tier from an agent’s configuration files.
   That tier is the thread’s selected tier, not proof of the tier a request was sent
-  with; how a rate match treats that basis is decided under `uro-wuby`.
+  with; rate matching treats `TierBasis::ThreadSetting` as default-assumed.
 
 Updates and overrides:
 
 - Pricing never makes network requests.
 - Bundled rates change only through a reviewed table update with golden repricing tests,
   shipped in a release.
-- Users add or correct rates with YAML price files under the same
-  `urollup:PriceTable/v1` contract, passed with the repeatable `--prices` option or,
-  when none is passed, read from `prices.yaml` in the platform config directory named in
-  [§2.1](#source-manifest).
-  Override rows take precedence over bundled rows for the dates they cover, overlapping
-  override rows across files are rejected like overlaps within one table, and amounts
-  they price are labeled configured rates, not list prices.
-- Reports record the pricing basis: bundled table version and review date, plus each
-  override file’s fingerprint.
+- Users add or correct rates with `urollup:PriceTable/v1` override files passed with the
+  repeatable `--prices` (alias `--pricing-file`) option—implemented in 0.1 for JSON
+  (valid YAML 1.2) files, with config-directory `prices.yaml` auto-loading planned for a
+  later milestone ([§2.1](#source-manifest)). Override rows take precedence over bundled
+  rows for the dates they cover, overlapping override rows across files are rejected
+  like overlaps within one table, and reports record the pricing basis (bundled table
+  version and review date, plus each override file’s version and SHA-256 fingerprint
+  under `pricing.overrides`).
 - A staleness diagnostic appears when a report window ends more than 90 days after the
   table review date, because that release cannot know later price changes.
 
@@ -2114,8 +2122,9 @@ manifests written by urollup to pass `softschema validate` and
 
 ### 6.1 Workflows and Session Selection
 
-**Status:** Confirmed ([Decision 13](#decision-13-selection-defaults)); the
-`--sessions-from` and `--whole-sessions` flags are Candidate ([§9.1](#cli-surface)).
+**Status:** Confirmed ([Decision 13](#decision-13-selection-defaults));
+`--sessions-from`, `--sources-from`, `--project`, and `--exclude-project` are
+implemented in 0.1, while `--whole-sessions` remains Candidate ([§9.1](#cli-surface)).
 
 The research brief’s
 [common workflows](project/research/research-2026-09-13-portable-agent-usage.md#common-workflows)
@@ -2130,19 +2139,20 @@ Every reading command accepts these flags, which compile into the `QuerySpec`:
 | `--current` | The session running the command, detected as described in [§6.2](#62-current-session-detection) |
 | `--hook-input <file\|->` | The session named by Claude Code or Codex hook input JSON |
 | `--session <selector>` | A session by native ID, `thr-` ID or transcript path; repeatable |
-| `--sessions-from <file>` | Session selectors, one per line |
+| `--sessions-from <file\|->` | Session selectors, one per line (`#` comments and blank lines ignored), with optional tab-delimited `<selector>\t<since>[\t<until>]` per-selector time bounds |
 | `--latest` | The most recently active session for the working directory, by heuristic |
 | `--all` | Every discovered session on all dates |
-| `--agent claude\|codex\|pi\|gemini` | Sessions written by one agent; repeatable, with `pi` and `gemini` from Phase 2 |
+| `--agent claude\|codex\|antigravity\|pi\|gemini` | Sessions written by one agent; repeatable and comma-delimited, with `pi` and `gemini` from Phase 2 |
 | `--since`, `--until`, `--timezone` | Usage inside a half-open interval |
 | `--whole-sessions` | All usage of every session with usage inside the interval |
-| `--project <name>`, `--cwd <path>` | Sessions by logical project or recorded working directory |
-| `--source <path>`, `--sources-file <file>`, `--no-default-sources` | Extra roots, logs, summaries or bundles; a [source manifest](#source-manifest); and whether default roots are read |
+| `--project <name\|glob>`, `--exclude-project <name\|glob>`, `--cwd <path>` | Sessions by logical project (`*`/`?` globs, `unknown` for unattributed threads) or recorded working directory |
+| `--source <path>`, `--sources-from <file\|->`, `--sources-file <file>`, `--no-default-sources` | Extra roots, logs, summaries or bundles (and `UROLLUP_EXTRA_SOURCES`); a line-oriented source list; a [source manifest](#source-manifest); and whether default roots and `UROLLUP_EXTRA_SOURCES` are read |
 | `--scope self\|descendants` | Whether selected sessions bring their subagent trees |
 
 - Different flags intersect, and repeated values of one flag form a union.
-  Each command’s default selection is in the [command table](#63-commands); given only
-  `--source`, session commands select every session in those sources.
+  Each command’s default selection is in the [command table](#63-commands); given
+  `--source`, `--sources-from`, `--project`, or `--exclude-project`, `report` defaults
+  to `--all` across the matching sessions.
 - Time filters clip a session’s usage to the interval unless `--whole-sessions` is set.
   On summary input they clip to [15-minute bucket boundaries](#52-usage-summary-format)
   with a precision diagnostic.
@@ -2181,9 +2191,10 @@ in this order:
    thread) exits 1 as an unsaved session.
 2. **Agent environment:** `CLAUDE_CODE_SESSION_ID` for Claude Code, `CODEX_THREAD_ID`
    for Codex (the subagent’s own thread inside a subagent’s tools, with
-   `CODEX_SESSION_ID` as the root), and `PI_SESSION_FILE` for Pi, where `PI_SESSION_ID`
-   without `PI_SESSION_FILE` marks an unsaved session and exits 1 rather than searching
-   roots; `--agent` limits which variables count.
+   `CODEX_SESSION_ID` as the root), `ANTIGRAVITY_CONVERSATION_ID` for Gemini
+   Antigravity, and `PI_SESSION_FILE` for Pi, where `PI_SESSION_ID` without
+   `PI_SESSION_FILE` marks an unsaved session and exits 1 rather than searching roots;
+   `--agent` limits which variables count.
    Until the Pi adapters ship in Phase 2, a detected Pi session (`PI_SESSION_FILE` or
    `PI_SESSION_ID`) exits 2 with an unsupported-dialect diagnostic.
    Gemini CLI has no equivalent: its tool and MCP subprocesses get only the marker
@@ -2235,7 +2246,8 @@ input flag are Candidate ([§9.1](#cli-surface)), and so is `statusline`
 | Command | Output | Default selection | Phase |
 | --- | --- | --- | --- |
 | `sources` | Roots, dialects, coverage and earliest retained records | `--all` | 1 |
-| `sessions` | One row per session | `--all` | 1 |
+| `sessions` | One row per session (structured rows expose `source_path`, `source_paths`, `parent_thread`, `parent_session`, plus opt-in `--with-meta` for `title`, `first_prompt`, `cwd`) | `--all` | 1 |
+| `skill` | Print or install the embedded agent reporting skill (`--install`, `--user`, `--agent-base <DIR>`) | n/a | 1 (0.1) |
 | `daily`, `weekly`, `monthly` | Calendar rollups | `--all` | 1 |
 | `windows` | Usage by provider-recorded usage window | `--all` | 2 |
 | `report` | Session report: totals, breakdowns, sizes, tools and limitations | `--current` | 1 |
@@ -2280,9 +2292,10 @@ Candidate ([§9.1](#report-presentation) and [§9.1](#configuration-defaults)).
   `--group-by` covers project, account, model, effort, purpose and tool views, and
   `--annotation-set <file>` (Phase 2) adds a named annotation set
   ([§3.5](#35-purpose-and-annotations)).
-- **Formats:** `--format` selects terminal tables, JSON, JSONL, CSV or Markdown, plus
-  `summary` and `bundle` for `export` and `merge`, and `html` (Candidate,
-  [§9.1](#static-html-reports)).
+- **Formats:** `--format` selects `table`, `text`, `markdown` (`md`), `json`, `jsonl`,
+  or `yaml` in 0.1, plus planned `csv`, `summary`, `bundle`, and `html` (Candidate,
+  [§9.1](#static-html-reports)). `--exact` prints full comma-separated token integers in
+  human and Markdown output instead of scaled `K`/`M`/`B`/`T` units.
 - **Browsable HTML reports (Candidate, [§9.1](#static-html-reports)):** `--format html`
   with `--output <file>` writes one self-contained page: inline styles and scripts, no
   network requests, no server, openable from a file manager and shareable like any
@@ -2588,7 +2601,7 @@ installing the crate never needs Node, uv or Python:
 | Path | Content |
 | --- | --- |
 | `crates/urollup-core/schemas/` | Schemas compiled from `contracts/` ([§5.7](#57-contract-authoring-and-validation)) |
-| `crates/urollup/assets/` | Reporting skill text |
+| `crates/urollup/src/skills/SKILL.md` | Embedded reporting skill text |
 | `crates/urollup/assets/web/` | Built web bundle, included only by the `serve` feature; source in `web/` |
 | `contracts/`, `contracts/fixtures/` | Pydantic contract models and valid and invalid fixtures |
 | `scripts/check_contracts.py` | The contract gate behind `make contracts-check` |
@@ -2617,7 +2630,7 @@ The choices that shape the design:
 
 - **Workspace and toolchain:** the two crates in
   [§8.1](#81-workspace-and-crate-structure), with `serve` as a default-on feature of the
-  executable, Edition 2024, resolver 3, `rust-version = "1.85"`, an exact
+  executable, Edition 2024, resolver 3, `rust-version = "1.89"`, an exact
   `rust-toolchain.toml` pin shared with CI, and a release profile that keeps unwinding
   so a panicking `serve` handler does not end the process.
   The license is MIT.
@@ -2647,7 +2660,7 @@ The choices that shape the design:
   and toolchains, with first-party packages exempt from release age only.
   Every `deny.toml` ignore names a bead and a removal condition.
 - **Dev tooling already in place:** the root dev-only uv project (`pyproject.toml` and
-  `uv.lock`) pins `softschema==0.8.1` and `flowmark-rs==0.4.0`, its `uv.toml` sets
+  `uv.lock`) pins `softschema==0.11.0` and `flowmark-rs==0.4.0`, its `uv.toml` sets
   `exclude-newer = "14 days"` with first-party exemptions and is always passed as
   `uv --config-file uv.toml`, and `softschema skill --install` wrote the project skill
   in `.agents/skills/` and `.claude/skills/`, regenerated rather than edited when the
@@ -2692,16 +2705,16 @@ records how the engine reached this shape, with dated whole-history measurements
   another session’s directory, with the holding session’s family, even after Claude Code
   deletes the session’s own transcript and directory, or when they lie in another
   project directory or root.
-  The families themselves are still sibling paths, so across project directories and
-  roots the path of the session’s transcript does not reach the copy, and selecting the
-  copy by agent ID, path or `thr-` ID does not read the session’s transcript
-  (`uro-4v0g`). That session is read with the adapter’s line rule from the transcript’s
-  first complete lines, within one record’s worth of bytes; a transcript whose window
-  ends before a line names one stays in every narrowed selection.
+  Claude selection families are keyed by session-ID connected components across all
+  project directories and roots (`uro-4v0g`), so path, agent-ID, `<session>/<agent>`
+  (`uro-tn3n`), and `thr-` selectors reach copies consistently.
+  That session is read with the adapter’s line rule from the transcript’s first complete
+  lines, within one record’s worth of bytes; a transcript whose window ends before a
+  line names one stays in every narrowed selection.
   Identifying the dialect of a `--source` directory likewise skips files it cannot read.
-- **Parallel decoding:** Codex sources, then Claude Code sources, decode independently
-  on bounded worker threads that take sources heaviest first from one shared queue,
-  weighting compressed files by an assumed expansion.
+- **Parallel decoding:** Codex, Claude Code, and Gemini Antigravity sources decode
+  independently on bounded worker threads that take sources heaviest first from one
+  shared queue, weighting compressed files by an assumed expansion.
   The default is `min(available_parallelism, 8)` workers.
   `UROLLUP_JOBS` sets a count from 1 to 256; an empty value counts as unset, and any
   other value is a usage error.
@@ -2751,18 +2764,19 @@ records how the engine reached this shape, with dated whole-history measurements
   `--source` roots with `--no-default-sources`. It replaced the temporary 512 MiB input
   guard and its read budgets; per-record and sidecar size limits remain.
   No run spills to disk.
-  Before 0.1 acceptance, `uro-6pi8` must replace this incomplete estimate with
-  conservative process-wide admission covering both agents and peak construction
-  overlap. This is planned work, not current enforcement.
+  Admission slices 5–6 (`uro-6pi8`) wire Codex and Claude accounting into the memory
+  model; slices 7–8, `uro-z1h1` and `uro-erqo` are deferred post-0.1.0 per `uro-jzje`.
   The
   [accepted scale policy](project/specs/active/plan-2026-09-16-scalable-ingestion.md#accepted-scale-and-memory-policy-2026-09-27)
   requires safe early refusal for over-budget retained state; hybrid spill (`uro-924y`)
   is a follow-up for completing those histories.
 - **Run statistics:** `UROLLUP_STATS=1` writes `stats:` lines of `key=value` pairs to
   stderr after the command runs and before its output or error: the worker count, wall
-  time per phase (discovery, Claude Code ingest, Codex ingest, session index, and query
-  and render), per-agent source, observation, request, limit-observation and diagnostic
-  counts, and the total.
+  time per phase (discovery, Claude Code ingest, Codex ingest, Antigravity ingest,
+  session index, and query and render), discovery fast-path hits
+  (`discovery_fast_path`), SQLite metadata cache counters
+  (`cache hits=... misses=... pruned=... degraded=...`), per-agent source, observation,
+  request, limit-observation and diagnostic counts, and the total.
   A failed command prints only the phases it finished.
   The lines hold no paths, IDs or model names.
   Unset, empty or `0` disables statistics, and any other value is a usage error.
@@ -3854,11 +3868,12 @@ Sources and session selection, accepted by every reading command:
 | `--current` | Select the session running the command, from hook input or agent environment variables | [§6.2](#62-current-session-detection) | 1 (0.1); Pi and Gemini CLI in 2 |
 | `--hook-input` | Select the session named by Claude Code or Codex hook input JSON, and Gemini CLI’s from Phase 2 | [§6.2](#62-current-session-detection) | 1 (0.5); Gemini CLI in 2 |
 | `--session` | Select a session by native ID, `thr-` ID or transcript path; repeatable | [§6.1](#61-workflows-and-session-selection) | 1 (0.1) |
-| `--sessions-from` | Read session selectors from a file, one per line | [§6.1](#61-workflows-and-session-selection) | 1 (0.5), Candidate |
+| `--sessions-from` | Read session selectors from a file (`-` for stdin), one per line (`#` comments and blank lines ignored), with optional tab-delimited `<selector>\t<since>[\t<until>]` time bounds; repeatable | [§6.1](#61-workflows-and-session-selection) | 1 (0.1) |
 | `--latest` | Select the most recently active session for the working directory, the only guarded heuristic | [§6.2](#62-current-session-detection) | 1 (0.5) |
 | `--all` | Select every discovered session on all dates | [§6.1](#61-workflows-and-session-selection) | 1 (0.1) |
-| `--agent` | Select sessions written by one agent (`claude`, `codex`, `pi` or `gemini`), and choose among nested agents for `--current`; repeatable | [§6.1](#61-workflows-and-session-selection), [§6.2](#62-current-session-detection) | 1 (0.5); `pi` and `gemini` values in 2 |
-| `--project` | Select sessions by logical project name (repeatable and comma-delimited; `unknown` matches unattributed threads) | [§6.1](#61-workflows-and-session-selection), [§2.1](#projects-and-accounts) | 1 (0.1) |
+| `--agent` | Select sessions written by one agent (`claude`, `codex`, `antigravity`, and `pi`/`gemini` in Phase 2), and choose among nested agents for `--current`; repeatable and comma-delimited | [§6.1](#61-workflows-and-session-selection), [§6.2](#62-current-session-detection) | 1 (0.1); `pi` and `gemini` in 2 |
+| `--project` | Select sessions by logical project name or `*`/`?` glob (repeatable and comma-delimited; `unknown` matches unattributed threads) | [§6.1](#61-workflows-and-session-selection), [§2.1](#projects-and-accounts) | 1 (0.1) |
+| `--exclude-project` | Exclude sessions by logical project name or `*`/`?` glob (repeatable and comma-delimited; `unknown` matches unattributed threads) | [§6.1](#61-workflows-and-session-selection), [§2.1](#projects-and-accounts) | 1 (0.1) |
 | `--cwd` | Select sessions by recorded working directory | [§6.1](#61-workflows-and-session-selection) | 1 (0.5) |
 | `--since` | Start a half-open time interval; relative values resolve to an absolute instant | [§6.1](#61-workflows-and-session-selection), [§6.4](#64-queries-output-formats-and-streams) | 1 |
 | `--until` | End a half-open time interval; on summary input, bounds clip to 15-minute buckets | [§6.1](#61-workflows-and-session-selection), [§5.2](#52-usage-summary-format) | 1 |
@@ -3867,9 +3882,12 @@ Sources and session selection, accepted by every reading command:
 | `--last` | Limit `daily` or embedded `report` daily sections to the trailing N active dates (`N` or `all`) | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--whole-sessions` | Include all usage of every session with usage inside the interval | [§6.1](#61-workflows-and-session-selection) | 1 (0.5), Candidate |
 | `--scope` | Choose `self` or `descendants`, whether selected sessions bring their spawned subagent threads | [§4.2](#42-ownership-and-totals), [§6.1](#61-workflows-and-session-selection) | 1 (0.1) |
-| `--source` | Add a root, log, summary or bundle; the one input flag for every kind; repeatable | [§2.1](#21-dialects-and-discovery), [§6.3](#63-commands) | 1, Candidate |
+| `--source` | Add a root, log, summary or bundle; the one input flag for every kind; repeatable | [§2.1](#21-dialects-and-discovery), [§6.3](#63-commands) | 1 (0.1) |
+| `--sources-from` | Read source paths from a file (`-` for stdin), one per line (`#` comments and blank lines ignored); repeatable | [§2.1](#21-dialects-and-discovery), [§6.1](#61-workflows-and-session-selection) | 1 (0.1) |
 | `--sources-file` | Read a source manifest from a file instead of the config directory | [§2.1](#source-manifest) | 1 (0.2) |
-| `--no-default-sources` | Read no default roots or override variables | [§2.1](#21-dialects-and-discovery) | 1 |
+| `--no-default-sources` | Read only `--source` and `--sources-from` paths, ignoring default roots, override variables, and `UROLLUP_EXTRA_SOURCES` | [§2.1](#21-dialects-and-discovery) | 1 (0.1) |
+| `--max-ram` | Per-agent observation row ceiling sized from a byte size or percent of physical RAM (default `25%`, or `2 GiB` fallback; `UROLLUP_MAX_RAM`) | [§8.3](#uncached-engine) | 1 (0.1) |
+| `--max-rows` | Exact per-agent observation row ceiling (`>= 1`); stricter ceiling wins with `--max-ram` | [§8.3](#uncached-engine) | 1 (0.1) |
 
 Queries and output:
 
@@ -3886,7 +3904,9 @@ Queries and output:
 | `--sort` | Set the ordering of result rows | [§6.4](#64-queries-output-formats-and-streams) | 1 |
 | `--limit` | Cap the number of result rows | [§6.4](#64-queries-output-formats-and-streams) | 1 |
 | `--strict` | Exit 3 on any coverage gap, including unresolved usage | [§6.4](#64-queries-output-formats-and-streams), [§5.3](#53-exact-aggregation) | 1 (0.5), Candidate |
-| `--require-priced` | Exit 3 when any tokens are unpriced | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.4) |
+| `--require-priced` | Exit 3 when any tokens are unpriced | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
+| `--exact` | Print exact comma-separated token integers instead of scaled `K`/`M`/`B`/`T` units in human and Markdown output | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
+| `--with-meta` | Opt in on `sessions` to extract `title`, `first_prompt`, and `cwd` metadata (off by default for privacy) | [§6.3](#63-commands) | 1 (0.1) |
 | `--compact` | Force the narrow terminal table layout | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1) |
 | `--color` | Choose `auto`, `always` or `never` for human-facing terminal color; `NO_COLOR` turns it off unconditionally and `FORCE_COLOR` forces automatic mode | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1), Confirmed |
 | `--progress` | Choose `auto`, `always` or `never` for the interactive stderr progress indicator (`always` still requires an interactive terminal) | [§6.4](#64-queries-output-formats-and-streams) | 1 (0.1), Confirmed |
@@ -3913,8 +3933,8 @@ Capture store and cache:
 | `--capture` | Also capture raw logs passed with `--source` or listed as manifest artifacts | [§2.5](#25-capture-store-and-cache) | 1 (0.3) |
 | `--no-capture` | Neither write nor read the capture store for a run | [§2.5](#25-capture-store-and-cache) | 1 (0.3) |
 | `--capture-idle` | Set how long a source must be unmodified before capture, 5 minutes by default | [§2.5](#25-capture-store-and-cache) | 1 (0.3) |
-| `--no-cache` | Read original logs instead of cached records while still updating the store | [§2.5](#25-capture-store-and-cache) | 2 |
-| `--rebuild-cache` | Regenerate the selected sources’ store entries from their logs | [§2.5](#25-capture-store-and-cache) | 2 |
+| `--no-cache` | Disable reading and writing the local SQLite discovery metadata cache (and, in Phase 2, capture cache reads) | [§2.5](#25-capture-store-and-cache) | 1 (0.1); capture cache in 2 |
+| `--rebuild-cache` | Clear and rebuild the local SQLite discovery metadata cache (and, in Phase 2, capture cache entries) | [§2.5](#25-capture-store-and-cache) | 1 (0.1); capture cache in 2 |
 | `--verify-cache` | Hash the whole captured extent instead of running the default prefix check | [§2.5](#25-capture-store-and-cache) | 2 |
 
 Redaction and prices:
@@ -3923,7 +3943,15 @@ Redaction and prices:
 | --- | --- | --- | --- |
 | `--redact` | Choose the `paths`, `names` or `native-ids` export redaction profile, `paths` by default | [§5.5](#55-redaction) | 1 (0.2) |
 | `--redaction-key-file` | Read the key that the `names` and `native-ids` profiles need | [§5.5](#55-redaction) | 1 (0.2) |
-| `--prices` | Add a YAML price override file; repeatable | [§4.5](#45-price-table) | 1 (0.4) |
+| `--prices` | Add a `urollup:PriceTable/v1` JSON (YAML 1.2) price override file (alias `--pricing-file`); repeatable | [§4.5](#45-price-table) | 1 (0.1) |
+
+Skill installation (`urollup skill`):
+
+| Flag | Purpose | Home section | Phase |
+| --- | --- | --- | --- |
+| `--install` | Install the embedded `SKILL.md` into project or user agent skill directories | [§6.3](#63-commands) | 1 (0.1) |
+| `--user` | Target user-global skill directories instead of project-local directories | [§6.3](#63-commands) | 1 (0.1) |
+| `--agent-base` | Override the base directory for installed skills | [§6.3](#63-commands) | 1 (0.1) |
 
 Serving:
 

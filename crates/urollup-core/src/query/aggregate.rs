@@ -1,10 +1,15 @@
 //! Aggregation implementation for the public query records.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
+use rusqlite::config::DbConfig;
+use serde_json::Value;
 
 use crate::accounting::pricing::builtin::{builtin_price_table, default_pricing_policy};
 use crate::accounting::pricing::request::{RequestPrice, price_request};
@@ -20,14 +25,15 @@ use crate::ledger::identity::AnalyticalId;
 use crate::ledger::names::Name;
 use crate::ledger::tokens::TokenMeasures;
 use crate::selection::{Agent, IndexedSession, SessionIndex};
+use crate::sources::manifest::Representation;
 
 use super::{
     AgentReportSection, AggregateTotals, CacheSummary, CostSummary, CoverageSummary, DailyDocument,
     DailyRow, DailySection, DiagnosticSummary, GapSummary, GroupBy, GroupRow, LastDays,
     PricingOverrideSummary, PricingSummary, QueryError, QueryMetadata, QuerySource,
     REPORT_SCHEMA_VERSION, ReportDocument, ReportOptions, ReportView, RequestCounts,
-    ResolvedTimeZone, SessionRow, SessionsDocument, SessionsSection, SideTotals, SizeSummary,
-    TimeWindow, TokenCounts,
+    ResolvedTimeZone, SessionMetaInfo, SessionRow, SessionsDocument, SessionsSection, SideTotals,
+    SizeSummary, ThreadWindowMap, TimeWindow, TokenCounts,
 };
 
 #[derive(Clone, Copy)]
@@ -350,7 +356,7 @@ fn report_inner(
         selected_agents: selected_agents.as_ref(),
         total_source_count: sources.len(),
     };
-    let filter = RequestFilter::from_window(window);
+    let filter = RequestFilter::new(window, &metadata.per_thread_windows);
     let aggregate = aggregate_totals(sources, scope, filter)?;
     // The report reads the selected requests multiple times, so collect pointer-wide
     // references once along with per-source slices so `SelectedRequest` stays 8 bytes.
@@ -398,7 +404,7 @@ fn report_inner(
             selected,
             all,
             omit_inactive_in_window,
-            window,
+            filter,
             tz,
             price_table,
         )?;
@@ -446,16 +452,42 @@ fn report_inner(
 #[derive(Clone, Copy)]
 struct RequestFilter<'a> {
     window: TimeWindow,
+    per_thread: Option<&'a ThreadWindowMap>,
     min_local_date: Option<(Date, &'a ResolvedTimeZone)>,
 }
 
-impl RequestFilter<'_> {
-    const fn from_window(window: TimeWindow) -> Self {
-        Self { window, min_local_date: None }
+impl<'a> RequestFilter<'a> {
+    fn new(window: TimeWindow, per_thread: &'a ThreadWindowMap) -> Self {
+        Self {
+            window,
+            per_thread: (!per_thread.is_empty()).then_some(per_thread),
+            min_local_date: None,
+        }
     }
 
     fn matches(self, request: &Request) -> bool {
-        if !self.window.contains(request_timestamp(request)) {
+        let ts = request_timestamp(request);
+        let in_time = match self.per_thread {
+            Some(map) => match &request.ownership {
+                Ownership::Owned { thread } => match map.get(thread) {
+                    Some(windows) => windows.iter().any(|window| window.contains(ts)),
+                    None => self.window.contains(ts),
+                },
+                Ownership::Ambiguous { candidates } => {
+                    if candidates.iter().any(|candidate| map.contains_key(candidate)) {
+                        candidates.iter().any(|candidate| {
+                            map.get(candidate)
+                                .is_some_and(|windows| windows.iter().any(|w| w.contains(ts)))
+                        })
+                    } else {
+                        self.window.contains(ts)
+                    }
+                }
+                Ownership::Unknown => self.window.contains(ts),
+            },
+            None => self.window.contains(ts),
+        };
+        if !in_time {
             return false;
         }
         if let Some((min_date, tz)) = self.min_local_date {
@@ -661,7 +693,7 @@ pub fn daily_with_pricing(
     price_table: &PriceTable,
 ) -> Result<DailyDocument, QueryError> {
     let window = metadata.window;
-    let mut filter = RequestFilter::from_window(window);
+    let mut filter = RequestFilter::new(window, &metadata.per_thread_windows);
     if let Some(LastDays::Count(limit)) = last_days {
         let mut distinct_dates: BTreeSet<Date> = BTreeSet::new();
         for request in selected_requests(sources, selected, all, filter) {
@@ -851,7 +883,7 @@ pub fn sessions_with_pricing(
         selected_agents: selected_agents.as_ref(),
         total_source_count: sources.len(),
     };
-    let filter = RequestFilter::from_window(window);
+    let filter = RequestFilter::new(window, &metadata.per_thread_windows);
     let aggregate = aggregate_totals(sources, scope, filter)?;
     let selected_reqs: Vec<_> = selected_requests(sources, selected, all, filter).collect();
     let coverage = coverage_summary(sources, scope, &selected_reqs, &aggregate)?;
@@ -864,7 +896,7 @@ pub fn sessions_with_pricing(
         selected,
         all,
         omit_inactive_in_window,
-        window,
+        filter,
         timezone,
         price_table,
     )?;
@@ -885,7 +917,7 @@ fn build_session_rows(
     selected: &BTreeSet<AnalyticalId>,
     all: bool,
     omit_inactive_in_window: bool,
-    window: TimeWindow,
+    filter: RequestFilter<'_>,
     timezone: &ResolvedTimeZone,
     price_table: &PriceTable,
 ) -> Result<(Vec<SessionRow>, PricingSummary), QueryError> {
@@ -894,7 +926,7 @@ fn build_session_rows(
     // usage inside the window; otherwise retain every selected thread (including 0-request
     // sessions).
     let mut groups: BTreeMap<SessionGroup, SessionAccumulator> =
-        if window.is_active() && omit_inactive_in_window {
+        if filter.window.is_active() && omit_inactive_in_window {
             BTreeMap::new()
         } else {
             selected
@@ -915,7 +947,7 @@ fn build_session_rows(
             }
         }
         for request in source.ingested.ledger.requests.values() {
-            if !window.contains(request_timestamp(request)) {
+            if !filter.matches(request) {
                 continue;
             }
             match request.counting {
@@ -943,9 +975,7 @@ fn build_session_rows(
                 Counting::CopyOnly => {}
             }
         }
-        for selected_request in
-            source_requests(source.ingested, selected, all, RequestFilter::from_window(window))
-        {
+        for selected_request in source_requests(source.ingested, selected, all, filter) {
             let ownership = &selected_request.0.ownership;
             let group = match ownership {
                 Ownership::Owned { thread } => SessionGroup::Thread(thread.clone()),
@@ -996,6 +1026,16 @@ fn build_session_rows(
                 (Some(id), indexed, indexed.map(|session| session.agent).or(row.source), partial)
             }
         };
+        let source_paths: Vec<String> = indexed
+            .map(|session| {
+                session.source_paths.iter().map(|path| format_source_path(path)).collect()
+            })
+            .unwrap_or_default();
+        let source_path = source_paths.first().cloned();
+        let parent_id = thread.as_ref().and_then(|id| index.parent_of(id));
+        let parent_thread = parent_id.map(ToString::to_string);
+        let parent_session =
+            parent_id.and_then(|pid| index.get(pid)).and_then(IndexedSession::native_id);
         last_seen.push(row.last_seen);
         rows.push(SessionRow {
             thread: thread.map(|id| id.to_string()),
@@ -1003,6 +1043,11 @@ fn build_session_rows(
             agent: agent.map_or("unknown", Agent::token).to_owned(),
             project: indexed.and_then(|session| session.thread.project.value()).cloned(),
             primary_model: row.models.primary_model(),
+            source_path,
+            source_paths,
+            parent_thread,
+            parent_session,
+            meta: None,
             requests: row.totals.requests,
             tokens: TokenCounts::from_measures(row.totals.tokens)?,
             cost: cost_summary(&row.totals.cost),
@@ -1669,6 +1714,529 @@ fn checked_count(left: u64, right: u64, category: &'static str) -> Result<u64, Q
 
 fn usize_count(value: usize, category: &'static str) -> Result<u64, QueryError> {
     u64::try_from(value).map_err(|_| QueryError::CountOverflow(category))
+}
+
+/// Bounded byte window per source file when extracting opt-in `--with-meta` fields.
+const META_PEEK_BYTES: u64 = 256 * 1024;
+/// Maximum Unicode scalar characters retained in `title` and `first_prompt` before appending `"..."`.
+const META_MAX_TEXT_CHARS: usize = 200;
+/// Maximum byte length accepted for a `cwd` string extracted by `--with-meta`.
+const META_MAX_CWD_BYTES: usize = 4096;
+/// Maximum rows scanned from an Antigravity `conversation_summaries.db` table during `--with-meta`.
+const META_MAX_SUMMARY_DB_ROWS: usize = 1_000_000;
+
+/// Formats a discovered source file path with forward slashes while preserving Windows
+/// verbatim prefixes (`\\?\C:\...` -> `C:/...`, `\\?\UNC\server\share\...` ->
+/// `//server/share/...`) instead of corrupting `\\?\` into `//?/`.
+fn format_source_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\").or_else(|| raw.strip_prefix(r"\\?\unc\")) {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+        verbatim.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    }
+}
+
+/// Populates opt-in [`SessionMetaInfo`] (`title`, `first_prompt`, `cwd`) on `rows` via a
+/// bounded post-selection peek over each selected session's source files and (for
+/// Antigravity) `conversation_summaries.db` files strictly contained within
+/// `antigravity_roots`.
+///
+/// Only called when `--with-meta` is explicitly passed for structured output formats.
+/// Unowned rows and sessions with no extractable metadata keep `meta: None`. Read,
+/// decompression, JSON, and SQLite errors are ignored defensively so metadata extraction
+/// never aborts a completed `sessions` query.
+pub fn populate_session_meta(
+    rows: &mut [SessionRow],
+    index: &SessionIndex,
+    antigravity_roots: &[PathBuf],
+) {
+    let root_dbs: Vec<(PathBuf, PathBuf, PathBuf)> = antigravity_roots
+        .iter()
+        .filter_map(|root| {
+            crate::adapters::antigravity::discover_summary_db_for_root(root)
+                .map(|(canonical_root, db_path)| (root.clone(), canonical_root, db_path))
+        })
+        .collect();
+    // Batch Antigravity `conversation_summaries.db` lookups so each DB opens at most once.
+    let mut ag_wanted: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for row in rows.iter() {
+        let Some(thread_str) = row.thread.as_deref() else { continue };
+        let Ok(thread_id) = AnalyticalId::parse(thread_str) else { continue };
+        let Some(indexed) = index.get(&thread_id) else { continue };
+        if indexed.agent != Agent::Antigravity {
+            continue;
+        }
+        let Some(conv_id) = indexed.native_id() else { continue };
+        if let Some(db_path) = find_antigravity_summary_db(&indexed.source_paths, &root_dbs) {
+            ag_wanted.entry(db_path).or_default().insert(conv_id);
+        }
+    }
+    let ag_db_cache: BTreeMap<PathBuf, BTreeMap<String, AntigravityDbMeta>> = ag_wanted
+        .into_iter()
+        .map(|(db_path, wanted)| {
+            let loaded = load_antigravity_db_meta(&db_path, &wanted);
+            (db_path, loaded)
+        })
+        .collect();
+
+    for row in rows.iter_mut() {
+        let Some(thread_str) = row.thread.as_deref() else { continue };
+        let Ok(thread_id) = AnalyticalId::parse(thread_str) else { continue };
+        let Some(indexed) = index.get(&thread_id) else { continue };
+        let info = match indexed.agent {
+            Agent::Claude => extract_claude_meta(&indexed.source_paths),
+            Agent::Codex => extract_codex_meta(&indexed.source_paths),
+            Agent::Antigravity => extract_antigravity_meta(indexed, &root_dbs, &ag_db_cache),
+            Agent::Pi => SessionMetaInfo::default(),
+        };
+        row.meta = (!info.is_empty()).then_some(info);
+    }
+}
+
+fn normalize_meta_text(raw: &str) -> Option<String> {
+    let mut normalized = String::new();
+    let mut chars_written = 0_usize;
+    let mut truncated = false;
+    for word in raw.split_whitespace() {
+        if !normalized.is_empty() {
+            if chars_written >= META_MAX_TEXT_CHARS {
+                truncated = true;
+                break;
+            }
+            normalized.push(' ');
+            chars_written += 1;
+        }
+        for ch in word.chars() {
+            if chars_written >= META_MAX_TEXT_CHARS {
+                truncated = true;
+                break;
+            }
+            normalized.push(ch);
+            chars_written += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    if truncated {
+        normalized.push_str("...");
+    }
+    Some(normalized)
+}
+
+fn normalize_meta_cwd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > META_MAX_CWD_BYTES {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn logical_stem(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    if let Some(name) = name {
+        let stripped = name
+            .strip_suffix(".jsonl.zst")
+            .or_else(|| name.strip_suffix(".jsonl.gz"))
+            .or_else(|| name.strip_suffix(".jsonl"));
+        if let Some(stem) = stripped {
+            return path.with_file_name(stem);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn read_bounded_lines(path: &Path, max_bytes: u64, mut on_line: impl FnMut(&[u8]) -> bool) -> bool {
+    let Ok(Some(file)) = crate::sources::reader::open_regular_file(path) else {
+        return false;
+    };
+    let representation = Representation::of_path(path).unwrap_or(Representation::Plain);
+    let admission = crate::ledger::admission::MemoryAdmission::unlimited();
+    let Ok(decoded) = crate::sources::reader::decode(file, representation, &admission) else {
+        return false;
+    };
+    let mut buffered = decoded.take(max_bytes);
+    let mut line = Vec::new();
+    let mut read_any = false;
+    loop {
+        line.clear();
+        match buffered.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                read_any = true;
+                while matches!(line.last(), Some(b'\n' | b'\r')) {
+                    line.pop();
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                if !on_line(&line) {
+                    break;
+                }
+            }
+        }
+    }
+    read_any
+}
+
+fn extract_text_content(value: &Value, allow_input_text: bool) -> Option<String> {
+    match value {
+        Value::String(text) => normalize_meta_text(text),
+        Value::Array(blocks) => {
+            let mut joined = String::new();
+            for block in blocks {
+                let text = match block {
+                    Value::String(text) => Some(text.as_str()),
+                    Value::Object(obj) => {
+                        let kind = obj.get("type").and_then(Value::as_str);
+                        let valid_kind = match kind {
+                            None | Some("text") => true,
+                            Some("input_text") => allow_input_text,
+                            Some(_) => false,
+                        };
+                        if valid_kind { obj.get("text").and_then(Value::as_str) } else { None }
+                    }
+                    Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => None,
+                };
+                if let Some(piece) = text.map(str::trim).filter(|s| !s.is_empty()) {
+                    if !joined.is_empty() {
+                        joined.push(' ');
+                    }
+                    joined.push_str(piece);
+                }
+            }
+            normalize_meta_text(&joined)
+        }
+        Value::Object(obj) => obj.get("text").and_then(Value::as_str).and_then(normalize_meta_text),
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
+}
+
+fn extract_claude_meta(paths: &[PathBuf]) -> SessionMetaInfo {
+    let mut custom_title: Option<String> = None;
+    let mut summary_title: Option<String> = None;
+    let mut first_prompt: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut seen_stems: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for path in paths {
+        let stem = logical_stem(path);
+        if seen_stems.contains(&stem) {
+            continue;
+        }
+        let ok = read_bounded_lines(path, META_PEEK_BYTES, |line| {
+            let Ok(value) = serde_json::from_slice::<Value>(line) else {
+                return true;
+            };
+            if cwd.is_none()
+                && let Some(raw_cwd) = value.get("cwd").and_then(Value::as_str)
+            {
+                cwd = normalize_meta_cwd(raw_cwd);
+            }
+            match value.get("type").and_then(Value::as_str) {
+                Some("custom-title") => {
+                    if let Some(title) = value
+                        .get("customTitle")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_meta_text)
+                    {
+                        custom_title = Some(title);
+                    }
+                }
+                Some("summary") => {
+                    if summary_title.is_none()
+                        && let Some(summary) = value
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .and_then(normalize_meta_text)
+                    {
+                        summary_title = Some(summary);
+                    }
+                }
+                Some("user") => {
+                    if first_prompt.is_none()
+                        && value.get("isMeta").and_then(Value::as_bool) != Some(true)
+                        && let Some(content) = value.get("message").and_then(|m| m.get("content"))
+                    {
+                        first_prompt = extract_text_content(content, false);
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+        if ok {
+            seen_stems.insert(stem);
+        }
+    }
+
+    SessionMetaInfo { title: custom_title.or(summary_title), first_prompt, cwd }
+}
+
+fn extract_codex_meta(paths: &[PathBuf]) -> SessionMetaInfo {
+    let mut meta_cwd: Option<String> = None;
+    let mut turn_cwd: Option<String> = None;
+    let mut event_prompt: Option<String> = None;
+    let mut response_prompt: Option<String> = None;
+    let mut seen_stems: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for path in paths {
+        let stem = logical_stem(path);
+        if seen_stems.contains(&stem) {
+            continue;
+        }
+        let ok = read_bounded_lines(path, META_PEEK_BYTES, |line| {
+            let Ok(value) = serde_json::from_slice::<Value>(line) else {
+                return true;
+            };
+            let Some(payload) = value.get("payload") else {
+                return true;
+            };
+            match value.get("type").and_then(Value::as_str) {
+                Some("session_meta") => {
+                    if meta_cwd.is_none()
+                        && let Some(raw) = payload.get("cwd").and_then(Value::as_str)
+                    {
+                        meta_cwd = normalize_meta_cwd(raw);
+                    }
+                }
+                Some("turn_context") => {
+                    if turn_cwd.is_none()
+                        && let Some(raw) = payload.get("cwd").and_then(Value::as_str)
+                    {
+                        turn_cwd = normalize_meta_cwd(raw);
+                    }
+                }
+                Some("event_msg") => {
+                    if event_prompt.is_none()
+                        && payload.get("type").and_then(Value::as_str) == Some("user_message")
+                        && let Some(msg) = payload.get("message").and_then(Value::as_str)
+                    {
+                        event_prompt = normalize_meta_text(msg);
+                    }
+                }
+                Some("response_item") => {
+                    if response_prompt.is_none()
+                        && payload.get("type").and_then(Value::as_str) == Some("message")
+                        && payload.get("role").and_then(Value::as_str) == Some("user")
+                        && let Some(content) = payload.get("content")
+                    {
+                        response_prompt = extract_text_content(content, true);
+                    }
+                }
+                _ => {}
+            }
+            !(meta_cwd.is_some() && event_prompt.is_some())
+        });
+        if ok {
+            seen_stems.insert(stem);
+        }
+    }
+
+    SessionMetaInfo {
+        title: None,
+        first_prompt: event_prompt.or(response_prompt),
+        cwd: meta_cwd.or(turn_cwd),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct AntigravityDbMeta {
+    title: Option<String>,
+    cwd: Option<String>,
+}
+
+fn find_antigravity_summary_db(
+    paths: &[PathBuf],
+    root_dbs: &[(PathBuf, PathBuf, PathBuf)],
+) -> Option<PathBuf> {
+    if root_dbs.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, &PathBuf)> = None;
+    for path in paths {
+        let canonical = fs::canonicalize(path).ok();
+        for (raw_root, canonical_root, db_path) in root_dbs {
+            let matches = match canonical.as_deref() {
+                Some(canon) => canon.starts_with(canonical_root),
+                None => path.starts_with(raw_root) || path.starts_with(canonical_root),
+            };
+            if matches {
+                let depth = canonical_root.components().count();
+                if best.is_none_or(|(best_depth, _)| depth > best_depth) {
+                    best = Some((depth, db_path));
+                }
+            }
+        }
+    }
+    best.map(|(_, db_path)| db_path.clone())
+}
+
+fn load_antigravity_db_meta(
+    db_path: &Path,
+    wanted: &BTreeSet<String>,
+) -> BTreeMap<String, AntigravityDbMeta> {
+    let mut result = BTreeMap::new();
+    if wanted.is_empty() {
+        return result;
+    }
+    let Ok(conn) = crate::adapters::antigravity::open_readonly_sqlite(db_path) else {
+        return result;
+    };
+    if conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).is_err()
+        || conn
+            .execute_batch(
+                "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 2000;",
+            )
+            .is_err()
+    {
+        return result;
+    }
+    let Ok(table_sql) = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'",
+        [],
+        |row| row.get::<_, String>(0),
+    ) else {
+        return result;
+    };
+    if table_sql.trim_start().to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE") {
+        return result;
+    }
+    let mut columns = BTreeSet::new();
+    let Ok(mut pragma) = conn.prepare("PRAGMA table_info(conversation_summaries)") else {
+        return result;
+    };
+    let Ok(mut pragma_rows) = pragma.query([]) else {
+        return result;
+    };
+    while let Ok(Some(row)) = pragma_rows.next() {
+        if let Ok(name) = row.get::<_, String>(1) {
+            columns.insert(name);
+        }
+    }
+    drop(pragma_rows);
+    drop(pragma);
+    if !columns.contains("conversation_id") {
+        return result;
+    }
+    let has_title = columns.contains("title");
+    let has_summary = columns.contains("summary");
+    let has_workspaces = columns.contains("workspace_uris");
+    if !has_title && !has_summary && !has_workspaces {
+        return result;
+    }
+    let title_expr = if has_title { "substr(title, 1, 65537)" } else { "NULL" };
+    let summary_expr = if has_summary { "substr(summary, 1, 65537)" } else { "NULL" };
+    let workspace_expr = if has_workspaces { "substr(workspace_uris, 1, 65537)" } else { "NULL" };
+    let sql = format!(
+        "SELECT substr(conversation_id, 1, 65537), {title_expr}, {summary_expr}, {workspace_expr} \
+         FROM conversation_summaries"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return result;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return result;
+    };
+    let mut scanned = 0_usize;
+    while let Ok(Some(row)) = rows.next() {
+        scanned = scanned.saturating_add(1);
+        if scanned > META_MAX_SUMMARY_DB_ROWS {
+            break;
+        }
+        let Ok(conv_id) = row.get::<_, String>(0) else { continue };
+        if !wanted.contains(&conv_id) || result.contains_key(&conv_id) {
+            continue;
+        }
+        let title_col = row.get::<_, Option<String>>(1).ok().flatten();
+        let summary_col = row.get::<_, Option<String>>(2).ok().flatten();
+        let workspaces_col = row.get::<_, Option<String>>(3).ok().flatten();
+        let title = title_col
+            .as_deref()
+            .and_then(normalize_meta_text)
+            .or_else(|| summary_col.as_deref().and_then(normalize_meta_text));
+        let cwd = workspaces_col.as_deref().and_then(extract_first_workspace_cwd);
+        result.insert(conv_id, AntigravityDbMeta { title, cwd });
+        if result.len() == wanted.len() {
+            break;
+        }
+    }
+    result
+}
+
+fn extract_first_workspace_cwd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_uri = if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+        items.into_iter().find_map(|item| match item {
+            Value::String(s) if !s.trim().is_empty() => Some(s),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Array(_)
+            | Value::Object(_) => None,
+        })
+    } else {
+        Some(trimmed.to_owned())
+    }?;
+    let decoded = crate::adapters::antigravity::decode_file_uri_path(&first_uri);
+    normalize_meta_cwd(&decoded)
+}
+
+fn extract_antigravity_meta(
+    indexed: &IndexedSession,
+    root_dbs: &[(PathBuf, PathBuf, PathBuf)],
+    db_cache: &BTreeMap<PathBuf, BTreeMap<String, AntigravityDbMeta>>,
+) -> SessionMetaInfo {
+    let db_meta = indexed
+        .native_id()
+        .and_then(|conv_id| {
+            find_antigravity_summary_db(&indexed.source_paths, root_dbs)
+                .and_then(|db_path| db_cache.get(&db_path))
+                .and_then(|entries| entries.get(&conv_id))
+        })
+        .cloned()
+        .unwrap_or_default();
+
+    let mut first_prompt: Option<String> = None;
+    let mut seen_stems: BTreeSet<PathBuf> = BTreeSet::new();
+    for path in &indexed.source_paths {
+        if first_prompt.is_some() {
+            break;
+        }
+        let stem = logical_stem(path);
+        if seen_stems.contains(&stem) {
+            continue;
+        }
+        let ok = read_bounded_lines(path, META_PEEK_BYTES, |line| {
+            let Ok(value) = serde_json::from_slice::<Value>(line) else {
+                return true;
+            };
+            if value.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+                && let Some(content) = value.get("content")
+            {
+                first_prompt = extract_text_content(content, true);
+                if first_prompt.is_some() {
+                    return false;
+                }
+            }
+            true
+        });
+        if ok {
+            seen_stems.insert(stem);
+        }
+    }
+
+    SessionMetaInfo { title: db_meta.title, first_prompt, cwd: db_meta.cwd }
 }
 
 #[cfg(test)]
@@ -3401,5 +3969,450 @@ mod tests {
         assert_eq!(summary.code, "source-incomplete");
         assert_eq!(summary.count, 28, "exact total count across all diagnostics must be preserved");
         assert_eq!(summary.detail, "detail-a; detail-b; detail-c; detail-d; detail-e; and 2 more");
+    }
+
+    #[test]
+    fn time_window_intersect_handles_open_overlapping_and_disjoint_bounds() {
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let open = TimeWindow::default();
+        let w1 = TimeWindow::parse(Some("2026-10-01T10:00:00Z"), Some("2026-10-01T14:00:00Z"), &tz)
+            .unwrap();
+        let w2 = TimeWindow::parse(Some("2026-10-01T12:00:00Z"), Some("2026-10-01T16:00:00Z"), &tz)
+            .unwrap();
+        let disjoint = TimeWindow::parse(Some("2026-10-01T14:00:00Z"), None, &tz).unwrap();
+
+        assert_eq!(open.intersect(w1), Some(w1));
+        assert_eq!(w1.intersect(open), Some(w1));
+        assert_eq!(
+            w1.intersect(w2),
+            Some(
+                TimeWindow::parse(Some("2026-10-01T12:00:00Z"), Some("2026-10-01T14:00:00Z"), &tz)
+                    .unwrap()
+            )
+        );
+        assert_eq!(w1.intersect(disjoint), None);
+    }
+
+    #[test]
+    fn normalize_meta_text_collapses_whitespace_and_truncates_unicode_safely() {
+        assert_eq!(super::normalize_meta_text("   \n\t  "), None);
+        assert_eq!(
+            super::normalize_meta_text("  hello \n\t  world  "),
+            Some("hello world".to_owned())
+        );
+        let exact = "é".repeat(super::META_MAX_TEXT_CHARS);
+        assert_eq!(super::normalize_meta_text(&exact), Some(exact.clone()));
+        let over = format!("{exact}z");
+        assert_eq!(super::normalize_meta_text(&over), Some(format!("{exact}...")));
+    }
+
+    #[test]
+    fn populate_session_meta_reads_gz_zst_and_defensive_sqlite_without_touching_unowned() {
+        use std::io::Write as _;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+
+        // Claude gzip-compressed transcript with isMeta skip, summary, custom-title, and cwd.
+        let claude_dir = sandbox.path().join("claude/projects/-Users-dev-repo");
+        std::fs::create_dir_all(&claude_dir).expect("claude dir");
+        let gz_path = claude_dir.join("cl-gz.jsonl.gz");
+        let mut gz = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gz_path).expect("gz file"),
+            flate2::Compression::default(),
+        );
+        writeln!(gz, r#"{{"type":"summary","summary":"Fallback summary"}}"#).unwrap();
+        writeln!(
+            gz,
+            r#"{{"type":"user","isMeta":true,"sessionId":"cl-gz","cwd":"/Users/dev/repo","message":{{"role":"user","content":"hidden meta prompt"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            gz,
+            r#"{{"type":"user","sessionId":"cl-gz","cwd":"/Users/dev/repo","message":{{"role":"user","content":[{{"type":"text","text":"First\n  real   prompt"}}]}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            gz,
+            r#"{{"type":"assistant","uuid":"u1","sessionId":"cl-gz","requestId":"r1","cwd":"/Users/dev/repo","timestamp":"2026-10-05T10:00:00Z","message":{{"id":"m1","model":"claude-opus-5-5","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+        )
+        .unwrap();
+        writeln!(gz, r#"{{"type":"custom-title","customTitle":"Renamed   Session"}}"#).unwrap();
+        gz.finish().unwrap();
+
+        // Codex zstd-compressed rollout with response_item fallback and session_meta cwd.
+        let codex_dir = sandbox.path().join("codex/sessions/2026/10/05");
+        std::fs::create_dir_all(&codex_dir).expect("codex dir");
+        let cx_id = "019f0000-0000-7000-8000-009100000001";
+        let zst_path = codex_dir.join(format!("rollout-2026-10-05T10-00-00-{cx_id}.jsonl.zst"));
+        let mut zst =
+            zstd::stream::write::Encoder::new(std::fs::File::create(&zst_path).unwrap(), 1)
+                .unwrap();
+        writeln!(
+            zst,
+            r#"{{"timestamp":"2026-10-05T10:00:00Z","type":"session_meta","payload":{{"id":"{cx_id}","cwd":"/Users/dev/codex-repo"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            zst,
+            r#"{{"timestamp":"2026-10-05T10:00:01Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Codex   fallback prompt"}}]}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            zst,
+            r#"{{"timestamp":"2026-10-05T10:00:02Z","type":"turn_context","payload":{{"cwd":"/Users/dev/codex-repo","model":"gpt-5.4"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            zst,
+            r#"{{"timestamp":"2026-10-05T10:00:03Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":25}},"last_token_usage":{{"input_tokens":20,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":25}}}}}}}}"#
+        )
+        .unwrap();
+        zst.finish().unwrap();
+
+        // Antigravity transcript + DB with ONLY `summary` and `workspace_uris` (no `title` column!).
+        let ag_home = sandbox.path().join("antigravity");
+        let ag_id = "22222222-2222-4222-8222-000000000001";
+        let ag_logs = ag_home.join("brain").join(ag_id).join(".system_generated/logs");
+        std::fs::create_dir_all(&ag_logs).unwrap();
+        std::fs::write(
+            ag_logs.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-10-05T10:00:00Z","content":"Investigate\tcache   hit rate"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-10-05T10:00:05Z","model":"gemini-4-neon-high","input_tokens":30,"cache_read_tokens":0,"output_tokens":5}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(ag_home.join("conversation_summaries.db")).unwrap();
+        db.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT,
+                summary TEXT
+            )",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', '[\"file:///Users/dev/my%20repo\"]', '', 'AG Summary Title')",
+            [ag_id],
+        )
+        .unwrap();
+        drop(db);
+
+        let claude = claude_project::ingest_root(&sandbox.path().join("claude/projects")).unwrap();
+        let codex = codex_rollout::ingest_root(&sandbox.path().join("codex")).unwrap();
+        let ag = crate::adapters::antigravity::ingest_root(&ag_home).unwrap();
+        let mut index = SessionIndex::default();
+        index.add(Agent::Claude, &claude).unwrap();
+        index.add(Agent::Codex, &codex).unwrap();
+        index.add(Agent::Antigravity, &ag).unwrap();
+
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let selected =
+            index.select(&SelectionQuery { all: true, ..SelectionQuery::default() }).unwrap();
+        let sources = [
+            QuerySource { agent: Agent::Claude, ingested: &claude },
+            QuerySource { agent: Agent::Codex, ingested: &codex },
+            QuerySource { agent: Agent::Antigravity, ingested: &ag },
+        ];
+        let mut doc = sessions(
+            &sources,
+            &index,
+            &selected,
+            true,
+            QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz),
+            &tz,
+        )
+        .unwrap();
+        assert!(doc.rows.iter().all(|row| row.meta.is_none()), "meta must be None by default");
+
+        super::populate_session_meta(&mut doc.rows, &index, &[ag_home]);
+        let by_agent =
+            |agent: &str| doc.rows.iter().find(|row| row.agent == agent).expect("row for agent");
+        let claude_meta = by_agent("claude").meta.as_ref().expect("claude meta");
+        assert_eq!(claude_meta.title.as_deref(), Some("Renamed Session"));
+        assert_eq!(claude_meta.first_prompt.as_deref(), Some("First real prompt"));
+        assert_eq!(claude_meta.cwd.as_deref(), Some("/Users/dev/repo"));
+
+        let codex_meta = by_agent("codex").meta.as_ref().expect("codex meta");
+        assert_eq!(codex_meta.title, None);
+        assert_eq!(codex_meta.first_prompt.as_deref(), Some("Codex fallback prompt"));
+        assert_eq!(codex_meta.cwd.as_deref(), Some("/Users/dev/codex-repo"));
+
+        let ag_meta = by_agent("antigravity").meta.as_ref().expect("ag meta");
+        assert_eq!(ag_meta.title.as_deref(), Some("AG Summary Title"));
+        assert_eq!(ag_meta.first_prompt.as_deref(), Some("Investigate cache hit rate"));
+        assert_eq!(ag_meta.cwd.as_deref(), Some("/Users/dev/my repo"));
+    }
+
+    #[test]
+    fn per_thread_windows_slice_individual_threads_consistently_across_report_daily_and_sessions() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let root = sandbox.path().join("projects/-Users-dev-proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("coord.jsonl"),
+            concat!(
+                r#"{"type":"assistant","uuid":"u1","sessionId":"coord","requestId":"r1","cwd":"/Users/dev/proj","timestamp":"2026-10-01T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"u2","sessionId":"coord","requestId":"r2","cwd":"/Users/dev/proj","timestamp":"2026-10-02T10:00:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":20}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("worker.jsonl"),
+            concat!(
+                r#"{"type":"assistant","uuid":"u3","sessionId":"worker","requestId":"r3","cwd":"/Users/dev/proj","timestamp":"2026-10-01T08:00:00Z","message":{"id":"m3","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":5}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let ingested = claude_project::ingest_root(&sandbox.path().join("projects")).unwrap();
+        let mut index = SessionIndex::default();
+        index.add(Agent::Claude, &ingested).unwrap();
+        let coord = index.resolve(std::ffi::OsStr::new("coord")).unwrap();
+        let worker = index.resolve(std::ffi::OsStr::new("worker")).unwrap();
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let sources = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+        let selected = BTreeSet::from([coord.clone(), worker.clone()]);
+        let mut per_thread = crate::query::ThreadWindowMap::new();
+        per_thread.insert(
+            coord.clone(),
+            vec![TimeWindow::parse(Some("2026-10-02T00:00:00Z"), None, &tz).unwrap()],
+        );
+        per_thread.insert(worker.clone(), vec![TimeWindow::default()]);
+
+        let meta = |cmd: &str| {
+            QueryMetadata::new(cmd, "session", Scope::SelfOnly, &tz)
+                .with_per_thread_windows(per_thread.clone())
+        };
+
+        let rep = report_with_options(
+            &sources,
+            &index,
+            &selected,
+            false,
+            meta("report"),
+            &tz,
+            &ReportOptions::default(),
+        )
+        .unwrap();
+        // coord keeps only r2 (220); worker keeps r3 (55) -> total 275 across 2 requests.
+        assert_eq!(rep.totals.requests.owned, 2);
+        assert_eq!(rep.totals.tokens.total, Some(275));
+
+        let day = daily(&sources, &index, &selected, false, meta("daily"), &tz).unwrap();
+        assert_eq!(day.rows.len(), 2);
+        assert_eq!(day.rows[0].date.as_deref(), Some("2026-10-01"));
+        assert_eq!(day.rows[0].tokens.total, Some(55));
+        assert_eq!(day.rows[1].date.as_deref(), Some("2026-10-02"));
+        assert_eq!(day.rows[1].tokens.total, Some(220));
+
+        let sess = sessions(&sources, &index, &selected, false, meta("sessions"), &tz).unwrap();
+        let coord_row =
+            sess.rows.iter().find(|r| r.thread.as_deref() == Some(&coord.to_string())).unwrap();
+        let worker_row =
+            sess.rows.iter().find(|r| r.thread.as_deref() == Some(&worker.to_string())).unwrap();
+        assert_eq!(coord_row.tokens.total, Some(220));
+        assert_eq!(worker_row.tokens.total, Some(55));
+    }
+
+    #[test]
+    fn format_source_path_preserves_windows_verbatim_and_unc_prefixes() {
+        use std::path::Path;
+
+        assert_eq!(
+            super::format_source_path(Path::new("/Users/dev/.claude/projects/repo/s1.jsonl")),
+            "/Users/dev/.claude/projects/repo/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(r"C:\Users\dev\.claude\projects\repo\s1.jsonl")),
+            "C:/Users/dev/.claude/projects/repo/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(
+                r"\\?\C:\Users\dev\.claude\projects\repo\s1.jsonl"
+            )),
+            "C:/Users/dev/.claude/projects/repo/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(r"\\?\UNC\server\share\logs\s1.jsonl")),
+            "//server/share/logs/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(r"\\?\unc\server\share\logs\s1.jsonl")),
+            "//server/share/logs/s1.jsonl"
+        );
+        assert_eq!(
+            super::format_source_path(Path::new(r"\\server\share\logs\s1.jsonl")),
+            "//server/share/logs/s1.jsonl"
+        );
+    }
+
+    #[test]
+    fn extract_first_workspace_cwd_handles_localhost_query_fragment_and_windows_drive() {
+        assert_eq!(
+            super::extract_first_workspace_cwd("file://localhost/Users/dev/proj?a=1#top")
+                .as_deref(),
+            Some("/Users/dev/proj")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd("file://LOCALHOST/Users/dev/my%20proj?x=1#section")
+                .as_deref(),
+            Some("/Users/dev/my proj")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd(
+                r#"["file://localhost/C:/Users/dev/my%20proj?k=v#frag"]"#
+            )
+            .as_deref(),
+            Some("C:/Users/dev/my proj")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd(r#"["file:///C%3A/Users/dev/repo#head"]"#)
+                .as_deref(),
+            Some("C:/Users/dev/repo")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd("file:///Users/dev/my%20repo?foo=bar").as_deref(),
+            Some("/Users/dev/my repo")
+        );
+        assert_eq!(
+            super::extract_first_workspace_cwd("file://localhost-other/share/proj").as_deref(),
+            Some("localhost-other/share/proj")
+        );
+    }
+
+    #[test]
+    fn populate_session_meta_does_not_escape_antigravity_root_or_follow_escaping_symlink() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let ag_home = sandbox.path().join("antigravity");
+        let brain_root = ag_home.join("brain");
+        let conv_id = "33333333-3333-4333-8333-000000000001";
+        let logs_dir = brain_root.join(conv_id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-10-05T10:00:00Z","content":"Brain-scoped prompt"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-10-05T10:00:05Z","model":"gemini-4-neon-high","input_tokens":30,"cache_read_tokens":0,"output_tokens":5}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let parent_db = ag_home.join("conversation_summaries.db");
+        let db = rusqlite::Connection::open(&parent_db).unwrap();
+        db.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT,
+                title TEXT
+            )",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', '[\"file:///Users/dev/secret\"]', '', 'Parent Secret Title')",
+            [conv_id],
+        )
+        .unwrap();
+        drop(db);
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&parent_db, brain_root.join("conversation_summaries.db"))
+            .unwrap();
+
+        let ag = crate::adapters::antigravity::ingest_root(&brain_root).unwrap();
+        let mut index = SessionIndex::default();
+        index.add(Agent::Antigravity, &ag).unwrap();
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let selected =
+            index.select(&SelectionQuery { all: true, ..SelectionQuery::default() }).unwrap();
+        let sources = [QuerySource { agent: Agent::Antigravity, ingested: &ag }];
+        let mut doc = sessions(
+            &sources,
+            &index,
+            &selected,
+            true,
+            QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz),
+            &tz,
+        )
+        .unwrap();
+
+        // Scoped to `brain_root`: must NOT climb to `ag_home/conversation_summaries.db` and
+        // must NOT follow the escaping symlink placed inside `brain_root`.
+        super::populate_session_meta(&mut doc.rows, &index, std::slice::from_ref(&brain_root));
+        let meta = doc.rows[0].meta.as_ref().expect("transcript prompt meta");
+        assert_eq!(meta.first_prompt.as_deref(), Some("Brain-scoped prompt"));
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.cwd, None);
+
+        // When `ag_home` itself is declared as a root, its direct DB is read normally.
+        super::populate_session_meta(&mut doc.rows, &index, &[ag_home]);
+        let meta = doc.rows[0].meta.as_ref().expect("db + prompt meta");
+        assert_eq!(meta.title.as_deref(), Some("Parent Secret Title"));
+        assert_eq!(meta.cwd.as_deref(), Some("/Users/dev/secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_lines_and_populate_session_meta_refuse_fifo_and_symlink_without_hanging() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+
+        // 1. Direct FIFO and symlink checks on `read_bounded_lines`.
+        let fifo = sandbox.path().join("pipe.jsonl");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success(), "mkfifo creates the FIFO");
+        assert!(!super::read_bounded_lines(&fifo, super::META_PEEK_BYTES, |_| true));
+
+        let real_file = sandbox.path().join("real.jsonl");
+        std::fs::write(&real_file, "{\"type\":\"user\"}\n").unwrap();
+        let link = sandbox.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real_file, &link).unwrap();
+        assert!(!super::read_bounded_lines(&link, super::META_PEEK_BYTES, |_| true));
+
+        // 2. Replacing an ingested session's source file with a FIFO before `populate_session_meta`
+        //    must return immediately without hanging and leave `meta: None`.
+        let claude_dir = sandbox.path().join("claude/projects/-Users-dev-repo");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let session_file = claude_dir.join("s1.jsonl");
+        std::fs::write(
+            &session_file,
+            r#"{"type":"assistant","uuid":"u1","sessionId":"s1","requestId":"r1","cwd":"/Users/dev/repo","timestamp":"2026-10-05T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        )
+        .unwrap();
+        let claude = claude_project::ingest_root(&sandbox.path().join("claude/projects")).unwrap();
+        let mut index = SessionIndex::default();
+        index.add(Agent::Claude, &claude).unwrap();
+        let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+        let selected =
+            index.select(&SelectionQuery { all: true, ..SelectionQuery::default() }).unwrap();
+        let sources = [QuerySource { agent: Agent::Claude, ingested: &claude }];
+        let mut doc = sessions(
+            &sources,
+            &index,
+            &selected,
+            true,
+            QueryMetadata::new("sessions", "all", Scope::SelfOnly, &tz),
+            &tz,
+        )
+        .unwrap();
+
+        std::fs::remove_file(&session_file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&session_file).status().unwrap();
+        assert!(made.success(), "mkfifo replaces source file with a FIFO");
+
+        super::populate_session_meta(&mut doc.rows, &index, &[]);
+        assert!(doc.rows[0].meta.is_none());
     }
 }

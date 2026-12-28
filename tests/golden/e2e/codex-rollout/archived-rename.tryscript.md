@@ -528,6 +528,12 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./archived_sessions/rollout-2026-09-09T23-30-00-019f0000-0000-7000-8000-001100000002.jsonl.zst",
+      "source_paths": [
+        "./archived_sessions/rollout-2026-09-09T23-30-00-019f0000-0000-7000-8000-001100000002.jsonl.zst"
+      ],
+      "parent_thread": "thr-v1-6r95ar31vc6jwkadfjqfztzsxx",
+      "parent_session": "019f0000-0000-7000-8000-001100000001",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -569,6 +575,11 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./archived_sessions/rollout-2026-09-09T08-00-00-019f0000-0000-7000-8000-001100000001.jsonl",
+      "source_paths": [
+        "./archived_sessions/rollout-2026-09-09T08-00-00-019f0000-0000-7000-8000-001100000001.jsonl",
+        "./sessions/2026/09/09/rollout-2026-09-09T08-00-00-019f0000-0000-7000-8000-001100000001.jsonl"
+      ],
       "requests": {
         "owned": 3,
         "ambiguous": 0,
@@ -610,6 +621,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./sessions/2026/09/10/rollout-2026-09-10T09-00-00-019f0000-0000-7000-8000-001100000003.jsonl",
+      "source_paths": [
+        "./sessions/2026/09/10/rollout-2026-09-10T09-00-00-019f0000-0000-7000-8000-001100000003.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -734,6 +749,12 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./archived_sessions/rollout-2026-09-09T23-30-00-019f0000-0000-7000-8000-001100000002.jsonl.zst",
+      "source_paths": [
+        "./archived_sessions/rollout-2026-09-09T23-30-00-019f0000-0000-7000-8000-001100000002.jsonl.zst"
+      ],
+      "parent_thread": "thr-v1-6r95ar31vc6jwkadfjqfztzsxx",
+      "parent_session": "019f0000-0000-7000-8000-001100000001",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -775,6 +796,11 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./archived_sessions/rollout-2026-09-09T08-00-00-019f0000-0000-7000-8000-001100000001.jsonl",
+      "source_paths": [
+        "./archived_sessions/rollout-2026-09-09T08-00-00-019f0000-0000-7000-8000-001100000001.jsonl",
+        "./sessions/2026/09/09/rollout-2026-09-09T08-00-00-019f0000-0000-7000-8000-001100000001.jsonl"
+      ],
       "requests": {
         "owned": 3,
         "ambiguous": 0,
@@ -816,6 +842,10 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "./sessions/2026/09/10/rollout-2026-09-10T09-00-00-019f0000-0000-7000-8000-001100000003.jsonl",
+      "source_paths": [
+        "./sessions/2026/09/10/rollout-2026-09-10T09-00-00-019f0000-0000-7000-8000-001100000003.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,

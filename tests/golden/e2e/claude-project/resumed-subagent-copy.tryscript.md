@@ -510,6 +510,13 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-haiku-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-001800000001/subagents/agent-a0000000000180001.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000001/subagents/agent-a0000000000180001.jsonl",
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002/subagents/agent-a0000000000180001.jsonl"
+      ],
+      "parent_thread": "thr-v1-5j1sbk2y2typqdg54bfwx47x4z",
+      "parent_session": "00000000-0000-4000-8000-001800000001",
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -551,6 +558,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-001800000001.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000001.jsonl"
+      ],
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -592,6 +603,12 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-haiku-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002/subagents/agent-a0000000000180002.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002/subagents/agent-a0000000000180002.jsonl"
+      ],
+      "parent_thread": "thr-v1-70p6m29demj516fc2ztwdg1cvv",
+      "parent_session": "00000000-0000-4000-8000-001800000002",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -633,6 +650,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002.jsonl"
+      ],
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -749,6 +770,13 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-haiku-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-001800000001/subagents/agent-a0000000000180001.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000001/subagents/agent-a0000000000180001.jsonl",
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002/subagents/agent-a0000000000180001.jsonl"
+      ],
+      "parent_thread": "thr-v1-5j1sbk2y2typqdg54bfwx47x4z",
+      "parent_session": "00000000-0000-4000-8000-001800000001",
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -790,6 +818,10 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-001800000001.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000001.jsonl"
+      ],
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -831,6 +863,12 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-haiku-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002/subagents/agent-a0000000000180002.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002/subagents/agent-a0000000000180002.jsonl"
+      ],
+      "parent_thread": "thr-v1-70p6m29demj516fc2ztwdg1cvv",
+      "parent_session": "00000000-0000-4000-8000-001800000002",
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -872,6 +910,10 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002.jsonl",
+      "source_paths": [
+        "./projects/-Users-example-project/00000000-0000-4000-8000-001800000002.jsonl"
+      ],
       "requests": {
         "owned": 2,
         "ambiguous": 0,

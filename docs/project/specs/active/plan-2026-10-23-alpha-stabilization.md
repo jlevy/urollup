@@ -66,10 +66,10 @@ These keep their existing owners and do not gate the alpha:
 
 | Scope | Owners |
 | --- | --- |
-| Weekly, monthly, requests, tools, tree and sources commands; JSONL, CSV and Markdown output; query files and `--strict` | `uro-5qbb`, `uro-81ku`, `uro-9cvc` |
-| Selection flags other than `--agent` and `--project`: `--hook-input`, `--sessions-from`, `--latest`, `--cwd`, `--whole-sessions` (`--project` moved into 0.1 via `uro-itcv`) | `uro-feyo`, `uro-le2e` |
-| Report presentation candidates beyond aligned tables: `--compact`, `--no-cost`, `--last`, pooled cache share | `uro-00fc` |
-| User price overrides and `prices.yaml` | `uro-640p`, unless the pricing question below adds it |
+| Weekly, monthly, requests, tools, tree and sources commands; CSV output; query files and `--strict` (`JSONL`, `Markdown`, and `YAML` shipped in 0.1 via Stack #54) | `uro-5qbb`, `uro-81ku`, `uro-9cvc` |
+| Selection flags beyond 0.1: `--hook-input`, `--latest`, `--cwd`, `--whole-sessions` (`--project`, `--exclude-project`, `--sessions-from`, and `--sources-from` shipped in 0.1 via Stack #65) | `uro-feyo`, `uro-le2e` |
+| Remaining report presentation candidates: pooled cache share (`--compact`, `--no-cost`, and `--last` shipped in 0.1 via Stack #54) | `uro-00fc` |
+| Config-directory `prices.yaml` auto-loading (`--prices`/`--pricing-file` JSON overrides shipped in 0.1 via PR #67) | `uro-640p` |
 | Summaries, bundles, export and merge | `uro-v858` and its children |
 | Capture store | `uro-xr5l` and its children |
 | Joint grouping, reusable snapshots, tools and time, G5 | `uro-6kwn`, `uro-qvp1`, `uro-x8r8`, `uro-f2lv`, `uro-i6xb` |
@@ -409,7 +409,10 @@ Merges and publication remain maintainer actions under the recorded policy grant
   release while retaining the row ceiling and validated memory model.
 - `uro-04vk` (**resolved 2026-12-06**): include `--since`/`--until` (`uro-4u5a`) and
   `--agent` (`uro-n4f0`) in 0.1.0 (PR #48); weekly and monthly views remain in 0.5.
-- Does the alpha need `--prices` overrides (`uro-640p`), or only the bundled table?
+- `--prices` overrides (`uro-640p`, **resolved 2026-12-27**): repeatable
+  `--prices`/`--pricing-file` JSON overrides (`urollup:PriceTable/v1`) shipped in PR #67
+  ([v0.1 revision plan](plan-2026-12-27-v0.1-revision-and-bug-fixes.md));
+  config-directory `prices.yaml` auto-loading remains deferred.
 - For colliding project basenames after worktree mapping, should output show a
   disambiguating parent?
 - Should the stale stack-landing beads under `uro-rfcr`, whose PRs merged into

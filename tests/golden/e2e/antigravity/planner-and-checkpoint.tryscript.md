@@ -514,6 +514,10 @@ $ urollup sessions --all --format json --timezone UTC
       "session": "00000000-0000-4000-8000-00a100000001",
       "agent": "antigravity",
       "primary_model": "gemini-4-neon-high",
+      "source_path": "./brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl",
+      "source_paths": [
+        "./brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl"
+      ],
       "requests": {
         "owned": 2,
         "ambiguous": 0,
@@ -627,6 +631,10 @@ $ urollup sessions --source . --no-default-sources --format json --timezone UTC
       "session": "00000000-0000-4000-8000-00a100000001",
       "agent": "antigravity",
       "primary_model": "gemini-4-neon-high",
+      "source_path": "./brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl",
+      "source_paths": [
+        "./brain/00000000-0000-4000-8000-00a100000001/.system_generated/logs/transcript.jsonl"
+      ],
       "requests": {
         "owned": 2,
         "ambiguous": 0,

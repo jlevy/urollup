@@ -2,7 +2,7 @@
 
 urollup’s command-line behavior is tested in two complementary layers, following
 `tbd guidelines golden-testing-guidelines` and the reference of the pinned
-[tryscript](https://github.com/jlevy/tryscript) 0.3.0, which the package prints with
+[tryscript](https://github.com/jlevy/tryscript) 0.4.0, which the package prints with
 `node_modules/.bin/tryscript docs`:
 
 | Layer | What it holds | What it catches |
@@ -35,8 +35,10 @@ nothing:
   platform needs survive; every `CLAUDE_*`, `CODEX_*`, `ANTIGRAVITY_*`, `PI_*`,
   `UROLLUP_*`, `GIT_*` and credential variable is dropped.
 - **Hermetic HOME:** `HOME`, the Windows profile variables and the XDG base directories
-  point inside a fresh `urollup-golden-*` temporary root, and `UROLLUP_CAPTURE_DIR`
-  points beside it, so a capture (milestone 0.3) cannot reach a platform data directory.
+  point inside a fresh `urollup-golden-*` temporary root, while `UROLLUP_CAPTURE_DIR`
+  and `UROLLUP_CACHE_DIR` point beside it, so captures (milestone 0.3) and the local
+  SQLite discovery metadata cache never write inside the guarded `HOME` or a platform
+  data directory.
 - **Canaries:** that HOME holds a synthetic log in every default discovery root
   (`~/.claude/projects`, `$XDG_CONFIG_HOME/claude/projects`, `~/.codex/sessions`,
   `~/.codex/archived_sessions`, `~/.gemini/antigravity/brain`, `~/.pi/agent/sessions`)

@@ -332,11 +332,51 @@ fn gzip_and_zstd_logs_report_exactly_like_plain_logs() {
                     "{case}{suffix} {view:?}: {}",
                     String::from_utf8_lossy(&actual.stderr)
                 );
-                assert_eq!(
-                    String::from_utf8_lossy(&actual.stdout),
-                    String::from_utf8_lossy(&expected.stdout),
-                    "{case}{suffix} {view:?}"
-                );
+                if view[0] == "sessions" {
+                    let normalize_paths = |raw: &[u8], root: &std::path::Path, ext: &str| {
+                        let mut doc: serde_json::Value =
+                            serde_json::from_slice(raw).expect("sessions json");
+                        let root_str = root.to_string_lossy().replace('\\', "/");
+                        for row in doc["rows"].as_array_mut().expect("rows") {
+                            if let Some(sp) = row.get_mut("source_path")
+                                && let Some(s) = sp.as_str()
+                            {
+                                let rel = s
+                                    .strip_prefix(root_str.as_str())
+                                    .expect("source_path under root");
+                                let stripped =
+                                    rel.strip_suffix(ext).expect("source_path has expected suffix");
+                                *sp = serde_json::Value::String(stripped.to_owned());
+                            }
+                            if let Some(sps) = row.get_mut("source_paths")
+                                && let Some(arr) = sps.as_array_mut()
+                            {
+                                for item in arr {
+                                    let s = item.as_str().expect("path string");
+                                    let rel = s
+                                        .strip_prefix(root_str.as_str())
+                                        .expect("source_paths entry under root");
+                                    let stripped = rel
+                                        .strip_suffix(ext)
+                                        .expect("source_paths entry has expected suffix");
+                                    *item = serde_json::Value::String(stripped.to_owned());
+                                }
+                            }
+                        }
+                        doc
+                    };
+                    assert_eq!(
+                        normalize_paths(&actual.stdout, copy.path(), suffix),
+                        normalize_paths(&expected.stdout, &plain, ""),
+                        "{case}{suffix} {view:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        String::from_utf8_lossy(&actual.stdout),
+                        String::from_utf8_lossy(&expected.stdout),
+                        "{case}{suffix} {view:?}"
+                    );
+                }
             }
         }
     }
@@ -4886,4 +4926,639 @@ fn claude_deleted_parent_subagent_preserves_project_since_witness_and_diagnostic
             cached_doc["diagnostics"]
         );
     }
+}
+
+#[test]
+fn sessions_exposes_source_paths_parent_lineage_and_opt_in_with_meta_across_all_agents() {
+    use std::io::Write as _;
+
+    let sandbox = tempfile::tempdir().expect("tempdir");
+
+    // Claude: parent + subagent, with custom-title, isMeta prompt skip, and long first prompt.
+    let cl_proj = sandbox.path().join("claude/projects/-Users-dev-alpha");
+    let cl_sub_dir = cl_proj.join("cl-parent/subagents");
+    std::fs::create_dir_all(&cl_sub_dir).expect("claude sub dir");
+    let long_prompt = format!("{} tail-marker", "word ".repeat(60));
+    let cl_parent_path = cl_proj.join("cl-parent.jsonl");
+    std::fs::write(
+        &cl_parent_path,
+        format!(
+            concat!(
+                r#"{{"type":"user","isMeta":true,"sessionId":"cl-parent","cwd":"/Users/dev/alpha","message":{{"role":"user","content":"DO-NOT-LEAK-META"}}}}"#,
+                "\n",
+                r#"{{"type":"user","sessionId":"cl-parent","cwd":"/Users/dev/alpha","message":{{"role":"user","content":"{prompt}"}}}}"#,
+                "\n",
+                r#"{{"type":"assistant","uuid":"u-p1","sessionId":"cl-parent","requestId":"r-p1","cwd":"/Users/dev/alpha","timestamp":"2026-10-05T10:00:00Z","message":{{"id":"m-p1","model":"claude-opus-5-5","usage":{{"input_tokens":100,"output_tokens":20}}}}}}"#,
+                "\n",
+                r#"{{"type":"custom-title","customTitle":"Claude   Parent   Title"}}"#,
+                "\n"
+            ),
+            prompt = long_prompt
+        ),
+    )
+    .expect("cl parent");
+    let cl_child_path = cl_sub_dir.join("agent-sub1.jsonl");
+    std::fs::write(
+        &cl_child_path,
+        concat!(
+            r#"{"type":"user","isSidechain":true,"agentId":"sub1","sessionId":"cl-parent","cwd":"/Users/dev/alpha","message":{"role":"user","content":"Subagent task"}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"agentId":"sub1","uuid":"u-c1","sessionId":"cl-parent","requestId":"r-c1","cwd":"/Users/dev/alpha","timestamp":"2026-10-05T10:01:00Z","message":{"id":"m-c1","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":10}}}"#,
+            "\n"
+        ),
+    )
+    .expect("cl child");
+
+    // Codex: multi-file parent (rollout + compressed twin) + spawned child.
+    let cx_home = sandbox.path().join("codex");
+    let cx_day = cx_home.join("sessions/2026/10/05");
+    std::fs::create_dir_all(&cx_day).expect("codex dir");
+    let cx_parent = "019f0000-0000-7000-8000-009500000001";
+    let cx_child = "019f0000-0000-7000-8000-009500000002";
+    let cx_parent_plain = cx_day.join(format!("rollout-2026-10-05T10-00-00-{cx_parent}.jsonl"));
+    let cx_parent_gz = cx_day.join(format!("rollout-2026-10-05T10-00-00-{cx_parent}.jsonl.gz"));
+    let cx_parent_body = format!(
+        concat!(
+            r#"{{"timestamp":"2026-10-05T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/Users/dev/beta"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-10-05T10:00:01Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"<env_ctx>"}}]}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-10-05T10:00:02Z","type":"event_msg","payload":{{"type":"user_message","message":"Codex real user prompt"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-10-05T10:00:03Z","type":"turn_context","payload":{{"cwd":"/Users/dev/beta","model":"gpt-5.4"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-10-05T10:00:04Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":200,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":210}},"last_token_usage":{{"input_tokens":200,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":210}}}}}}}}"#,
+            "\n"
+        ),
+        id = cx_parent
+    );
+    std::fs::write(&cx_parent_plain, &cx_parent_body).expect("cx plain");
+    let mut gz = flate2::write::GzEncoder::new(
+        std::fs::File::create(&cx_parent_gz).unwrap(),
+        flate2::Compression::default(),
+    );
+    gz.write_all(cx_parent_body.as_bytes()).unwrap();
+    gz.finish().unwrap();
+
+    let cx_child_path = cx_day.join(format!("rollout-2026-10-05T10-05-00-{cx_child}.jsonl"));
+    std::fs::write(
+        &cx_child_path,
+        format!(
+            concat!(
+                r#"{{"timestamp":"2026-10-05T10:05:00Z","type":"session_meta","payload":{{"id":"{cid}","parent_thread_id":"{pid}","cwd":"/Users/dev/beta"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:05:01Z","type":"turn_context","payload":{{"cwd":"/Users/dev/beta","model":"gpt-5.4"}}}}"#,
+                "\n",
+                r#"{{"timestamp":"2026-10-05T10:05:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":55}},"last_token_usage":{{"input_tokens":50,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":55}}}}}}}}"#,
+                "\n"
+            ),
+            cid = cx_child,
+            pid = cx_parent
+        ),
+    )
+    .expect("cx child");
+
+    // Antigravity: parent + child with conversation_summaries.db (`title` + `workspace_uris`).
+    let ag_home = sandbox.path().join("antigravity");
+    let ag_parent = "33333333-3333-4333-8333-000000000001";
+    let ag_child = "33333333-3333-4333-8333-000000000002";
+    for (id, prompt, tok) in
+        [(ag_parent, "Antigravity parent prompt", 300_u64), (ag_child, "AG child prompt", 60)]
+    {
+        let logs = ag_home.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("ag logs");
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"type":"USER_INPUT","step_index":0,"created_at":"2026-10-05T10:00:00Z","content":"{prompt}"}}"#,
+                    "\n",
+                    r#"{{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-10-05T10:00:05Z","model":"gemini-4-neon-high","input_tokens":{tok},"cache_read_tokens":0,"output_tokens":10}}"#,
+                    "\n"
+                ),
+                prompt = prompt,
+                tok = tok
+            ),
+        )
+        .expect("write ag");
+    }
+    let db = rusqlite::Connection::open(ag_home.join("conversation_summaries.db")).expect("db");
+    db.execute(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            workspace_uris TEXT,
+            agent_name TEXT,
+            title TEXT
+        )",
+        [],
+    )
+    .expect("create");
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, '', '[\"file:///Users/dev/gamma\"]', '', 'AG Parent Title')",
+        [ag_parent],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, '[\"file:///Users/dev/gamma\"]', 'helper', 'AG Child Title')",
+        (ag_child, ag_parent),
+    )
+    .unwrap();
+    drop(db);
+
+    let claude_root = sandbox.path().join("claude");
+    let run_sessions = |extra: &[&str]| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+        cmd.args([
+            "sessions",
+            "--all",
+            "--no-default-sources",
+            "--no-cache",
+            "--timezone",
+            "UTC",
+            "--source",
+            claude_root.to_str().unwrap(),
+            "--source",
+            cx_home.to_str().unwrap(),
+            "--source",
+            ag_home.to_str().unwrap(),
+        ])
+        .args(extra)
+        .env("NO_COLOR", "1");
+        cmd.output().expect("urollup runs")
+    };
+
+    // 1. Default JSON (no `--with-meta`): emits source_path/source_paths/parent_thread/parent_session,
+    //    and leaks ZERO prompt/title/cwd metadata!
+    let default_out = run_sessions(&["--format", "json"]);
+    assert_eq!(
+        default_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    let default_stdout = String::from_utf8_lossy(&default_out.stdout);
+    assert!(!default_stdout.contains("Claude Parent Title"));
+    assert!(!default_stdout.contains("Codex real user prompt"));
+    assert!(!default_stdout.contains("Antigravity parent prompt"));
+    assert!(!default_stdout.contains("AG Parent Title"));
+    assert!(!default_stdout.contains("DO-NOT-LEAK-META"));
+
+    let doc: serde_json::Value = serde_json::from_slice(&default_out.stdout).expect("json");
+    let rows = doc["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 6);
+    let find_sess = |native: &str| {
+        rows.iter()
+            .find(|r| r["session"].as_str() == Some(native))
+            .unwrap_or_else(|| panic!("missing session {native} in {rows:?}"))
+    };
+
+    // Verify source_path, source_paths (including multi-file Codex), parent_thread, parent_session.
+    let claude_parent = find_sess("cl-parent");
+    let claude_child = find_sess("cl-parent/sub1");
+    assert_eq!(
+        claude_parent["source_path"].as_str(),
+        Some(cl_parent_path.to_string_lossy().replace('\\', "/").as_str())
+    );
+    assert_eq!(
+        claude_child["source_path"].as_str(),
+        Some(cl_child_path.to_string_lossy().replace('\\', "/").as_str())
+    );
+    assert_eq!(claude_child["parent_thread"], claude_parent["thread"]);
+    assert_eq!(claude_child["parent_session"].as_str(), Some("cl-parent"));
+    assert!(claude_parent.get("parent_thread").is_none());
+    assert!(claude_parent.get("meta").is_none());
+
+    let codex_parent = find_sess(cx_parent);
+    let codex_child = find_sess(cx_child);
+    assert_eq!(
+        codex_parent["source_paths"].as_array().unwrap().len(),
+        2,
+        "multi-file Codex session"
+    );
+    assert_eq!(codex_child["parent_thread"], codex_parent["thread"]);
+    assert_eq!(codex_child["parent_session"].as_str(), Some(cx_parent));
+
+    let ag_p = find_sess(ag_parent);
+    let ag_c = find_sess(ag_child);
+    assert_eq!(ag_c["parent_thread"], ag_p["thread"]);
+    assert_eq!(ag_c["parent_session"].as_str(), Some(ag_parent));
+
+    // 2. Opt-in `--with-meta` in JSON, JSONL, and YAML populates meta cleanly.
+    let meta_out = run_sessions(&["--format", "json", "--with-meta"]);
+    assert_eq!(meta_out.status.code(), Some(0), "{}", String::from_utf8_lossy(&meta_out.stderr));
+    let meta_doc: serde_json::Value = serde_json::from_slice(&meta_out.stdout).expect("json");
+    let meta_rows = meta_doc["rows"].as_array().expect("rows");
+    let find_meta =
+        |native: &str| meta_rows.iter().find(|r| r["session"].as_str() == Some(native)).unwrap();
+
+    let claude_meta = &find_meta("cl-parent")["meta"];
+    assert_eq!(claude_meta["title"].as_str(), Some("Claude Parent Title"));
+    assert_eq!(claude_meta["cwd"].as_str(), Some("/Users/dev/alpha"));
+    let cl_prompt = claude_meta["first_prompt"].as_str().expect("first_prompt");
+    assert!(cl_prompt.ends_with("..."), "expected truncation: {cl_prompt}");
+    assert_eq!(cl_prompt.chars().count(), 203);
+
+    let codex_meta = &find_meta(cx_parent)["meta"];
+    assert_eq!(codex_meta["first_prompt"].as_str(), Some("Codex real user prompt"));
+    assert_eq!(codex_meta["cwd"].as_str(), Some("/Users/dev/beta"));
+
+    let ag_p_meta = &find_meta(ag_parent)["meta"];
+    assert_eq!(ag_p_meta["title"].as_str(), Some("AG Parent Title"));
+    assert_eq!(ag_p_meta["first_prompt"].as_str(), Some("Antigravity parent prompt"));
+    assert_eq!(ag_p_meta["cwd"].as_str(), Some("/Users/dev/gamma"));
+
+    // Verify JSONL and YAML include the new fields cleanly too.
+    let jsonl_out = run_sessions(&["--format", "jsonl", "--with-meta"]);
+    assert_eq!(jsonl_out.status.code(), Some(0));
+    let jsonl_text = String::from_utf8_lossy(&jsonl_out.stdout);
+    assert!(jsonl_text.contains("\"parent_session\":\"cl-parent\""));
+    assert!(jsonl_text.contains("\"title\":\"AG Parent Title\""));
+
+    let yaml_out = run_sessions(&["--format", "yaml", "--with-meta"]);
+    assert_eq!(yaml_out.status.code(), Some(0));
+    let yaml_text = String::from_utf8_lossy(&yaml_out.stdout);
+    assert!(yaml_text.contains("source_path:"));
+    assert!(yaml_text.contains("parent_session:"));
+    assert!(yaml_text.contains("first_prompt:"));
+}
+
+#[test]
+fn sessions_from_and_sources_from_support_files_stdin_and_per_selector_time_bounds() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let root_a = sandbox.path().join("host-a/projects/-Users-dev-proj");
+    let root_b = sandbox.path().join("host-b/projects/-Users-dev-proj");
+    std::fs::create_dir_all(root_a.join("coord/subagents")).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    // Coordinator: two requests (before T1 = 100+10=110, after T1 = 200+20=220) + spawned subagent
+    // with one request before T1 (30+3=33) and one after T1 (40+4=44).
+    std::fs::write(
+        root_a.join("coord.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u1","sessionId":"coord","requestId":"r1","cwd":"/Users/dev/proj","timestamp":"2026-10-05T09:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u2","sessionId":"coord","requestId":"r2","cwd":"/Users/dev/proj","timestamp":"2026-10-05T15:00:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root_a.join("coord/subagents/agent-sub1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","isSidechain":true,"agentId":"sub1","uuid":"u3","sessionId":"coord","requestId":"r3","cwd":"/Users/dev/proj","timestamp":"2026-10-05T09:30:00Z","message":{"id":"m3","model":"claude-opus-5-5","usage":{"input_tokens":30,"output_tokens":3}}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"agentId":"sub1","uuid":"u4","sessionId":"coord","requestId":"r4","cwd":"/Users/dev/proj","timestamp":"2026-10-05T16:00:00Z","message":{"id":"m4","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":4}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    // Worker session on second root: early request (50+5=55) before T1, kept intact when unsliced!
+    std::fs::write(
+        root_b.join("worker1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u5","sessionId":"worker1","requestId":"r5","cwd":"/Users/dev/proj","timestamp":"2026-10-04T08:00:00Z","message":{"id":"m5","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":5}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let sources_list = sandbox.path().join("sources.txt");
+    std::fs::write(
+        &sources_list,
+        format!("# host roots\n{}\n\n{}\n", root_a.display(), root_b.display()),
+    )
+    .unwrap();
+
+    let sessions_list = sandbox.path().join("sessions.tsv");
+    std::fs::write(
+        &sessions_list,
+        "# slice coord (+ descendants) from 12:00Z onward, keep worker1 whole\ncoord\t2026-10-05T12:00:00Z\nworker1\n",
+    )
+    .unwrap();
+
+    // Check report, daily, and sessions ALL honor per-selector time bounds consistently:
+    // coord (220) + coord/sub1 (44) + worker1 (55) = 319 tokens across 3 requests.
+    let rep = urollup(&[
+        "report",
+        "--sources-from",
+        sources_list.to_str().unwrap(),
+        "--sessions-from",
+        sessions_list.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+    ]);
+    assert_eq!(rep.status.code(), Some(0), "{}", String::from_utf8_lossy(&rep.stderr));
+    let rep_doc: serde_json::Value = serde_json::from_slice(&rep.stdout).expect("json");
+    assert_eq!(rep_doc["totals"]["requests"]["owned"], 3);
+    assert_eq!(rep_doc["totals"]["tokens"]["total"], 319);
+
+    let day = urollup(&[
+        "daily",
+        "--sources-from",
+        sources_list.to_str().unwrap(),
+        "--sessions-from",
+        sessions_list.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+    ]);
+    assert_eq!(day.status.code(), Some(0), "{}", String::from_utf8_lossy(&day.stderr));
+    let day_doc: serde_json::Value = serde_json::from_slice(&day.stdout).expect("json");
+    let day_rows = day_doc["rows"].as_array().unwrap();
+    assert_eq!(day_rows.len(), 2);
+    assert_eq!(day_rows[0]["date"].as_str(), Some("2026-10-04"));
+    assert_eq!(day_rows[0]["tokens"]["total"], 55);
+    assert_eq!(day_rows[1]["date"].as_str(), Some("2026-10-05"));
+    assert_eq!(day_rows[1]["tokens"]["total"], 264);
+
+    let sess = urollup(&[
+        "sessions",
+        "--sources-from",
+        sources_list.to_str().unwrap(),
+        "--sessions-from",
+        sessions_list.to_str().unwrap(),
+        "--no-default-sources",
+        "--no-cache",
+        "--format",
+        "json",
+        "--timezone",
+        "UTC",
+    ]);
+    assert_eq!(sess.status.code(), Some(0), "{}", String::from_utf8_lossy(&sess.stderr));
+    let sess_doc: serde_json::Value = serde_json::from_slice(&sess.stdout).expect("json");
+    let srows = sess_doc["rows"].as_array().unwrap();
+    assert_eq!(srows.len(), 3);
+    let tok_for = |native: &str| {
+        srows.iter().find(|r| r["session"].as_str() == Some(native)).unwrap()["tokens"]["total"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(tok_for("coord"), 220);
+    assert_eq!(tok_for("coord/sub1"), 44);
+    assert_eq!(tok_for("worker1"), 55);
+
+    // Pipe `--sessions-from -` through real process stdin with two unioned windows on `coord`
+    // (before 10:00Z AND after 14:00Z) -> keeps BOTH coord requests (330) + both sub1 (77) = 407.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--sources-from",
+            sources_list.to_str().unwrap(),
+            "--sessions-from",
+            "-",
+            "--no-default-sources",
+            "--no-cache",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+        ])
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn urollup");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "coord\t\t2026-10-05T10:00:00Z").unwrap();
+        writeln!(stdin, "coord\t2026-10-05T14:00:00Z").unwrap();
+    }
+    let piped = child.wait_with_output().expect("wait");
+    assert_eq!(piped.status.code(), Some(0), "{}", String::from_utf8_lossy(&piped.stderr));
+    let piped_doc: serde_json::Value = serde_json::from_slice(&piped.stdout).expect("json");
+    assert_eq!(piped_doc["totals"]["tokens"]["total"], 407);
+}
+
+#[test]
+fn current_combined_with_bounded_sessions_from_preserves_per_selector_bounds() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let root = sandbox.path().join("claude/projects/-Users-dev-proj");
+    std::fs::create_dir_all(root.join("coord/subagents")).unwrap();
+
+    // Coordinator: 09:00Z (110 tokens) and 15:00Z (220 tokens).
+    std::fs::write(
+        root.join("coord.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u1","sessionId":"coord","requestId":"r1","cwd":"/Users/dev/proj","timestamp":"2026-10-05T09:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"u2","sessionId":"coord","requestId":"r2","cwd":"/Users/dev/proj","timestamp":"2026-10-05T15:00:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":20}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    // Descendant subagent: 09:30Z (33 tokens) and 16:00Z (44 tokens).
+    std::fs::write(
+        root.join("coord/subagents/agent-sub1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","isSidechain":true,"agentId":"sub1","uuid":"u3","sessionId":"coord","requestId":"r3","cwd":"/Users/dev/proj","timestamp":"2026-10-05T09:30:00Z","message":{"id":"m3","model":"claude-opus-5-5","usage":{"input_tokens":30,"output_tokens":3}}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"agentId":"sub1","uuid":"u4","sessionId":"coord","requestId":"r4","cwd":"/Users/dev/proj","timestamp":"2026-10-05T16:00:00Z","message":{"id":"m4","model":"claude-opus-5-5","usage":{"input_tokens":40,"output_tokens":4}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    // Unrelated session listed in `--sessions-from` (excluded by `--current` intersection).
+    std::fs::write(
+        root.join("worker1.jsonl"),
+        concat!(
+            r#"{"type":"assistant","uuid":"u5","sessionId":"worker1","requestId":"r5","cwd":"/Users/dev/proj","timestamp":"2026-10-05T15:30:00Z","message":{"id":"m5","model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":5}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let sessions_list = sandbox.path().join("sessions.tsv");
+    std::fs::write(&sessions_list, "coord\t2026-10-05T12:00:00Z\t2026-10-05T17:00:00Z\nworker1\n")
+        .unwrap();
+
+    let run_current = |subcommand: &str, extra_args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_urollup"));
+        for var in [
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "PI_SESSION_ID",
+            "PI_SESSION_FILE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.args([
+            subcommand,
+            "--current",
+            "--source",
+            root.to_str().unwrap(),
+            "--sessions-from",
+            sessions_list.to_str().unwrap(),
+            "--no-default-sources",
+            "--no-cache",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+        ])
+        .args(extra_args)
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CODE_SESSION_ID", "coord")
+        .output()
+        .expect("urollup runs")
+    };
+
+    // 1. Per-selector bound applies to `--current` and its descendants (drops 09:00Z, 09:30Z,
+    //    and non-current `worker1`), leaving coord 15:00Z (220) + sub1 16:00Z (44) = 264.
+    let bounded = run_current("report", &[]);
+    assert_eq!(bounded.status.code(), Some(0), "{}", String::from_utf8_lossy(&bounded.stderr));
+    let bounded_doc: serde_json::Value = serde_json::from_slice(&bounded.stdout).expect("json");
+    assert_eq!(bounded_doc["totals"]["requests"]["owned"], 2);
+    assert_eq!(bounded_doc["totals"]["tokens"]["total"], 264);
+
+    // 2. Overlapping global + per-selector sub-window `[08:00Z, 15:30Z) ∩ [12:00Z, 17:00Z)`
+    //    = `[12:00Z, 15:30Z)` keeps only coord 15:00Z (220), dropping both earlier requests
+    //    (09:00Z, 09:30Z) and sub1 16:00Z.
+    let subwindow = run_current(
+        "report",
+        &["--since", "2026-10-05T08:00:00Z", "--until", "2026-10-05T15:30:00Z"],
+    );
+    assert_eq!(subwindow.status.code(), Some(0), "{}", String::from_utf8_lossy(&subwindow.stderr));
+    let subwindow_doc: serde_json::Value = serde_json::from_slice(&subwindow.stdout).expect("json");
+    assert_eq!(subwindow_doc["totals"]["requests"]["owned"], 1);
+    assert_eq!(subwindow_doc["totals"]["tokens"]["total"], 220);
+
+    // 3. Disjoint global + per-selector window `[, 11:00Z) ∩ [12:00Z, 17:00Z)` = ∅ yields
+    //    zero matched requests rather than falling back to the global window.
+    let disjoint = run_current("report", &["--until", "2026-10-05T11:00:00Z"]);
+    assert_eq!(disjoint.status.code(), Some(0), "{}", String::from_utf8_lossy(&disjoint.stderr));
+    let disjoint_doc: serde_json::Value = serde_json::from_slice(&disjoint.stdout).expect("json");
+    assert_eq!(disjoint_doc["totals"]["requests"]["owned"], 0);
+    assert!(disjoint_doc["totals"]["tokens"]["total"].is_null());
+
+    let disjoint_daily = run_current("daily", &["--until", "2026-10-05T11:00:00Z"]);
+    assert_eq!(
+        disjoint_daily.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&disjoint_daily.stderr)
+    );
+    let disjoint_daily_doc: serde_json::Value =
+        serde_json::from_slice(&disjoint_daily.stdout).expect("json");
+    assert!(disjoint_daily_doc["rows"].as_array().unwrap().is_empty());
+
+    let disjoint_sessions = run_current("sessions", &["--until", "2026-10-05T11:00:00Z"]);
+    assert_eq!(
+        disjoint_sessions.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&disjoint_sessions.stderr)
+    );
+    let disjoint_sessions_doc: serde_json::Value =
+        serde_json::from_slice(&disjoint_sessions.stdout).expect("json");
+    let rows = disjoint_sessions_doc["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|row| row["requests"]["owned"] == 0 && row["tokens"]["total"].is_null())
+    );
+}
+
+#[test]
+fn urollup_extra_sources_adds_roots_by_default_and_is_ignored_with_no_default_sources() {
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let empty_home = sandbox.path().join("empty-home");
+    for sub in ["projects", "sessions", "archived_sessions", "brain"] {
+        std::fs::create_dir_all(empty_home.join(sub)).unwrap();
+    }
+    let remote_a = sandbox.path().join("remote-a/projects/-Users-dev-r1");
+    let remote_b = sandbox.path().join("remote-b/projects/-Users-dev-r2");
+    std::fs::create_dir_all(&remote_a).unwrap();
+    std::fs::create_dir_all(&remote_b).unwrap();
+    std::fs::write(
+        remote_a.join("s-a.jsonl"),
+        r#"{"type":"assistant","uuid":"u1","sessionId":"s-a","requestId":"r1","cwd":"/Users/dev/r1","timestamp":"2026-10-05T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}}"#
+            .to_owned()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        remote_b.join("s-b.jsonl"),
+        r#"{"type":"assistant","uuid":"u2","sessionId":"s-b","requestId":"r2","cwd":"/Users/dev/r2","timestamp":"2026-10-05T11:00:00Z","message":{"id":"m2","model":"claude-opus-5-5","usage":{"input_tokens":200,"output_tokens":20}}}"#
+            .to_owned()
+            + "\n",
+    )
+    .unwrap();
+
+    let extra_env =
+        std::env::join_paths([sandbox.path().join("remote-a"), sandbox.path().join("remote-b")])
+            .expect("join_paths");
+
+    // 1. Default discovery includes UROLLUP_EXTRA_SOURCES (110 + 220 = 330).
+    let with_extra = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--no-cache", "--format", "json", "--timezone", "UTC"])
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CONFIG_DIR", &empty_home)
+        .env("CODEX_HOME", &empty_home)
+        .env("ANTIGRAVITY_APP_DATA_DIR", &empty_home)
+        .env("UROLLUP_EXTRA_SOURCES", &extra_env)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(
+        with_extra.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&with_extra.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&with_extra.stdout).expect("json");
+    assert_eq!(doc["totals"]["tokens"]["total"], 330);
+
+    // 2. `--no-default-sources` ignores UROLLUP_EXTRA_SOURCES completely (only explicit `--source` counted).
+    let hermetic = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args([
+            "report",
+            "--all",
+            "--source",
+            sandbox.path().join("remote-a").to_str().unwrap(),
+            "--no-default-sources",
+            "--no-cache",
+            "--format",
+            "json",
+            "--timezone",
+            "UTC",
+        ])
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CONFIG_DIR", &empty_home)
+        .env("CODEX_HOME", &empty_home)
+        .env("ANTIGRAVITY_APP_DATA_DIR", &empty_home)
+        .env("UROLLUP_EXTRA_SOURCES", &extra_env)
+        .output()
+        .expect("urollup runs");
+    assert_eq!(hermetic.status.code(), Some(0), "{}", String::from_utf8_lossy(&hermetic.stderr));
+    let hdoc: serde_json::Value = serde_json::from_slice(&hermetic.stdout).expect("json");
+    assert_eq!(hdoc["totals"]["tokens"]["total"], 110);
+
+    // 3. Missing path in UROLLUP_EXTRA_SOURCES reports an error naming UROLLUP_EXTRA_SOURCES.
+    let bad = Command::new(env!("CARGO_BIN_EXE_urollup"))
+        .args(["report", "--all", "--no-cache", "--format", "json"])
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CONFIG_DIR", &empty_home)
+        .env("CODEX_HOME", &empty_home)
+        .env("ANTIGRAVITY_APP_DATA_DIR", &empty_home)
+        .env("UROLLUP_EXTRA_SOURCES", sandbox.path().join("does-not-exist"))
+        .output()
+        .expect("urollup runs");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("UROLLUP_EXTRA_SOURCES"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
 }

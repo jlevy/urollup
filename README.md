@@ -76,38 +76,75 @@ urollup daily --all --last 14
 urollup report --all --group-by project,model
 ```
 
-Filter by agent, project or date window, select one exact session and its descendants,
-emit machine-readable JSON, YAML, JSONL or Markdown, or read only explicitly named
+Filter by agent, project (including `*`/`?` globs and `--exclude-project`), or date
+window; select sessions directly or from a pipeable list (`--sessions-from` /
+`--sources-from`); inspect session paths, parents, and opt-in metadata (`--with-meta`);
+emit machine-readable JSON, YAML, JSONL or Markdown; or read only explicitly named
 inputs:
 
 ```bash
 urollup report --all --full --agent claude,codex --since 2026-12-01 --until 2026-12-31
-urollup report --project my-repo --full --format text
+urollup report --project "my-repo*" --exclude-project "tmp-*" --full --format text
 urollup report --session <session-id-or-log-path> --scope descendants
+urollup sessions --all --with-meta --format json --timezone UTC
+urollup report --sessions-from sessions.tsv --format json --timezone UTC
 urollup report --all --full --format yaml --timezone UTC
 urollup daily --all --timezone UTC --format json
 urollup report --all --source <log-root-or-file> --no-default-sources
 ```
 
+### Multi-Host and Remote-VM Rollups
+
+Because `urollup` only reads local files, roll up remote VMs or dev boxes by syncing
+their agent directories into a local mirror with `rsync` and pointing `urollup` at the
+mirror via `--source`, `--sources-from`, or the additive `UROLLUP_EXTRA_SOURCES`
+environment variable:
+
+```bash
+# Mirror a remote host's Claude, Codex, and Antigravity logs into a local staging tree.
+mkdir -p ~/urollup-remotes/devbox/{claude,codex,antigravity}
+rsync -az devbox:~/.claude/projects/ ~/urollup-remotes/devbox/claude/projects/
+rsync -az devbox:~/.codex/sessions/ ~/urollup-remotes/devbox/codex/sessions/
+rsync -az devbox:~/.codex/archived_sessions/ ~/urollup-remotes/devbox/codex/archived_sessions/
+rsync -az devbox:~/.gemini/antigravity/ ~/urollup-remotes/devbox/antigravity/
+
+# Query remote mirrors alongside local defaults (OS path list: `:` on Unix, `;` on Windows).
+export UROLLUP_EXTRA_SOURCES="$HOME/urollup-remotes/devbox/claude:$HOME/urollup-remotes/devbox/codex:$HOME/urollup-remotes/devbox/antigravity"
+urollup report --all --full --format text --top 20
+
+# Or query explicit roots only (ignoring default roots and UROLLUP_EXTRA_SOURCES).
+urollup report --all --sources-from remote-roots.txt --no-default-sources
+```
+
 The CLI discovers the standard Claude Code, Codex and Gemini Antigravity log locations
-unless `--no-default-sources` is set.
+(plus any paths in `UROLLUP_EXTRA_SOURCES`) unless `--no-default-sources` is set.
+A local rebuildable SQLite discovery metadata cache speeds up repeated filtered queries
+(override its directory with `UROLLUP_CACHE_DIR`); pass `--no-cache` to bypass it or
+`--rebuild-cache` to clear and rebuild it.
 Whole-history reports have no input-size limit.
 `UROLLUP_JOBS` sets how many threads decode logs, and `UROLLUP_STATS=1` prints phase
 timings, the worker count and row counts to stderr.
-Run `urollup <command> --help` for exact-session selection, descendant scope, timezone,
-agent and date filters, multi-view sections (`--full` / `--view`), analytical breakdowns
-(`agent`, `model`, `project`, `effort`, `account`), exact vs scaled human token counts
+Run `urollup <command> --help` for exact-session selection, `--sessions-from` (with
+optional tab-delimited `<selector>\t<since>[\t<until>]` per-selector time bounds),
+`--sources-from`, descendant scope, timezone, agent, `--project`/`--exclude-project`
+glob filters, date filters, multi-view sections (`--full` / `--view`), analytical
+breakdowns (`agent`, `model`, `project`, `effort`, `account`), opt-in `sessions
+--with-meta` (`title`, `first_prompt`, `cwd`), exact vs scaled human token counts
 (`--exact`), compact tables (`--compact`), 8-step fractional share bars (peak-scaled on
 `daily`, `--bar-size`), `MODEL` and `CACHE` columns on `sessions`, and output options.
 
 Version 0.1 includes offline API list-price estimates (`urollup-2026.12`, with
-`--require-priced` and `--no-cost`), cache-read and cache-write metrics (splitting
-recorded cache-write lifetimes in structured output), `--agent`, `--project` and
-`--since`/`--until` filtering, `--last` / `--top` bounds, and compact tables.
+`--prices`/`--pricing-file` custom JSON overrides, `--require-priced`, and `--no-cost`),
+cache-read and cache-write metrics (splitting recorded cache-write lifetimes in
+structured output), `--agent`, `--project`/`--exclude-project` glob filtering,
+`--since`/`--until` filtering, `--sessions-from`/`--sources-from` composable inputs,
+`--no-cache`/`--rebuild-cache`, `--last` / `--top` bounds, and compact tables.
 Weekly or monthly commands, combined multi-dimension grouping, reusable cached
 snapshots, tool counts, usage durations and status-line/block views remain planned.
-Each command rereads the logs, and multiple `report --group-by` dimensions produce
-separate breakdowns rather than combined calendar-by-model tables.
+A local rebuildable SQLite metadata cache speeds up discovery and pre-decode pruning,
+while full decoded snapshot caching remains planned (matching log files are still
+decoded per run), and multiple `report --group-by` dimensions produce separate
+breakdowns rather than combined calendar-by-model tables.
 The [usage analysis guide](docs/usage-analysis.md) explains the current commands, cache
 and pricing semantics, and the planned reusable workflow.
 
@@ -156,7 +193,7 @@ The complete analysis workflow is tracked separately as G5 in the
 | Doc | Purpose |
 | --- | --- |
 | [Usage analysis guide](docs/usage-analysis.md) | Current commands, cache accounting, list-price semantics and supported versus planned analysis |
-| [Agent format contracts](docs/formats/README.md) | Supported Codex and Claude Code records, accounting semantics, evidence, regression coverage and known miscount causes |
+| [Agent format contracts](docs/formats/README.md) | Supported Claude Code, Codex and Gemini Antigravity records, accounting semantics, evidence, regression coverage and known miscount causes |
 | [Whole-history workflow plan](docs/project/specs/active/plan-2026-09-20-usage-analysis-workflow.md) | Shared snapshots, joint grouping, cache/pricing evidence, tools/time and G5 acceptance |
 | [Design specification](docs/urollup-design.md) | Goals, layers, interfaces, decisions, glossary and CLI flag index |
 | [Implementation plan](docs/project/specs/active/plan-2026-09-13-urollup-cli-and-web.md) | Product phases, milestones, tests, performance targets and rollout |

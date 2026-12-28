@@ -308,7 +308,8 @@ Rate-limit percentages are not token usage, invoices or list-price estimates.
 
 Merge status and remaining release work live in the
 [release readiness record](../project/specs/active/plan-2026-09-16-first-release-publishing.md#open-correctness-fixes).
-Rates and price matching are follow-up work under `uro-wuby` and `uro-neii`.
+Offline list-price estimation (`urollup-2026.12`) and `--prices` overrides are
+documented in the [usage analysis guide](../usage-analysis.md).
 Real-history comparator residuals remain to be explained by `uro-d36a` and `uro-ky6c`;
 the synthetic matrix is not full-history acceptance.
 

@@ -51,8 +51,8 @@ always occur together.
 ## Codex Counter-Only Usage Beside Usage Records
 
 **Tracking:** `uro-h2sf` (closed); fixed for root rollouts by
-[PR #26](https://github.com/jlevy/urollup/pull/26). Forks and subagents keep the gap
-(`uro-r8si`).
+[PR #26](https://github.com/jlevy/urollup/pull/26), and extended to forks and subagents
+by `uro-r8si` ([PR #69](https://github.com/jlevy/urollup/pull/69)).
 
 **Trigger:** a session that a Codex release before 0.153 started and a later release
 resumed, or one an older release appended turns to, holds counter-only turns beside its
@@ -237,9 +237,7 @@ Whether it should also make coverage partial remains the open decision.
 
 | Issue | Consequence | Tracking |
 | --- | --- | --- |
-| Open Codex accounting fixes | Listed with their synthetic reproductions in the [release readiness record](../project/specs/active/plan-2026-09-16-first-release-publishing.md#open-correctness-fixes) | `uro-r8si`, `uro-eh0d`, `uro-3b12` |
 | Exact `--session` selection misses another session’s claim on a shared response | A single-session run counts a response that whole history reports as ambiguous | `uro-s71z` |
-| Missing rates, price matching and cost output | Token reports do not yet provide monetary rollups | `uro-wuby`, `uro-neii` |
 | Unexplained real-history comparator differences | Prevents claiming accounting acceptance solely from passing synthetic tests | `uro-d36a`, `uro-ky6c` |
 
 Complete each fix with a minimal synthetic reproduction, its violated invariant, and an

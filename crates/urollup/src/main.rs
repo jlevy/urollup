@@ -16,15 +16,18 @@ use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    let stdin = io::stdin();
     let stdout = io::stdout();
     let mut stderr = io::stderr();
     let terminals = cli::TerminalContext {
         stdout_is_terminal: stdout.is_terminal(),
         stderr_is_terminal: stderr.is_terminal(),
     };
+    let mut input = stdin.lock();
     let mut out = io::BufWriter::new(stdout.lock());
     let exit = cli::run_for_process(
         std::env::args_os(),
+        &mut input,
         &mut out,
         &mut stderr,
         terminals,

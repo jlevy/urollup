@@ -3,7 +3,7 @@ title: "urollup 0.1.0 Publishing and Distribution"
 description: End-to-end plan for building, validating, publishing, and verifying the first urollup release through GitHub Releases, crates.io, and PyPI binary wheels for uvx.
 author: Joshua Levy with LLM assistance
 date: 2026-09-16
-status: Active; alpha stabilization Phases 1 and 2 implemented in Stack #39 (PRs #40–#49); publication not started (updated 2026-12-07)
+status: Active; Stack #39 merged; Stack #65 (PRs #62–#64) and v0.1 revision Layers 4–8 (PRs #67–#71) prepared; publication not started (updated 2026-12-28)
 ---
 # Feature: urollup 0.1.0 Publishing and Distribution
 
@@ -45,15 +45,15 @@ This section is the project’s single record of release readiness.
 The README, `AGENTS.md`, the product plan and the governing review link here rather than
 restating blockers, so a status change is one edit.
 
-As of 2026-12-07 UTC, readiness is divided into four gates so a locally testable alpha
+As of 2026-12-28 UTC, readiness is divided into four gates so a locally testable alpha
 is not confused with a publishable release:
 
 | Gate | Exit condition | Current state |
 | --- | --- | --- |
-| Automated 0.1 product | Uncached Claude Code, Codex and Gemini Antigravity adapters, exact session selection, `--agent`, `--since`/`--until`, `report`, `daily`, `sessions`, aligned terminal tables with totals, JSON output, offline list-price estimates and cache metrics, `--require-priced`, sanitized fixture parity, goldens and repository gates pass | Base implementation merged on `main` (`0f98df2`). All Phase 1 and Phase 2 alpha stabilization gates (`uro-dl9d`) plus dependency/tbd upgrades, the Gemini Antigravity adapter and readiness docs are prepared across formal GitHub Stack #39 (PRs #40, #41, #43, #44, #45, #46, #47, #48, #49), awaiting final top-layer checks and maintainer merge confirmation (`github-merge: confirm-every`). Admission slices 5–6 land in PRs #40–#41; slices 7–8, `uro-z1h1` and `uro-erqo` are deferred post-0.1.0 per `uro-jzje`. Bead-tracked `deny.toml` ignores (`uro-azp4`) cover non-applicable `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` (`raw_value` unused in workspace) until `serde_json 1.0.157` clears its 14-day cool-off on 2026-12-21 |
-| Local alpha acceptance | The privacy-tested local aggregate mode and pinned-ccusage diff run against consented logs; G1, G2, G3 and full-history QA pass; remaining residual decisions are resolved or documented | Local real-history smoke checks on the stabilized stack verify end-to-end Claude, Codex and Antigravity reporting and determinism. Formal G1 (`uro-d36a`), G2 (`uro-rm8z`), G3 (`uro-o69v`), full-history QA (`uro-ky6c`), ccusage cost parity (`uro-ne7g`) and release-notes finalization (`uro-2025`) remain to close after Stack #39 merges |
+| Automated 0.1 product | Claude Code, Codex and Gemini Antigravity adapters, exact session selection, `--agent`, `--project`/`--exclude-project` globs, `--since`/`--until`, `--sessions-from`/`--sources-from`, `UROLLUP_EXTRA_SOURCES`, `report`, `daily`, `sessions` (with lineage/paths and opt-in `--with-meta`), `skill`, `table`/`text`/`markdown`/`json`/`jsonl`/`yaml` formats, local rebuildable SQLite discovery metadata cache (`--no-cache`, `--rebuild-cache`, `UROLLUP_CACHE_DIR`), offline list-price estimates and cache metrics (`urollup-2026.12`, `--prices`/`--pricing-file` JSON overrides, `--require-priced`), sanitized fixture parity, goldens and repository gates pass | Stack #39 (PRs #40–#49) and multi-format/progress/pricing-refresh PRs merged on `main`. Project attribution, O(M+N) narrowing, `--project`/`--exclude-project`, SQLite metadata cache, `sessions` metadata, composable inputs, `serde_json 1.0.157` (clearing all `deny.toml` ignores, `uro-azp4`), hook manifest scanning (`uro-28fw`), `PriceTable` compaction (`uro-5zmm`), `gpt-6.3-astra`, `--prices` overrides, and open accounting fixes (`uro-3b12`, `uro-r8si`, `uro-zq65`, `uro-p12c`, `uro-eh0d`, `uro-uwv0`, `uro-1uy7`, `uro-2teg`, `uro-4v0g`, `uro-x146`, etc.) are prepared across formal GitHub Stack #65 (PRs #62–#64, #67–#71; [v0.1 revision plan](plan-2026-12-27-v0.1-revision-and-bug-fixes.md)), awaiting maintainer merge confirmation (`github-merge: confirm-every`). Admission slices 5–6 landed; slices 7–8, `uro-z1h1` and `uro-erqo` remain deferred post-0.1.0 per `uro-jzje` |
+| Local alpha acceptance | The privacy-tested local aggregate mode and pinned-ccusage diff run against consented logs; G1, G2, G3 and full-history QA pass; remaining residual decisions are resolved or documented | Local real-history smoke checks on the stabilized stack verify end-to-end Claude, Codex and Antigravity reporting and determinism. Formal G1 (`uro-d36a`), G2 (`uro-rm8z`), G3 (`uro-o69v`), full-history QA (`uro-ky6c`), ccusage cost parity (`uro-ne7g`) and release-notes finalization (`uro-2025`) remain to close after Stack #65 merges |
 | Packaging rehearsal | Every archive, wheel and Cargo package is built and validated through the credential-free release path, with the complete manifest and no external writes | Release machinery merged; dispatch rehearsals validated all ten artifacts and both Cargo packages with no external writes. Still open: the maintainer’s environment and publisher setup ([runbook](../../../publishing.md#maintainer-setup-before-the-first-tag)) and a rehearsal of the accepted 0.1.0 commit on `main` |
-| Publication | The accepted 0.1 commit is merged, release documentation is final, protected publishers are configured, `v0.1.0` is approved, and every registry-backed installation probe passes | Blocked by Stack #39 merge, local acceptance and the packaging rehearsal; release authority remains the maintainer’s alone |
+| Publication | The accepted 0.1 commit is merged, release documentation is final, protected publishers are configured, `v0.1.0` is approved, and every registry-backed installation probe passes | Blocked by Stack #65 merge, local acceptance and the packaging rehearsal; release authority remains the maintainer’s alone |
 
 On 2026-10-23 the [alpha stabilization plan](plan-2026-10-23-alpha-stabilization.md)
 (epic `uro-dl9d`) mapped every remaining bead for these gates, and on 2026-12-06/07
@@ -67,9 +67,10 @@ Under `uro-jzje` (resolved 2026-12-06), admission slices 5–6 land for 0.1.0 wh
 7–8, `uro-z1h1` and `uro-erqo` move to the next pre-1.0 release.
 Hybrid spill is a follow-up.
 The [whole-history analysis workflow](plan-2026-09-20-usage-analysis-workflow.md) is G5
-across milestones 0.2–0.5: offline list-price valuation and `report` cache-request
-metrics are now implemented in 0.1.0 (PR #47), while joint grouping, reusable snapshots,
-tool/time reports and custom `--prices` overrides remain follow-up work.
+across milestones 0.2–0.5: offline list-price valuation, `report` cache-request metrics,
+and custom `--prices` (`--pricing-file`) JSON overrides are now implemented in 0.1.0
+(PRs #47 and #67), while joint grouping, reusable snapshots, and tool/time reports
+remain follow-up work.
 
 ### Open Correctness Fixes
 
@@ -101,8 +102,9 @@ complete (`uro-a1tn`, `uro-v65i`, `uro-84j2`) and whole-run aborts (`uro-57db`,
   of 139,700 tokens. [PR #26](https://github.com/jlevy/urollup/pull/26), merged
   2026-10-10, fixes root rollouts (no parent, fork origin or history boundary), which
   hold most of this usage.
-  Forks and subagents keep the gap, and a nested all-legacy fork or subagent counts its
-  intermediate thread’s usage twice (`uro-r8si`, present on `main`).
+  Forks and subagents kept the gap, and nested all-legacy chains recounted intermediate
+  threads until fixed in [PR #69](https://github.com/jlevy/urollup/pull/69)
+  (`uro-r8si`).
 - **Source reading and Codex usage (fixed in
   [PR #18](https://github.com/jlevy/urollup/pull/18), merged 2026-10-09):** `.jsonl.gz`
   sources are silently excluded (`uro-nc34`); a source deleted or compressed during a
@@ -123,17 +125,18 @@ complete (`uro-a1tn`, `uro-v65i`, `uro-84j2`) and whole-run aborts (`uro-57db`,
   counter-only child’s unassigned lines by the turns its parent root recorded and by the
   parent’s counter totals, and counts a `compacted` record that is the only record of
   its response. Only a root with neither lineage nor an old-format subagent’s nested
-  `thread_spawn` parent (`uro-3b12`) decides a child’s turns.
+  `thread_spawn` parent (`uro-3b12`, now parsed into `parent_thread_id` in
+  [PR #69](https://github.com/jlevy/urollup/pull/69)) decides a child’s turns.
   Until the boundary, or a line naming the child, a later turn or total the parent
   recorded, or a line naming another thread, voids an inferred start.
   What it still cannot place is a `codex-history-boundary-unverified` coverage gap, so
   on real history whole-history Codex coverage stays partial where a migrated child’s
   parent is not a discovered root, its turns have no IDs, a bounded migration dropped
   responses, or its first own step does not continue the copied total.
-  One shape still counts twice: a subagent spawned in a turn that a migrated root’s
-  rollback planning dropped (`uro-eh0d`, also on `main` for unmigrated children); a
-  local real-history check found none.
-  A real-history rerun after the fix still gates G1 (`uro-d36a`), milestone 0.1
+  One shape counted twice—a subagent spawned in a turn dropped by a parent root’s
+  rollback planning (`uro-eh0d`)—and is now fixed via rollback-window detection and
+  review E3 voiding in [PR #69](https://github.com/jlevy/urollup/pull/69). A
+  real-history rerun after the fix still gates G1 (`uro-d36a`), milestone 0.1
   (`uro-n8h5`) and the core CLI delivery slice (`uro-aakb`).
 - **Migrated legacy Codex user forks count their parent’s prefix again (`uro-p9ua`,
   fixed in PR #33, merged 2026-10-11):** the same migration drops a legacy fork’s copied
@@ -150,20 +153,14 @@ complete (`uro-a1tn`, `uro-v65i`, `uro-84j2`) and whole-run aborts (`uro-57db`,
   IDs, reports its undecided steps as a `codex-history-boundary-unverified` gap, never a
   count. Its round 2 also keeps an open inferred start’s lines the child’s through a
   settings event without a thread ID, for migrated subagents too.
-  Known shapes that remain
+  Previously open residual shapes from PR #33 are now fixed in PRs #68–#69
   ([research](../../research/research-2026-10-10-codex-paginated-subagent-boundary.md#residual-risks)):
-  - The `uro-eh0d` rollback double count also reaches migrated user forks: a fork taken
-    before its parent rolled back a turn the fork copied (synthetic: 280 against a real
-    220), or a fork whose parent rolled back its first turn and is absent, holds usage
-    records or has lineage, so that no counter-only root supplies the totals the seeded
-    check compares and the fork counts its copy of that first counter as its own (350
-    against 190 when a parent with usage records is present).
-    A local real-history check found no migrated user fork with own totals inside a
-    parent rollback window.
-  - A native counter-only fork written before 0.153 still counts the parent total Codex
-    seeded it with, as on `main` (`uro-p12c`).
-  - A fork’s own step that repeats a parent total in every count is dropped as the
-    parent’s copy, as PR #32’s rule does for a migrated subagent (`uro-uwv0`).
+  - `uro-eh0d` (rollback double count on migrated forks and parents with usage records):
+    fixed in [PR #69](https://github.com/jlevy/urollup/pull/69).
+  - `uro-p12c` (native counter-only fork seeded total): fixed in
+    [PR #69](https://github.com/jlevy/urollup/pull/69).
+  - `uro-uwv0` (fork’s own step repeating a parent total dropped as copy): fixed in
+    [PR #68](https://github.com/jlevy/urollup/pull/68).
 - **Copied Claude subagent transcripts make their responses ambiguous (`uro-wvgc`, fixed
   in PR #34, merged 2026-10-11):** a resumed or forked Claude Code session can hold a
   byte-identical copy of an earlier session’s subagent transcript in its own
@@ -183,10 +180,12 @@ complete (`uro-a1tn`, `uro-v65i`, `uro-84j2`) and whole-run aborts (`uro-57db`,
   Exact session selection reads a copy whenever the session its lines name is selected,
   by native or `thr-` ID, even after Claude Code deletes that session’s own files or
   when they lie in another project directory or root.
-  Two residual shapes remain: across project directories and roots, the session
-  transcript’s path and the copy’s own selectors still miss each other (`uro-4v0g`), and
-  once a session’s transcript is deleted another fork’s replay can still decide a spawn
-  (`uro-x146`). A real-history rerun must confirm the fix (`uro-mxv0`).
+  Both residual shapes from PR #34 are now fixed: Claude selection families key by
+  session ID across project directories and roots (`uro-4v0g`,
+  [PR #70](https://github.com/jlevy/urollup/pull/70)), and fork sidecar prefix
+  `tool_uses` are dropped with spawn-cycle breaking (`uro-x146`,
+  [PR #68](https://github.com/jlevy/urollup/pull/68)). A real-history rerun must confirm
+  the fix (`uro-mxv0`).
 - **Codex cache writes counted twice, and inconsistent usage aborting runs (`uro-381f`,
   fixed in PR #19, merged 2026-10-11):** Codex normalization subtracted only cache reads
   from inclusive input, so every cache-write token was also counted as ordinary input.

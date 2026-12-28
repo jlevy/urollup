@@ -224,6 +224,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "[GOLDEN_FIXTURES]/claude-project/ambiguous-owner/projects/-Users-example-project/00000000-0000-4000-8000-001700000001.jsonl",
+      "source_paths": [
+        "[GOLDEN_FIXTURES]/claude-project/ambiguous-owner/projects/-Users-example-project/00000000-0000-4000-8000-001700000001.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -265,6 +269,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "[GOLDEN_FIXTURES]/codex-rollout/ambiguous-owner/sessions/2026/09/05/rollout-2026-09-05T03-00-00-019f0000-0000-7000-8000-001700000001.jsonl",
+      "source_paths": [
+        "[GOLDEN_FIXTURES]/codex-rollout/ambiguous-owner/sessions/2026/09/05/rollout-2026-09-05T03-00-00-019f0000-0000-7000-8000-001700000001.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -306,6 +314,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "codex",
       "project": "project",
       "primary_model": "gpt-5.2-codex",
+      "source_path": "[GOLDEN_FIXTURES]/codex-rollout/ambiguous-owner/sessions/2026/09/05/rollout-2026-09-05T03-00-40-019f0000-0000-7000-8000-001700000002.jsonl",
+      "source_paths": [
+        "[GOLDEN_FIXTURES]/codex-rollout/ambiguous-owner/sessions/2026/09/05/rollout-2026-09-05T03-00-40-019f0000-0000-7000-8000-001700000002.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,
@@ -347,6 +359,10 @@ $ urollup sessions --all --format json --timezone UTC
       "agent": "claude",
       "project": "project",
       "primary_model": "claude-sonnet-4-5",
+      "source_path": "[GOLDEN_FIXTURES]/claude-project/ambiguous-owner/projects/-Users-example-project/00000000-0000-4000-8000-001700000002.jsonl",
+      "source_paths": [
+        "[GOLDEN_FIXTURES]/claude-project/ambiguous-owner/projects/-Users-example-project/00000000-0000-4000-8000-001700000002.jsonl"
+      ],
       "requests": {
         "owned": 1,
         "ambiguous": 0,
