@@ -578,7 +578,8 @@ pub struct DiagnosticSummary {
     pub code: String,
     /// Number of source-record or physical-location occurrences of the code.
     pub count: u64,
-    /// Deterministic detail of the code's first diagnostic in canonical order.
+    /// Distinct diagnostic details for this code joined in canonical sorted order with
+    /// `"; "`, capped at the first 5 distinct details followed by `"; and N more"`.
     pub detail: String,
 }
 

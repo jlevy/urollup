@@ -59,7 +59,7 @@ claude-sonnet-4-5         3  3,865     170  4,035  $0.0049
 TOTAL                     6  28.9K   1,470  30.3K    $0.04
 
 DIAGNOSTICS
-conflicting-owners x4: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
+conflicting-owners x4: proven owners thr-v1-1ctftnp1tgm3qwb85vbdshjahb, thr-v1-552thqtbre5b2fbhx3xrwcvz1e; proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
 ? 0
 ```
 
@@ -91,7 +91,7 @@ Status complete  Copies excluded 0  Limit observations 0
 Unresolved 0  Possible 0  Requests without usage 0
 
 DIAGNOSTICS
-conflicting-owners x4: proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
+conflicting-owners x4: proven owners thr-v1-1ctftnp1tgm3qwb85vbdshjahb, thr-v1-552thqtbre5b2fbhx3xrwcvz1e; proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0
 ? 0
 ```
 
@@ -387,7 +387,7 @@ $ urollup sessions --all --format json --timezone UTC
     {
       "code": "conflicting-owners",
       "count": 4,
-      "detail": "proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0"
+      "detail": "proven owners thr-v1-1ctftnp1tgm3qwb85vbdshjahb, thr-v1-552thqtbre5b2fbhx3xrwcvz1e; proven owners thr-v1-262jyyetjxsmg2wc05d3txhh68, thr-v1-4bs081r5c7z8t920qtmrps06f0"
     }
   ]
 }

@@ -4,9 +4,9 @@
 //! ledger shared by every report. They preserve source evidence and keep discovery and
 //! decoding separate from selection and accounting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ledger::admission::{CapacityError, Component, Hold, MemoryAdmission, Phase, model};
 use crate::ledger::coverage::{CoverageGap, UnobservedReason};
@@ -20,7 +20,8 @@ use crate::progress::{Progress, ProgressPhase};
 use crate::selection::Agent;
 use crate::sources::evidence::EvidenceRef;
 use crate::sources::manifest::{
-    ManifestEntry, Representation, SkippedLink, SkippedLinkReason, SnapshotManifest,
+    CoverageFailure, ManifestEntry, Representation, SkippedLink, SkippedLinkReason,
+    SnapshotManifest,
 };
 use crate::sources::reader::SourceReadError;
 use crate::sources::roots::{Discovery, UnreadableEntry};
@@ -65,7 +66,7 @@ pub(crate) fn normalized_path_segments(path: &str) -> Vec<&str> {
 
 /// Returns true when `segment` has the canonical 36-byte hyphenated UUID layout
 /// (`8-4-4-4-12` ASCII hex digits).
-fn looks_like_uuid(segment: &str) -> bool {
+pub(crate) fn looks_like_uuid(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     if bytes.len() != 36 {
         return false;
@@ -230,17 +231,95 @@ impl Ingested {
     }
 }
 
+/// Maximum number of offending paths named inline in one diagnostic detail before
+/// summarizing the remainder as `", and N more"`.
+const MAX_DIAGNOSTIC_PATHS: usize = 3;
+
+/// Formats up to [`MAX_DIAGNOSTIC_PATHS`] sorted, deduplicated offending paths for
+/// inclusion in a diagnostic detail string, keeping output deterministic and bounded
+/// (`uro-svyd`).
+pub(crate) fn format_offending_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
+    let mut unique: Vec<String> = paths
+        .into_iter()
+        .map(|path| path.display().to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return String::new();
+    }
+    let total = unique.len();
+    if total > MAX_DIAGNOSTIC_PATHS {
+        unique.truncate(MAX_DIAGNOSTIC_PATHS);
+        let more = total.saturating_sub(MAX_DIAGNOSTIC_PATHS);
+        format!("{}, and {more} more", unique.join(", "))
+    } else {
+        unique.join(", ")
+    }
+}
+
+/// Combines multiple subject-less [`DiagnosticCode::SourceIncomplete`] diagnostics emitted
+/// by one adapter (for example, a dangling root alongside a damaged source file) into a
+/// single diagnostic whose `occurrences` sums all causes and whose `detail` joins all
+/// distinct details in deterministic sorted order with `"; "`, so ledger compaction never
+/// drops a cause (`uro-h6m9`, `uro-svyd`).
+pub(crate) fn merge_source_incomplete(diagnostics: &mut Vec<Diagnostic>) {
+    let incomplete_count = diagnostics
+        .iter()
+        .filter(|diag| diag.code == DiagnosticCode::SourceIncomplete && diag.subject.is_none())
+        .count();
+    if incomplete_count <= 1 {
+        return;
+    }
+    let mut occurrences = 0_u64;
+    let mut evidence = Vec::new();
+    let mut details = BTreeSet::new();
+    diagnostics.retain(|diag| {
+        if diag.code == DiagnosticCode::SourceIncomplete && diag.subject.is_none() {
+            occurrences = occurrences.saturating_add(diag.occurrences);
+            evidence.extend(diag.evidence.iter().copied());
+            details.insert(diag.detail.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let detail = details.into_iter().collect::<Vec<_>>().join("; ");
+    diagnostics.push(
+        Diagnostic::new(DiagnosticCode::SourceIncomplete, None, evidence, detail)
+            .with_occurrences(occurrences),
+    );
+}
+
+/// Extra detail bytes needed to name the offending paths of `entry` in [`snapshot_losses`],
+/// used by adapter admission models when `entry` has losses.
+pub(crate) fn snapshot_loss_path_bytes(entry: &ManifestEntry) -> u64 {
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let mut bytes = count(entry.file.path.as_os_str().len()).saturating_add(32);
+    for failure in &entry.failures {
+        match failure {
+            CoverageFailure::TwinFingerprintMismatch { path, .. }
+            | CoverageFailure::UnreadableTwin { path, .. }
+            | CoverageFailure::TwinExtentMismatch { path, .. } => {
+                bytes = bytes.saturating_add(count(path.as_os_str().len()).saturating_add(4));
+            }
+            CoverageFailure::Oversized { .. }
+            | CoverageFailure::CorruptCompressedData { .. }
+            | CoverageFailure::IncompleteCompressedFrame { .. }
+            | CoverageFailure::ReadError { .. } => {}
+        }
+    }
+    bytes
+}
+
 /// A single `source-incomplete` diagnostic covering every snapshot that lost data, and an
 /// unreadable-source coverage gap for each, so a damaged, truncated, replaced or vanished
 /// source makes totals partial instead of silently smaller.
 ///
 /// The diagnostic's occurrences count the losing sources, and its detail names each kind
-/// of loss with the number of sources that had it, such as "3 Codex rollouts could not be
-/// read completely: corrupt-compressed-data (2), incomplete-compressed-frame (1)". It is
-/// one diagnostic because [`crate::ledger::diagnostics::compact`] keeps a single detail
-/// per code, and sources without a `src-` ID cite nothing that tells their diagnostics
-/// apart. `evidence` cites a source by its `src-` ID; a source with no complete record has
-/// none. `kind` names the dialect's sources in the detail, which holds no path.
+/// of loss with the number of sources that had it alongside up to [`MAX_DIAGNOSTIC_PATHS`]
+/// sorted offending paths (`uro-svyd`). `evidence` cites a source by its `src-` ID; a
+/// source with no complete record has none.
 pub(crate) fn snapshot_losses(
     manifest: &SnapshotManifest,
     kind: &str,
@@ -248,6 +327,7 @@ pub(crate) fn snapshot_losses(
 ) -> (Option<Diagnostic>, Vec<CoverageGap>) {
     let mut sources: u64 = 0;
     let mut by_loss: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut offending_paths: Vec<&Path> = Vec::new();
     let mut cited = Vec::new();
     let mut gaps = Vec::new();
     for entry in &manifest.entries {
@@ -260,18 +340,41 @@ pub(crate) fn snapshot_losses(
             let count = by_loss.entry(loss).or_default();
             *count = count.saturating_add(1);
         }
+        let mut twin_paths = Vec::new();
+        let mut has_primary_loss =
+            entry.changes.iter().any(crate::sources::manifest::SourceChange::affects_snapshot);
+        for failure in &entry.failures {
+            match failure {
+                CoverageFailure::TwinFingerprintMismatch { path, .. }
+                | CoverageFailure::UnreadableTwin { path, .. }
+                | CoverageFailure::TwinExtentMismatch { path, .. } => {
+                    twin_paths.push(path.as_path());
+                }
+                CoverageFailure::Oversized { .. }
+                | CoverageFailure::CorruptCompressedData { .. }
+                | CoverageFailure::IncompleteCompressedFrame { .. }
+                | CoverageFailure::ReadError { .. } => {
+                    has_primary_loss = true;
+                }
+            }
+        }
+        if has_primary_loss || twin_paths.is_empty() {
+            offending_paths.push(entry.file.path.as_path());
+        }
+        offending_paths.extend(twin_paths);
         let evidence: Vec<EvidenceRef> = evidence(entry).into_iter().collect();
         cited.extend(evidence.iter().copied());
         gaps.push(CoverageGap::new(UnobservedReason::UnreadableSource, None, evidence));
     }
+    let paths = format_offending_paths(offending_paths);
     let detail = match sources {
         0 => return (None, gaps),
         1 => format!(
-            "a {kind} could not be read completely: {}",
+            "a {kind} could not be read completely: {} ({paths})",
             by_loss.into_keys().collect::<Vec<_>>().join(", ")
         ),
         _ => format!(
-            "{sources} {kind}s could not be read completely: {}",
+            "{sources} {kind}s could not be read completely: {} ({paths})",
             by_loss
                 .iter()
                 .map(|(loss, count)| format!("{loss} ({count})"))
@@ -285,7 +388,7 @@ pub(crate) fn snapshot_losses(
 }
 
 /// Reports broken or outside-root symlinks skipped during discovery as a `skipped-link`
-/// diagnostic and `SkippedLink` coverage gap (`uro-0aoi`).
+/// diagnostic and `SkippedLink` coverage gap (`uro-0aoi`, `uro-svyd`).
 ///
 /// `AlreadyVisited` links point to directories already walked and do not lose coverage.
 pub(crate) fn skipped_link_losses(
@@ -294,6 +397,7 @@ pub(crate) fn skipped_link_losses(
 ) -> (Option<Diagnostic>, Vec<CoverageGap>) {
     let mut total: u64 = 0;
     let mut by_reason: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut offending_paths: Vec<&Path> = Vec::new();
     let mut gaps = Vec::new();
     for link in skipped_links {
         let token = match link.reason {
@@ -303,6 +407,7 @@ pub(crate) fn skipped_link_losses(
         };
         total = total.saturating_add(1);
         *by_reason.entry(token).or_default() += 1;
+        offending_paths.push(link.path.as_path());
         gaps.push(CoverageGap::new(UnobservedReason::SkippedLink, None, Vec::new()));
     }
     if total == 0 {
@@ -313,15 +418,17 @@ pub(crate) fn skipped_link_losses(
         .map(|(reason, count)| format!("{reason} ({count})"))
         .collect::<Vec<_>>()
         .join(", ");
-    let detail =
-        format!("{total} symlink(s) skipped during {kind} discovery without following: {summary}");
+    let paths = format_offending_paths(offending_paths);
+    let detail = format!(
+        "{total} symlink(s) skipped during {kind} discovery without following: {summary} ({paths})"
+    );
     let diagnostic = Diagnostic::new(DiagnosticCode::SkippedLink, None, Vec::new(), detail)
         .with_occurrences(total);
     (Some(diagnostic), gaps)
 }
 
 /// Degrades discovery-walk unreadable paths to a `source-incomplete` diagnostic and
-/// `UnreadableSource` coverage gaps (`uro-57db`).
+/// `UnreadableSource` coverage gaps (`uro-57db`, `uro-svyd`).
 pub(crate) fn unreadable_path_losses(
     unreadable: &[UnreadableEntry],
     kind: &str,
@@ -334,8 +441,10 @@ pub(crate) fn unreadable_path_losses(
         .iter()
         .map(|_| CoverageGap::new(UnobservedReason::UnreadableSource, None, Vec::new()))
         .collect();
-    let detail =
-        format!("{count} {kind} path(s) could not be inspected during discovery and were skipped");
+    let paths = format_offending_paths(unreadable.iter().map(|entry| entry.path.as_path()));
+    let detail = format!(
+        "{count} {kind} path(s) could not be inspected during discovery and were skipped: {paths}"
+    );
     let diagnostic = Diagnostic::new(DiagnosticCode::SourceIncomplete, None, Vec::new(), detail)
         .with_occurrences(count);
     (Some(diagnostic), gaps)

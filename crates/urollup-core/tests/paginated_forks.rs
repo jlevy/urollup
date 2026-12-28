@@ -1638,16 +1638,17 @@ fn evidence_against_an_inferred_own_start_turns_its_region_into_a_gap() {
         counter(5, 180, 20, 45, 5),
         counter(6, 207, 23, 27, 3),
     ];
-    for (records, boundary) in [(later_turn, 9), (later_total, 7)] {
+    for (records, boundary, expected_undecided) in [(later_turn, 9, 2), (later_total, 7, 3)] {
         let root = fork_root(Some(&parent), &[]);
         write_child(&root, migrated_meta(boundary), &records);
         let ingested = ingest_every_way(&root);
         assert_eq!(own_usage(&ingested, CHILD).0, 0, "the contradicted region never counts");
         assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 200);
         assert_excluded_as_gap(&ingested, CHILD);
-        // The p1 step counted before the contradiction, and the own-looking c1 step after
-        // it; the parent's 200 is a copy.
-        assert_eq!(undecided_steps(&ingested), 2);
+        // Under `later_turn`, p1 and c1 are undecided while p2's 200 is a copy; under
+        // `later_total`, the 200 counter itself voided the inferred start (`uro-uwv0`), so
+        // it is also undecided rather than silently assigned as a parent copy.
+        assert_eq!(undecided_steps(&ingested), expected_undecided);
     }
 }
 
@@ -2256,13 +2257,12 @@ fn a_rolled_back_first_turn_under_a_parent_with_usage_records_is_still_counted_t
 }
 
 #[test]
-fn a_forks_own_step_that_repeats_a_parent_total_is_still_dropped_as_a_copy_until_uro_uwv0() {
-    // Review A4 on PR #33 (probes P4b and P4c). The fork, taken after p-turn-1, retries the
-    // parent's next prompt, and its response repeats the parent's p-turn-2 in every count.
-    // Its total is then one the parent reported, which voids the inferred start, and that
-    // counter is decided as the parent's copy, so the fork's 60 is dropped with complete
-    // coverage. PR #32's rule does the same for a migrated subagent with a boundary past its
-    // end. Real usage is 220; this pins 160 (main reports 320 for the fork).
+fn a_forks_own_step_that_repeats_a_parent_total_becomes_an_undecided_gap() {
+    // Review A4 on PR #33 (probes P4b and P4c) / `uro-uwv0`. The fork, taken after
+    // p-turn-1, retries the parent's next prompt, and its response repeats the parent's
+    // p-turn-2 in every count. Its total is one the parent reported, which voids the
+    // inferred start; rather than silently dropping that counter as a parent copy with
+    // complete coverage, `voided_by_total` routes it into the unverified-boundary gap.
     for meta in [migrated_fork_meta(), migrated_meta(9)] {
         let root = fork_root(Some(&parent_with_two_turns()), &[]);
         write_child(
@@ -2276,9 +2276,11 @@ fn a_forks_own_step_that_repeats_a_parent_total_is_still_dropped_as_a_copy_until
             ],
         );
         let ingested = ingest_every_way(&root);
-        assert_eq!(own_usage(&ingested, CHILD), (0, None, Completeness::Complete), "{meta}");
-        assert_fork_parent_and_complete(&ingested);
+        assert_eq!(own_usage(&ingested, CHILD), (0, None, partial()), "{meta}");
+        assert_eq!(own_usage(&ingested, PARENT), (2, Some(160), Completeness::Complete));
         assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 160);
+        assert_excluded_as_gap(&ingested, CHILD);
+        assert_eq!(undecided_steps(&ingested), 1, "{meta}");
     }
 }
 
@@ -2335,15 +2337,13 @@ fn owned_tiers(ingested: &Ingested, native: &str) -> Vec<Option<&'static str>> {
 }
 
 #[test]
-fn an_unmarked_forks_thread_less_settings_do_not_set_its_tier_until_uro_1uy7() {
-    // Found merging PR #33 into PR #19. Every line of an unmarked fork falls before its
-    // boundary, as every line of a migrated subagent with a boundary past its end does, so
-    // a settings snapshot without a thread_id (written before 0.152) never sets the
-    // child's tier, even inside its own open start: the rule cannot yet tell it from the
-    // parent's copied settings. Nothing reads the tier yet. The child's own 20 and 15
-    // still count, 195 in all, and the parent keeps its own tier. Both placements
-    // uro-1uy7 will change are pinned: inside the open start, and before the fork's
-    // first own turn, where no start is open yet.
+fn an_unmarked_forks_thread_less_settings_set_its_tier_and_restore_on_contradiction() {
+    // `uro-1uy7`: thread-less `thread_settings_applied` snapshots (written before 0.152)
+    // inside an open turn-inferred start apply to `file_thread` immediately, and one
+    // immediately before the first own turn is stashed in `pending_settings` and applied
+    // when that turn opens the inferred start. Both work for unmarked forks and migrated
+    // children with a past-end boundary, while parent-prefix settings are cleared on parent
+    // turns and contradictions restore the pre-start pricing context.
     let inside = [
         fork_first_turn().to_vec(),
         vec![
@@ -2363,19 +2363,215 @@ fn an_unmarked_forks_thread_less_settings_do_not_set_its_tier_until_uro_1uy7() {
     let parent =
         [vec![tier_settings(None, Some(PARENT), "flex")], parent_with_two_turns().to_vec()]
             .concat();
-    for (own, meta) in [&inside, &before]
-        .into_iter()
-        .flat_map(|own| [migrated_fork_meta(), migrated_meta(12)].map(|meta| (own, meta)))
-    {
-        let root = fork_root(Some(&parent), &[]);
-        write_child(&root, meta.clone(), &migrated_fork(own));
-        let ingested = ingest_every_way(&root);
-        assert_eq!(own_usage(&ingested, CHILD), (2, Some(35), Completeness::Complete), "{meta}");
-        assert_eq!(owned_tiers(&ingested, CHILD), [None, None], "{meta}");
-        assert_fork_parent_and_complete(&ingested);
-        assert_eq!(owned_tiers(&ingested, PARENT), [Some("flex"), Some("flex")], "{meta}");
-        assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 195);
+    for (label, own, expected_tiers) in [
+        ("inside", &inside, vec![None, Some("priority")]),
+        ("before", &before, vec![Some("priority"), Some("priority")]),
+    ] {
+        for meta in [migrated_fork_meta(), migrated_meta(12)] {
+            let root = fork_root(Some(&parent), &[]);
+            write_child(&root, meta.clone(), &migrated_fork(own));
+            let ingested = ingest_every_way(&root);
+            assert_eq!(
+                own_usage(&ingested, CHILD),
+                (2, Some(35), Completeness::Complete),
+                "{label} {meta}"
+            );
+            let mut tiers = owned_tiers(&ingested, CHILD);
+            tiers.sort();
+            assert_eq!(tiers, expected_tiers, "{label} {meta}");
+            assert_fork_parent_and_complete(&ingested);
+            assert_eq!(owned_tiers(&ingested, PARENT), [Some("flex"), Some("flex")], "{meta}");
+            assert_eq!(counted_totals(&ingested).iter().sum::<u64>(), 195);
+        }
     }
+
+    // A thread-less snapshot before a parent turn is cleared and never leaks to the child.
+    let parent_prefixed = vec![
+        turn(1, Some("p-turn-1")),
+        counter(2, 90, 10, 90, 10),
+        tier_settings(Some(3), None, "flex"),
+        turn(4, Some("p-turn-2")),
+        counter(5, 140, 20, 50, 10),
+        turn(6, Some("f-turn-1")),
+        counter(7, 158, 22, 18, 2),
+    ];
+    for meta in [migrated_fork_meta(), migrated_meta(12)] {
+        let root = fork_root(Some(&parent), &[]);
+        write_child(&root, meta.clone(), &parent_prefixed);
+        let ingested = ingest_every_way(&root);
+        assert_eq!(own_usage(&ingested, CHILD), (1, Some(20), Completeness::Complete), "{meta}");
+        assert_eq!(owned_tiers(&ingested, CHILD), [None], "parent-prefix tier must not leak");
+    }
+
+    // Contradiction restores `InferredStart.pricing` so a voided tier never leaks past the
+    // boundary onto a later resumed turn.
+    let rolled_parent = [
+        turn(1, Some("p-turn-1")),
+        counter(2, 90, 10, 90, 10),
+        turn(3, Some("p-turn-2")),
+        counter(4, 180, 20, 45, 5),
+    ];
+    let root = fork_root(Some(&rolled_parent), &[]);
+    write_child(
+        &root,
+        migrated_meta(9),
+        &[
+            turn(1, Some("p-turn-1")),
+            counter(2, 90, 10, 90, 10),
+            tier_settings(Some(3), None, "priority"),
+            turn(4, Some("x")),
+            counter(5, 135, 15, 45, 5),
+            // Parent's p-turn-2 contradicts the inferred start and must restore pricing.
+            turn(6, Some("p-turn-2")),
+            counter(7, 180, 20, 45, 5),
+            // After boundary 9, a new turn without its own settings snapshot must have no tier.
+            turn(9, Some("c-after")),
+            counter(10, 198, 22, 18, 2),
+        ],
+    );
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, CHILD), (1, Some(20), partial()));
+    assert_eq!(owned_tiers(&ingested, CHILD), [None], "contradicted tier must be restored");
+    assert_excluded_as_gap(&ingested, CHILD);
+}
+
+/// Review A3 on PR #68: when an inferred start is contradicted by a parent total (not a
+/// `turn_context`), restoring `pricing_by_thread` alone leaves the voided tier/provider in
+/// `current_context`, leaking it (e.g. `$10` priority instead of `$5` standard) onto a
+/// post-boundary counter without an intervening `turn_context`.
+#[test]
+fn contradicted_inferred_start_restores_current_context_pricing_for_post_boundary_counter() {
+    let rolled_parent = [
+        turn(1, Some("p-turn-1")),
+        counter(2, 90, 10, 90, 10),
+        turn(3, Some("p-turn-2")),
+        counter(4, 180, 20, 45, 5),
+    ];
+    let root = fork_root(Some(&rolled_parent), &[]);
+    let mut meta = migrated_meta(7);
+    meta["model_provider"] = json!("openai");
+    let priority_azure = json!({
+        "ordinal": 3,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "thread_settings_applied",
+            "thread_settings": {"service_tier": "priority", "model_provider_id": "azure"}
+        }
+    })
+    .to_string();
+    write_child(
+        &root,
+        meta,
+        &[
+            turn(1, Some("p-turn-1")),
+            counter(2, 90, 10, 90, 10),
+            // Thread-less priority ($10) + azure snapshot stashed before unrecorded turn `x`.
+            priority_azure,
+            turn(4, Some("x")),
+            counter(5, 135, 15, 45, 5),
+            // Parent's cumulative total (180, 20) contradicts the inferred start WITHOUT
+            // emitting a new `turn_context`.
+            counter(6, 180, 20, 45, 5),
+            // Post-boundary counter without an intervening `turn_context` must inherit the
+            // restored default ($5 standard) tier and `openai` provider, never the voided
+            // `priority` ($10) tier or `azure` provider.
+            counter(7, 198, 22, 18, 2),
+        ],
+    );
+    let ingested = ingest_every_way(&root);
+    assert_eq!(own_usage(&ingested, CHILD), (1, Some(20), partial()));
+    let owner = thread(CHILD);
+    let child_pricing: Vec<_> = ingested
+        .ledger
+        .requests
+        .values()
+        .filter(|req| req.counting == Counting::Counted)
+        .filter(|req| matches!(&req.ownership, Ownership::Owned { thread } if *thread == owner))
+        .map(|req| {
+            (
+                req.pricing.and_then(|p| p.provider.map(urollup_core::ledger::names::Name::as_str)),
+                req.pricing.and_then(|p| p.service_tier.map(|t| t.name.as_str())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        child_pricing,
+        [(Some("openai"), None)],
+        "voided priority tier/provider must not leak through current_context onto post-boundary counter"
+    );
+    assert_excluded_as_gap(&ingested, CHILD);
+}
+
+/// Review A7 on PR #68: consecutive thread-less `thread_settings_applied` snapshots before
+/// an inferred start merge `provider` instead of clobbering it with a later tier-only
+/// snapshot, and a settings event with no `thread_settings` object clears `pending_settings`.
+#[test]
+fn consecutive_thread_less_pending_settings_merge_provider_and_none_clears_pending() {
+    let parent = parent_with_two_turns();
+    let provider_only = json!({
+        "ordinal": 4,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "thread_settings_applied",
+            "thread_settings": {"model_provider_id": "openai"}
+        }
+    })
+    .to_string();
+    let tier_only = tier_settings(Some(5), None, "priority");
+    let merged_own = vec![
+        provider_only.clone(),
+        tier_only.clone(),
+        turn(6, Some("f-turn-1")),
+        counter(7, 158, 22, 18, 2),
+    ];
+    let root = fork_root(Some(&parent), &[]);
+    write_child(&root, migrated_fork_meta(), &migrated_fork(&merged_own));
+    let ingested = ingest_every_way(&root);
+    let owner = thread(CHILD);
+    let child_pricing: Vec<_> = ingested
+        .ledger
+        .requests
+        .values()
+        .filter(|req| req.counting == Counting::Counted)
+        .filter(|req| matches!(&req.ownership, Ownership::Owned { thread } if *thread == owner))
+        .map(|req| {
+            (
+                req.pricing.and_then(|p| p.provider.map(urollup_core::ledger::names::Name::as_str)),
+                req.pricing.and_then(|p| p.service_tier.map(|t| t.name.as_str())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        child_pricing,
+        [(Some("openai"), Some("priority"))],
+        "earlier provider must survive a later tier-only thread-less snapshot"
+    );
+
+    // A thread-less `thread_settings_applied` without `thread_settings` (`settings: None`)
+    // clears any earlier stashed `pending_settings`.
+    let settings_none = json!({
+        "ordinal": 5,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "type": "event_msg",
+        "payload": {"type": "thread_settings_applied"}
+    })
+    .to_string();
+    let cleared_own = vec![
+        tier_settings(Some(4), None, "priority"),
+        settings_none,
+        turn(6, Some("f-turn-1")),
+        counter(7, 158, 22, 18, 2),
+    ];
+    let root = fork_root(Some(&parent), &[]);
+    write_child(&root, migrated_fork_meta(), &migrated_fork(&cleared_own));
+    let ingested = ingest_every_way(&root);
+    assert_eq!(
+        owned_tiers(&ingested, CHILD),
+        [None],
+        "settings: None must clear stashed pending_settings"
+    );
 }
 
 #[test]

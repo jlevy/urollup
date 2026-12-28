@@ -1272,3 +1272,144 @@ fn peeked_lines_follow_the_scan_rule_within_a_window() {
         ]
     );
 }
+
+#[test]
+fn truncated_plain_file_prefers_more_complete_compressed_twin_and_reports_mismatch() {
+    // `uro-wwrr`: when a plain file was truncated mid-race after its first record while
+    // its compressed twin holds the full log with the same first-record fingerprint, the
+    // reader reads the complete compressed twin instead of silently undercounting, and
+    // records `TwinExtentMismatch` so a diagnostic surfaces.
+    for (suffix, representation, encode) in [
+        (".jsonl.gz", Representation::Gzip, gzip as fn(&[u8]) -> Vec<u8>),
+        (".jsonl.zst", Representation::Zstd, compress as fn(&[u8]) -> Vec<u8>),
+    ] {
+        for truncated_plain in [&b"{\"i\":1}\n"[..], b"{\"i\":1}\n{\"i\":2"] {
+            let root = TempDir::new().unwrap();
+            let plain_path = root.path().join("session.jsonl");
+            let twin_path = root.path().join(format!("session{suffix}"));
+            write(&plain_path, truncated_plain);
+            write(&twin_path, &encode(THREE_RECORDS));
+            let mut files = plain(&plain_path);
+            files.insert(twin_path.clone(), representation);
+
+            let (entry, records) = scan(&files);
+            assert_eq!(records.len(), 3, "{suffix}: all 3 records must be read from twin");
+            assert_eq!(entry.file.path, twin_path, "{suffix}");
+            assert_eq!(entry.representation, representation, "{suffix}");
+            assert!(
+                entry.changes.contains(&SourceChange::ReadFromOtherRepresentation {
+                    primary: plain_path.clone(),
+                    representation,
+                }),
+                "{suffix}: {:?}",
+                entry.changes
+            );
+            assert_eq!(
+                entry.failures,
+                vec![CoverageFailure::TwinExtentMismatch {
+                    path: plain_path,
+                    locator: SPEC.locator.to_owned(),
+                }],
+                "{suffix}"
+            );
+            assert_eq!(entry.losses(), ["twin-extent-mismatch"], "{suffix}");
+        }
+    }
+}
+
+#[test]
+fn complete_plain_file_wins_over_truncated_compressed_twin_and_reports_mismatch() {
+    // `uro-wwrr`: when the plain file is complete and its compressed twin decodes at
+    // least one matching record before ending mid-frame, the reader keeps the complete
+    // plain file and reports `TwinExtentMismatch` for the truncated twin.
+    let mut long_log = Vec::new();
+    for i in 0..40 {
+        long_log.extend_from_slice(format!("{{\"i\":{i},\"pad\":\"abcdefghij\"}}\n").as_bytes());
+    }
+    // Build multi-member gzip and multi-frame zstd whose first member/frame decodes the
+    // first record cleanly and whose second member/frame is cut short mid-stream.
+    let split = long_log.iter().position(|&b| b == b'\n').unwrap() + 1;
+    let first_line = &long_log[..split];
+    let rest = &long_log[split..];
+
+    let mut truncated_gz = gzip(first_line);
+    let rest_gz = gzip(rest);
+    truncated_gz.extend_from_slice(&rest_gz[..rest_gz.len() - 8]);
+
+    let mut truncated_zst = compress(first_line);
+    let rest_zst = compress(rest);
+    truncated_zst.extend_from_slice(&rest_zst[..rest_zst.len() - 6]);
+
+    for (suffix, representation, twin_bytes) in [
+        (".jsonl.gz", Representation::Gzip, truncated_gz),
+        (".jsonl.zst", Representation::Zstd, truncated_zst),
+    ] {
+        let root = TempDir::new().unwrap();
+        let plain_path = root.path().join("session.jsonl");
+        let twin_path = root.path().join(format!("session{suffix}"));
+        write(&plain_path, &long_log);
+        write(&twin_path, &twin_bytes);
+        let mut files = plain(&plain_path);
+        files.insert(twin_path.clone(), representation);
+
+        let (entry, records) = scan(&files);
+        assert_eq!(records.len(), 40, "{suffix}: complete plain file must be read");
+        assert_eq!(entry.representation, Representation::Plain, "{suffix}");
+        assert!(entry.twins.is_empty(), "{suffix}: truncated twin is not verified");
+        assert_eq!(
+            entry.failures,
+            vec![CoverageFailure::TwinExtentMismatch {
+                path: twin_path,
+                locator: SPEC.locator.to_owned(),
+            }],
+            "{suffix}"
+        );
+        assert_eq!(entry.losses(), ["twin-extent-mismatch"], "{suffix}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_compressed_twin_beside_readable_primary_does_not_abort() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (suffix, representation, encode) in [
+        (".jsonl.gz", Representation::Gzip, gzip as fn(&[u8]) -> Vec<u8>),
+        (".jsonl.zst", Representation::Zstd, compress as fn(&[u8]) -> Vec<u8>),
+    ] {
+        let root = TempDir::new().unwrap();
+        let plain_path = root.path().join("session.jsonl");
+        let twin_path = root.path().join(format!("session{suffix}"));
+        write(&plain_path, THREE_RECORDS);
+        write(&twin_path, &encode(THREE_RECORDS));
+        fs::set_permissions(&twin_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let bypasses_modes = fs::File::open(&twin_path).is_ok();
+        let mut files = plain(&plain_path);
+        files.insert(twin_path.clone(), representation);
+
+        let mut records = Vec::new();
+        let result = read_source(&SPEC, &files, &options(), &unlimited(), |raw| {
+            records.push(raw.bytes.to_vec());
+            RecordDisposition::Decoded
+        });
+        fs::set_permissions(&twin_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        if bypasses_modes {
+            eprintln!("skipped mode-000 twin check: this process bypasses file mode bits");
+            continue;
+        }
+        let entry = result.expect("an unreadable twin beside a valid primary must not abort");
+        assert_eq!(records.len(), 3, "{suffix}: all 3 records from readable primary must count");
+        assert_eq!(entry.representation, Representation::Plain, "{suffix}");
+        assert!(entry.twins.is_empty(), "{suffix}");
+        assert_eq!(
+            entry.failures,
+            vec![CoverageFailure::UnreadableTwin {
+                path: twin_path,
+                locator: SPEC.locator.to_owned(),
+            }],
+            "{suffix}"
+        );
+        assert_eq!(entry.losses(), ["unreadable-twin"], "{suffix}");
+    }
+}

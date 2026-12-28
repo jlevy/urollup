@@ -121,6 +121,12 @@ fn coverage_failure(failure: &CoverageFailure) -> Value {
                 "locator": locator,
             },
         }),
+        CoverageFailure::TwinExtentMismatch { path, locator } => json!({
+            "twin_extent_mismatch": {
+                "file": path.file_name().map(|name| name.to_string_lossy()),
+                "locator": locator,
+            },
+        }),
         CoverageFailure::ReadError { decoded_offset, kind } => json!({
             "read_error": { "decoded_offset": decoded_offset, "kind": format!("{kind:?}") },
         }),

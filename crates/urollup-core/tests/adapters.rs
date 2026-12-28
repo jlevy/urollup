@@ -696,7 +696,8 @@ fn a_source_deleted_after_discovery_leaves_partial_totals_with_a_diagnostic() {
 
     // Claude Code expires old transcripts; one disappears between discovery and reading.
     let (removed, _) = discovery.sources[0].files.primary().unwrap();
-    std::fs::remove_file(removed).unwrap();
+    let vanished = removed.to_path_buf();
+    std::fs::remove_file(&vanished).unwrap();
     let partial = ingest_discovery(discovery, true).expect("a vanished source is not fatal");
 
     let totals = ledger_totals(&partial.ledger).unwrap();
@@ -714,9 +715,17 @@ fn a_source_deleted_after_discovery_leaves_partial_totals_with_a_diagnostic() {
         .filter(|diagnostic| diagnostic.code.token() == "source-incomplete")
         .collect();
     assert_eq!(incomplete.len(), 1, "{:?}", partial.ledger.diagnostics);
-    assert_eq!(
-        incomplete[0].detail,
-        "a Claude Code transcript could not be read completely: vanished"
+    assert!(
+        incomplete[0]
+            .detail
+            .starts_with("a Claude Code transcript could not be read completely: vanished ("),
+        "{}",
+        incomplete[0].detail
+    );
+    assert!(
+        incomplete[0].detail.contains(&vanished.display().to_string()),
+        "expected vanished path in detail: {}",
+        incomplete[0].detail
     );
 }
 
@@ -772,15 +781,23 @@ fn truncated_compressed_rollouts_are_reported_and_leave_readable_totals_unchange
         "{:?}",
         totals.completeness
     );
-    assert_eq!(
-        incomplete_sources(&damaged),
-        vec![(
-            2,
-            "2 Codex rollouts could not be read completely: incomplete-compressed-frame (2)"
-                .to_owned()
-        )],
-        "each unreadable rollout is counted once"
+    let incomplete = incomplete_sources(&damaged);
+    assert_eq!(incomplete.len(), 1, "{incomplete:?}");
+    assert_eq!(incomplete[0].0, 2, "each unreadable rollout is counted once");
+    assert!(
+        incomplete[0].1.starts_with(
+            "2 Codex rollouts could not be read completely: incomplete-compressed-frame (2) ("
+        ),
+        "{}",
+        incomplete[0].1
     );
+    for thread in ["019f0000-0000-7000-8000-00dd00000001", "019f0000-0000-7000-8000-00dd00000002"] {
+        assert!(
+            incomplete[0].1.contains(thread),
+            "expected offending rollout path for {thread}: {}",
+            incomplete[0].1
+        );
+    }
 }
 
 #[test]
@@ -794,16 +811,25 @@ fn every_unreadable_transcript_is_counted_once_and_described() {
     std::fs::write(project.join("bad-4.jsonl.gz"), b"").unwrap();
 
     let ingested = ingest_root(root.path()).unwrap();
-    // One row describes every source: compaction keeps only the first detail of a code, so
-    // a row per kind of loss would be reported as one kind.
-    assert_eq!(
-        incomplete_sources(&ingested),
-        vec![(
-            4,
+    // One row describes every source with up to 3 sorted paths plus ", and 1 more".
+    let incomplete = incomplete_sources(&ingested);
+    assert_eq!(incomplete.len(), 1, "{incomplete:?}");
+    assert_eq!(incomplete[0].0, 4);
+    assert!(
+        incomplete[0].1.starts_with(
             "4 Claude Code transcripts could not be read completely: \
-             corrupt-compressed-data (2), incomplete-compressed-frame (2)"
-                .to_owned()
-        )]
+             corrupt-compressed-data (2), incomplete-compressed-frame (2) ("
+        ),
+        "{}",
+        incomplete[0].1
+    );
+    assert!(
+        incomplete[0].1.contains("bad-1.jsonl.gz")
+            && incomplete[0].1.contains("bad-2.jsonl.gz")
+            && incomplete[0].1.contains("bad-3.jsonl.gz")
+            && incomplete[0].1.contains(", and 1 more)"),
+        "expected bounded sorted offending paths: {}",
+        incomplete[0].1
     );
 }
 
@@ -1559,4 +1585,587 @@ fn claude_distinct_message_ids_sharing_request_id_stay_separate() {
     let totals = ledger_totals(&ingested.ledger).unwrap();
     assert_eq!(totals.total.requests, 2, "distinct message.id responses must not merge (uro-pw9i)");
     assert_eq!(totals.total.tokens.total().unwrap(), Some(3_150));
+}
+
+/// `uro-x146`: sibling and nested Claude fork sidecars with parent `S.jsonl` deleted must
+/// drop replayed prefix `tool_uses` up to their own spawning `tool_use_id` and break any
+/// spawn cycle deterministically across worker counts and discovery orders.
+#[test]
+fn claude_fork_sidecars_drop_replayed_prefix_tool_uses_and_break_spawn_cycles() {
+    use std::num::NonZeroUsize;
+    use urollup_core::adapters::claude_project::ingest_discovery_with_workers;
+    use urollup_core::ledger::entities::RelationshipKind;
+    use urollup_core::selection::{Agent, agent_thread_identity};
+    use urollup_core::sources::roots::discover;
+
+    let session = "00000000-0000-4000-8000-000000000099";
+    let root = tempfile::tempdir().unwrap();
+    let subagents = root.path().join(format!("projects/example/{session}/subagents"));
+    std::fs::create_dir_all(&subagents).unwrap();
+
+    // Parent S.jsonl is deleted; sibling forks A and B both replay S's assistant message
+    // containing both spawning tool_uses (tool_a and tool_b). Fork A then spawns nested
+    // fork C via tool_c after its own spawning message.
+    let replayed_parent_msg = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_parent","timestamp":"2026-09-01T10:00:00.000Z","message":{{"id":"msg_parent","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_a","name":"Agent","input":{{}}}},{{"type":"tool_use","id":"tool_b","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":50}}}}}}"#
+    );
+    let a_spawns_c = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_a1","timestamp":"2026-09-01T10:01:00.000Z","message":{{"id":"msg_a1","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_c","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":1000,"output_tokens":100}}}}}}"#
+    );
+    let b_own = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_b1","timestamp":"2026-09-01T10:02:00.000Z","message":{{"id":"msg_b1","model":"claude-sonnet-4-6","usage":{{"input_tokens":2000,"output_tokens":200}}}}}}"#
+    );
+    let c_own = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_c1","timestamp":"2026-09-01T10:03:00.000Z","message":{{"id":"msg_c1","model":"claude-sonnet-4-6","usage":{{"input_tokens":300,"output_tokens":30}}}}}}"#
+    );
+
+    std::fs::write(
+        subagents.join("agent-a.jsonl"),
+        format!("{replayed_parent_msg}\n{a_spawns_c}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-a.meta.json"),
+        r#"{"agentType":"worker","toolUseId":"tool_a"}"#,
+    )
+    .unwrap();
+    std::fs::write(subagents.join("agent-b.jsonl"), format!("{replayed_parent_msg}\n{b_own}\n"))
+        .unwrap();
+    std::fs::write(
+        subagents.join("agent-b.meta.json"),
+        r#"{"agentType":"worker","toolUseId":"tool_b"}"#,
+    )
+    .unwrap();
+    // Nested fork C replays S + A's spawning message + its own turn.
+    std::fs::write(
+        subagents.join("agent-c.jsonl"),
+        format!("{replayed_parent_msg}\n{a_spawns_c}\n{c_own}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-c.meta.json"),
+        r#"{"agentType":"nested","toolUseId":"tool_c"}"#,
+    )
+    .unwrap();
+
+    // Also add two sidecars D and E forming a pure synthetic spawn cycle (neither contains
+    // its own spawning tool_use_id, so prefix cutoff does not trigger and `thread_graph`
+    // cycle-breaking must re-parent both to S).
+    let d_issues_e = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_d1","timestamp":"2026-09-01T10:04:00.000Z","message":{{"id":"msg_d1","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_e","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":100,"output_tokens":10}}}}}}"#
+    );
+    let e_issues_d = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_e1","timestamp":"2026-09-01T10:05:00.000Z","message":{{"id":"msg_e1","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_d","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":100,"output_tokens":10}}}}}}"#
+    );
+    std::fs::write(subagents.join("agent-d.jsonl"), format!("{d_issues_e}\n")).unwrap();
+    std::fs::write(
+        subagents.join("agent-d.meta.json"),
+        r#"{"agentType":"cyc","toolUseId":"tool_d"}"#,
+    )
+    .unwrap();
+    std::fs::write(subagents.join("agent-e.jsonl"), format!("{e_issues_d}\n")).unwrap();
+    std::fs::write(
+        subagents.join("agent-e.meta.json"),
+        r#"{"agentType":"cyc","toolUseId":"tool_e"}"#,
+    )
+    .unwrap();
+
+    let id = |native: &str| agent_thread_identity(Agent::Claude, native).unwrap().id;
+    let s_id = id(session);
+    let a_id = id(&format!("{session}/a"));
+    let b_id = id(&format!("{session}/b"));
+    let c_id = id(&format!("{session}/c"));
+    let d_id = id(&format!("{session}/d"));
+    let e_id = id(&format!("{session}/e"));
+
+    for workers in [1, 8] {
+        for reversed in [false, true] {
+            let mut discovery = discover(&[root.path().to_owned()]);
+            if reversed {
+                discovery.sources.reverse();
+            }
+            let ingested =
+                ingest_discovery_with_workers(discovery, true, NonZeroUsize::new(workers).unwrap())
+                    .unwrap();
+            let spawns: Vec<_> = ingested
+                .relationships
+                .iter()
+                .filter(|rel| rel.kind == RelationshipKind::Spawn)
+                .map(|rel| (rel.from.clone(), rel.to.clone()))
+                .collect();
+            assert!(
+                spawns.contains(&(s_id.clone(), a_id.clone())),
+                "workers={workers} rev={reversed}: A must be spawned by S: {spawns:?}"
+            );
+            assert!(
+                spawns.contains(&(s_id.clone(), b_id.clone())),
+                "workers={workers} rev={reversed}: B must be spawned by S: {spawns:?}"
+            );
+            assert!(
+                spawns.contains(&(a_id.clone(), c_id.clone())),
+                "workers={workers} rev={reversed}: C must be spawned by A: {spawns:?}"
+            );
+            assert!(
+                spawns.contains(&(s_id.clone(), d_id.clone())),
+                "workers={workers} rev={reversed}: cyclic D must re-parent to S: {spawns:?}"
+            );
+            assert!(
+                spawns.contains(&(s_id.clone(), e_id.clone())),
+                "workers={workers} rev={reversed}: cyclic E must re-parent to S: {spawns:?}"
+            );
+            assert!(
+                !spawns.contains(&(a_id.clone(), b_id.clone()))
+                    && !spawns.contains(&(b_id.clone(), a_id.clone())),
+                "siblings must never spawn each other"
+            );
+        }
+    }
+}
+
+/// Review A2 on PR #68: when Claude streams multiple `tool_use` content blocks of one
+/// assistant turn across consecutive JSONL lines sharing the same `message.id`, sibling
+/// fork sidecars must drop all replayed `tool_uses` from that entire parent turn so
+/// deleting `S.jsonl` never fabricates false `F1 -> F2` spawn edges.
+#[test]
+fn claude_fork_sidecars_drop_sibling_tool_uses_streamed_in_same_assistant_message() {
+    use std::num::NonZeroUsize;
+    use urollup_core::adapters::claude_project::ingest_discovery_with_workers;
+    use urollup_core::ledger::entities::RelationshipKind;
+    use urollup_core::selection::{Agent, agent_thread_identity};
+    use urollup_core::sources::roots::discover;
+
+    let session = "00000000-0000-4000-8000-00000000009a";
+    let root = tempfile::tempdir().unwrap();
+    let subagents = root.path().join(format!("projects/example/{session}/subagents"));
+    std::fs::create_dir_all(&subagents).unwrap();
+
+    // Parent S.jsonl is deleted; S's assistant turn streamed two tool_use content blocks
+    // on consecutive lines sharing `message.id: "msg_streamed"` and `requestId: "req_1"`.
+    let streamed_line_1 = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_p1","requestId":"req_1","timestamp":"2026-09-01T10:00:00.000Z","message":{{"id":"msg_streamed","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_f1","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":20}}}}}}"#
+    );
+    let streamed_line_2 = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_p2","requestId":"req_1","timestamp":"2026-09-01T10:00:00.100Z","message":{{"id":"msg_streamed","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_f2","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":50}}}}}}"#
+    );
+    let f1_own = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_f1","requestId":"req_f1","timestamp":"2026-09-01T10:01:00.000Z","message":{{"id":"msg_f1","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":100}}}}}}"#
+    );
+    let f2_own = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_f2","requestId":"req_f2","timestamp":"2026-09-01T10:02:00.000Z","message":{{"id":"msg_f2","model":"claude-sonnet-4-6","usage":{{"input_tokens":2000,"output_tokens":200}}}}}}"#
+    );
+
+    std::fs::write(
+        subagents.join("agent-f1.jsonl"),
+        format!("{streamed_line_1}\n{streamed_line_2}\n{f1_own}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-f1.meta.json"),
+        r#"{"agentType":"worker","toolUseId":"tool_f1"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-f2.jsonl"),
+        format!("{streamed_line_1}\n{streamed_line_2}\n{f2_own}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-f2.meta.json"),
+        r#"{"agentType":"worker","toolUseId":"tool_f2"}"#,
+    )
+    .unwrap();
+
+    let id = |native: &str| agent_thread_identity(Agent::Claude, native).unwrap().id;
+    let s_id = id(session);
+    let f1_id = id(&format!("{session}/f1"));
+    let f2_id = id(&format!("{session}/f2"));
+
+    for workers in [1, 8] {
+        for reversed in [false, true] {
+            let mut discovery = discover(&[root.path().to_owned()]);
+            if reversed {
+                discovery.sources.reverse();
+            }
+            let ingested =
+                ingest_discovery_with_workers(discovery, true, NonZeroUsize::new(workers).unwrap())
+                    .unwrap();
+            let spawns: Vec<_> = ingested
+                .relationships
+                .iter()
+                .filter(|rel| rel.kind == RelationshipKind::Spawn)
+                .map(|rel| (rel.from.clone(), rel.to.clone()))
+                .collect();
+            assert!(
+                spawns.contains(&(s_id.clone(), f1_id.clone())),
+                "workers={workers} rev={reversed}: F1 must parent to S: {spawns:?}"
+            );
+            assert!(
+                spawns.contains(&(s_id.clone(), f2_id.clone())),
+                "workers={workers} rev={reversed}: F2 must parent to S: {spawns:?}"
+            );
+            assert!(
+                !spawns.contains(&(f1_id.clone(), f2_id.clone()))
+                    && !spawns.contains(&(f2_id.clone(), f1_id.clone())),
+                "workers={workers} rev={reversed}: streamed sibling forks must never spawn each other: {spawns:?}"
+            );
+        }
+    }
+}
+
+/// Review B1 on PR #68: extending the Claude fork prefix cutoff across a streamed
+/// spawning turn must skip `forced_copy` (`type: "progress"`) records and stop at the
+/// first non-progress record of a new turn. Otherwise a later `progress` record in `F1`
+/// echoing the grandparent's spawning `message.id` drags `cutoff` past `F1`'s own
+/// `tool_use`, mis-parenting nested subagent `N1` to `S` and dropping `N1` from
+/// `--scope descendants` reports rooted at `F1`.
+#[test]
+fn claude_fork_cutoff_ignores_later_progress_replay_and_preserves_nested_spawn_and_descendants() {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    use std::num::NonZeroUsize;
+    use urollup_core::adapters::claude_project::ingest_discovery_with_workers;
+    use urollup_core::ledger::entities::RelationshipKind;
+    use urollup_core::query::{QueryMetadata, QuerySource, ResolvedTimeZone, report};
+    use urollup_core::selection::{Agent, Scope, SelectionQuery, agent_thread_identity};
+    use urollup_core::sources::roots::discover;
+
+    let session = "00000000-0000-4000-8000-00000000009b";
+    let root = tempfile::tempdir().unwrap();
+    let project_dir = root.path().join("projects/example");
+    let subagents = project_dir.join(format!("{session}/subagents"));
+    std::fs::create_dir_all(&subagents).unwrap();
+
+    // S spawns forked subagent F1 in `msg_parent` (`tool_f1`).
+    let s_spawns_f1 = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_s1","requestId":"req_parent","timestamp":"2026-09-01T10:00:00.000Z","message":{{"id":"msg_parent","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_f1","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":50}}}}}}"#
+    );
+    // F1 spawns nested forked subagent N1 in its own turn `msg_f1` (`tool_n1`).
+    let f1_spawns_n1 = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_f1","requestId":"req_f1","timestamp":"2026-09-01T10:01:00.000Z","message":{{"id":"msg_f1","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_n1","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":1000,"output_tokens":100}}}}}}"#
+    );
+    // Later `type: "progress"` record in F1 replays the grandparent's spawning `msg_parent`.
+    let f1_progress_replay = format!(
+        r#"{{"type":"progress","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_p1","requestId":"req_parent","timestamp":"2026-09-01T10:01:30.000Z","data":{{"message":{{"type":"assistant","sessionId":"{session}","uuid":"u_s1","requestId":"req_parent","message":{{"id":"msg_parent","model":"claude-sonnet-4-6","content":[{{"type":"tool_use","id":"tool_f1","name":"Agent","input":{{}}}}],"usage":{{"input_tokens":500,"output_tokens":50}}}}}}}}}}"#
+    );
+    // N1's own turn after its replayed prefix (`msg_parent`, `msg_f1`).
+    let n1_own = format!(
+        r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u_n1","requestId":"req_n1","timestamp":"2026-09-01T10:02:00.000Z","message":{{"id":"msg_n1","model":"claude-sonnet-4-6","usage":{{"input_tokens":2000,"output_tokens":200}}}}}}"#
+    );
+
+    std::fs::write(project_dir.join(format!("{session}.jsonl")), format!("{s_spawns_f1}\n"))
+        .unwrap();
+    std::fs::write(
+        subagents.join("agent-f1.jsonl"),
+        format!("{s_spawns_f1}\n{f1_spawns_n1}\n{f1_progress_replay}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-f1.meta.json"),
+        r#"{"agentType":"worker","toolUseId":"tool_f1"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-n1.jsonl"),
+        format!("{s_spawns_f1}\n{f1_spawns_n1}\n{n1_own}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join("agent-n1.meta.json"),
+        r#"{"agentType":"nested","toolUseId":"tool_n1"}"#,
+    )
+    .unwrap();
+
+    let id = |native: &str| agent_thread_identity(Agent::Claude, native).unwrap().id;
+    let s_id = id(session);
+    let f1_id = id(&format!("{session}/f1"));
+    let n1_id = id(&format!("{session}/n1"));
+    let tz = ResolvedTimeZone::resolve(Some("UTC")).unwrap();
+
+    for workers in [1, 8] {
+        for reversed in [false, true] {
+            let mut discovery = discover(&[root.path().to_owned()]);
+            if reversed {
+                discovery.sources.reverse();
+            }
+            let ingested =
+                ingest_discovery_with_workers(discovery, true, NonZeroUsize::new(workers).unwrap())
+                    .unwrap();
+            let spawns: Vec<_> = ingested
+                .relationships
+                .iter()
+                .filter(|rel| rel.kind == RelationshipKind::Spawn)
+                .map(|rel| (rel.from.clone(), rel.to.clone()))
+                .collect();
+            assert!(
+                spawns.contains(&(s_id.clone(), f1_id.clone())),
+                "workers={workers} rev={reversed}: F1 must parent to S: {spawns:?}"
+            );
+            assert!(
+                spawns.contains(&(f1_id.clone(), n1_id.clone())),
+                "workers={workers} rev={reversed}: N1 must parent to F1 despite later progress replay: {spawns:?}"
+            );
+            assert!(
+                !spawns.contains(&(s_id.clone(), n1_id.clone())),
+                "workers={workers} rev={reversed}: N1 must not fall back to S: {spawns:?}"
+            );
+
+            let mut index = SessionIndex::default();
+            index.add(Agent::Claude, &ingested).unwrap();
+            let selected = index
+                .select(&SelectionQuery {
+                    sessions: vec![OsString::from(f1_id.to_string())],
+                    scope: Some(Scope::Descendants),
+                    ..SelectionQuery::default()
+                })
+                .unwrap();
+            assert_eq!(
+                selected,
+                BTreeSet::from([f1_id.clone(), n1_id.clone()]),
+                "workers={workers} rev={reversed}: --scope descendants on F1 must include N1"
+            );
+
+            let source = [QuerySource { agent: Agent::Claude, ingested: &ingested }];
+            let rep = report(
+                &source,
+                &index,
+                &selected,
+                false,
+                QueryMetadata::new("report", "session", Scope::Descendants, &tz),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(rep.session_count, 2);
+            assert_eq!(rep.totals.requests.total().unwrap(), 2);
+            assert_eq!(rep.totals.tokens.uncached_input, Some(3000));
+            assert_eq!(rep.totals.tokens.output, Some(300));
+            assert_eq!(rep.totals.tokens.total, Some(3300));
+        }
+    }
+}
+
+/// Review A1 on PR #68: a mode-000 compressed twin beside a valid plain primary must
+/// never hard-abort ingest; it counts the primary and records `unreadable-twin`.
+#[cfg(unix)]
+#[test]
+fn codex_ingest_counts_primary_and_records_unreadable_twin_when_compressed_twin_is_chmod_000() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions/2026/09/10");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let id = "019f0000-0000-7000-8000-00dd000000a1";
+    let plain_path = sessions.join(format!("rollout-2026-09-10T10-00-00-{id}.jsonl"));
+    let twin_path = sessions.join(format!("rollout-2026-09-10T10-00-00-{id}.jsonl.zst"));
+    let plain_body = format!(
+        concat!(
+            r#"{{"timestamp":"2026-09-10T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/tmp/demo"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-09-10T10:00:01Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":0,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":120}}}}}}}}"#,
+            "\n"
+        ),
+        id = id
+    );
+    std::fs::write(&plain_path, &plain_body).unwrap();
+    std::fs::write(&twin_path, zstd::stream::encode_all(plain_body.as_bytes(), 1).unwrap())
+        .unwrap();
+    std::fs::set_permissions(&twin_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let bypasses_modes = std::fs::File::open(&twin_path).is_ok();
+
+    let result = ingest_codex(home.path());
+    std::fs::set_permissions(&twin_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    if bypasses_modes {
+        eprintln!("skipped mode-000 twin ingest check: this process bypasses file mode bits");
+        return;
+    }
+    let ingested = result.expect("ingest must succeed when only a secondary twin is mode 000");
+    let totals = ledger_totals(&ingested.ledger).unwrap();
+    assert_eq!(totals.total.requests, 1, "primary rollout must be counted");
+    assert_eq!(totals.total.tokens.total().unwrap(), Some(120));
+    let incomplete = incomplete_sources(&ingested);
+    assert_eq!(incomplete.len(), 1, "{incomplete:?}");
+    assert!(
+        incomplete[0].1.contains("unreadable-twin"),
+        "expected unreadable-twin diagnostic: {}",
+        incomplete[0].1
+    );
+}
+
+/// `uro-2teg`: renamed Claude main transcripts whose filename != `sessionId` adopt their
+/// recorded session ID so single-session exports count cleanly and renamed resumed
+/// transcripts keep the old prefix as copies, while normal UUID-named resumed transcripts
+/// with a deleted parent still treat the foreign prefix as copies.
+#[test]
+fn renamed_claude_main_transcripts_adopt_recorded_session_without_counting_foreign_prefixes() {
+    // 1. Renamed single-session transcript counts all requests cleanly.
+    let single_root = tempfile::tempdir().unwrap();
+    let single_dir = single_root.path().join("projects/example");
+    std::fs::create_dir_all(&single_dir).unwrap();
+    let s1 = "00000000-0000-4000-8000-000000000101";
+    let s2 = "00000000-0000-4000-8000-000000000102";
+    std::fs::write(
+        single_dir.join("exported-chat.jsonl"),
+        format!(
+            concat!(
+                r#"{{"type":"user","sessionId":"{s1}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u0","timestamp":"2026-09-01T10:00:00.000Z"}}"#,
+                "\n",
+                r#"{{"type":"assistant","sessionId":"{s1}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1","requestId":"r1","timestamp":"2026-09-01T10:00:01.000Z","message":{{"id":"m1","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":100}}}}}}"#,
+                "\n",
+                r#"{{"type":"assistant","sessionId":"{s1}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u2","requestId":"r2","timestamp":"2026-09-01T10:00:02.000Z","message":{{"id":"m2","model":"claude-sonnet-4-6","usage":{{"input_tokens":2000,"output_tokens":200}}}}}}"#,
+                "\n"
+            ),
+            s1 = s1
+        ),
+    )
+    .unwrap();
+    let single = ingest_root(single_root.path()).unwrap();
+    let single_totals = ledger_totals(&single.ledger).unwrap();
+    assert_eq!(single_totals.total.requests, 2);
+    assert_eq!(single_totals.total.tokens.total().unwrap(), Some(3_300));
+    assert_eq!(single_totals.copy_only.requests, 0);
+
+    // 2. Renamed resumed transcript keeps S1 prefix as copy and counts S2's own turns.
+    let resumed_root = tempfile::tempdir().unwrap();
+    let resumed_dir = resumed_root.path().join("projects/example");
+    std::fs::create_dir_all(&resumed_dir).unwrap();
+    std::fs::write(
+        resumed_dir.join("archived-resumed.jsonl"),
+        format!(
+            concat!(
+                r#"{{"type":"assistant","sessionId":"{s1}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1","requestId":"r1","timestamp":"2026-09-01T10:00:01.000Z","message":{{"id":"m1","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":100}}}}}}"#,
+                "\n",
+                r#"{{"type":"user","sessionId":"{s2}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u2","timestamp":"2026-09-01T10:01:00.000Z"}}"#,
+                "\n",
+                r#"{{"type":"assistant","sessionId":"{s2}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u3","requestId":"r2","timestamp":"2026-09-01T10:01:01.000Z","message":{{"id":"m2","model":"claude-sonnet-4-6","usage":{{"input_tokens":500,"output_tokens":50}}}}}}"#,
+                "\n"
+            ),
+            s1 = s1,
+            s2 = s2
+        ),
+    )
+    .unwrap();
+    let resumed = ingest_root(resumed_root.path()).unwrap();
+    let resumed_totals = ledger_totals(&resumed.ledger).unwrap();
+    assert_eq!(resumed_totals.total.requests, 1, "only S2's own turn counts");
+    assert_eq!(resumed_totals.total.tokens.total().unwrap(), Some(550));
+    assert_eq!(resumed_totals.copy_only.requests, 1, "S1 prefix stays copy-only");
+
+    // 3. Normal UUID-named resumed transcript with deleted parent still treats S1's
+    // foreign prefix as copy-only, even when S2 has no lines naming S2 yet.
+    let normal_root = tempfile::tempdir().unwrap();
+    let normal_dir = normal_root.path().join("projects/example");
+    std::fs::create_dir_all(&normal_dir).unwrap();
+    std::fs::write(
+        normal_dir.join(format!("{s2}.jsonl")),
+        format!(
+            concat!(
+                r#"{{"type":"assistant","sessionId":"{s1}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1","requestId":"r1","timestamp":"2026-09-01T10:00:01.000Z","message":{{"id":"m1","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":100}}}}}}"#,
+                "\n"
+            ),
+            s1 = s1
+        ),
+    )
+    .unwrap();
+    let normal = ingest_root(normal_root.path()).unwrap();
+    let normal_totals = ledger_totals(&normal.ledger).unwrap();
+    assert_eq!(normal_totals.total.requests, 0, "foreign S1 prefix must not count");
+    assert_eq!(normal_totals.copy_only.requests, 1);
+}
+
+/// `uro-svyd` + `uro-h6m9`: offending paths appear in `source-incomplete` and
+/// `skipped-link` diagnostics, and multiple `source-incomplete` causes within one agent
+/// (dangling root + corrupt rollout) both survive ledger compaction.
+#[cfg(unix)]
+#[test]
+fn source_incomplete_and_skipped_link_diagnostics_name_offending_paths_and_keep_all_causes() {
+    use std::os::unix::fs::symlink;
+
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions/2026/09/10");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let corrupt_path =
+        sessions.join("rollout-2026-09-10T10-00-00-019f0000-0000-7000-8000-00dd00000099.jsonl.gz");
+    std::fs::write(&corrupt_path, b"not gzip").unwrap();
+    let broken_link = sessions.join("broken-rollout.jsonl");
+    symlink(home.path().join("no-such-target.jsonl"), &broken_link).unwrap();
+    let archived = home.path().join("archived_sessions");
+    symlink(home.path().join("unmounted-volume/archived"), &archived).unwrap();
+
+    let ingested = ingest_codex(home.path()).unwrap();
+    let incomplete = incomplete_sources(&ingested);
+    assert_eq!(incomplete.len(), 1, "{incomplete:?}");
+    assert_eq!(incomplete[0].0, 2, "both dangling root and corrupt file counted");
+    assert!(
+        incomplete[0].1.contains(&archived.display().to_string()),
+        "expected dangling root path in detail: {}",
+        incomplete[0].1
+    );
+    assert!(
+        incomplete[0].1.contains(&corrupt_path.display().to_string()),
+        "expected corrupt rollout path in detail: {}",
+        incomplete[0].1
+    );
+    assert!(
+        incomplete[0].1.contains("; "),
+        "both distinct causes joined with '; ': {}",
+        incomplete[0].1
+    );
+
+    let skipped: Vec<_> = ingested
+        .ledger
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.code == DiagnosticCode::SkippedLink)
+        .collect();
+    assert_eq!(skipped.len(), 1, "{:?}", ingested.ledger.diagnostics);
+    assert!(
+        skipped[0].detail.contains(&broken_link.display().to_string()),
+        "expected skipped symlink path in detail: {}",
+        skipped[0].detail
+    );
+
+    // Claude sidecar failure names the offending `.meta.json` path.
+    let claude_root = tempfile::tempdir().unwrap();
+    let session = "00000000-0000-4000-8000-000000000199";
+    let subagents = claude_root.path().join(format!("projects/example/{session}/subagents"));
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(
+        subagents.join("agent-bad.jsonl"),
+        format!(
+            r#"{{"type":"assistant","sessionId":"{session}","cwd":"/tmp/demo","version":"2.1.270","uuid":"u1","timestamp":"2026-09-01T10:00:00.000Z","message":{{"id":"m1","model":"claude-sonnet-4-6","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+        ) + "\n",
+    )
+    .unwrap();
+    let bad_sidecar = subagents.join("agent-bad.meta.json");
+    std::fs::write(&bad_sidecar, b"{not valid json").unwrap();
+    let claude = ingest_root(claude_root.path()).unwrap();
+    let claude_incomplete = incomplete_sources(&claude);
+    assert_eq!(claude_incomplete.len(), 1, "{claude_incomplete:?}");
+    assert!(
+        claude_incomplete[0].1.contains(&bad_sidecar.display().to_string()),
+        "expected sidecar path in detail: {}",
+        claude_incomplete[0].1
+    );
+
+    // Antigravity unreadable summary DB names the offending `conversation_summaries.db` path.
+    let agy_root = tempfile::tempdir().unwrap();
+    let logs = agy_root.path().join("brain/conv-1/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript.jsonl"),
+        r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-09-01T10:00:00Z","model":"gemini-3-pro","input_tokens":10,"output_tokens":5}"#
+            .to_owned()
+            + "\n",
+    )
+    .unwrap();
+    let bad_db = agy_root.path().join("conversation_summaries.db");
+    std::fs::write(&bad_db, b"not a sqlite database").unwrap();
+    let agy = urollup_core::adapters::antigravity::ingest_root(agy_root.path()).unwrap();
+    let agy_incomplete = incomplete_sources(&agy);
+    assert_eq!(agy_incomplete.len(), 1, "{agy_incomplete:?}");
+    assert!(
+        agy_incomplete[0].1.contains("conversation_summaries.db"),
+        "expected summary DB path in detail: {}",
+        agy_incomplete[0].1
+    );
 }

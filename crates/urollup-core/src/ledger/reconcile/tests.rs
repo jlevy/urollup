@@ -1154,3 +1154,71 @@ fn reconciliation_refuses_observations_beyond_its_capacity() {
     assert_eq!(super::ensure_capacity(2, &two), Ok(()));
     assert_eq!(super::ensure_capacity(super::MAX_OBSERVATIONS, &fallback), Ok(()));
 }
+
+#[test]
+fn gap_threads_and_diagnostic_subjects_canonicalize_through_aliases() {
+    use crate::accounting::totals::{PartialReason, selection_totals};
+    use crate::ledger::coverage::{CoverageGap, UnobservedReason};
+    use crate::ledger::diagnostics::Diagnostic;
+
+    let mut thread = thread_observation("thread-canonical", 0, 1, 0);
+    let canonical_thread = thread.identity.clone();
+    let alias_thread = stored(IdPrefix::Thread, "test-thread-alias", "thread-alias");
+    thread.aliases.push(alias_thread.clone());
+
+    // Two request keys linked by one observation so the higher ID becomes an alias of the
+    // lower canonical request ID.
+    let key_a = response_key("msg_alias_a");
+    let key_b = response_key("msg_alias_b");
+    let (canonical_req, alias_req) = if key_a.id < key_b.id {
+        (key_a.id.clone(), key_b.id.clone())
+    } else {
+        (key_b.id.clone(), key_a.id.clone())
+    };
+    let mut req_obs = RequestObservation::new(evidence(0, 10));
+    req_obs.keys.push(key_a);
+    req_obs.keys.push(key_b);
+    req_obs.owner = OwnerEvidence::Proven(alias_thread.id.clone());
+    req_obs.usage = Some(usage(100, 10));
+
+    let input = ReconcileInput {
+        threads: vec![thread],
+        requests: vec![req_obs],
+        gaps: vec![CoverageGap::new(
+            UnobservedReason::UnverifiedHistoryBoundary,
+            Some(alias_thread.id.clone()),
+            vec![evidence(0, 20)],
+        )],
+        diagnostics: vec![
+            Diagnostic::new(
+                DiagnosticCode::ThreadOrphan,
+                Some(alias_thread.id.clone()),
+                [evidence(0, 20)],
+                "orphan via thread alias",
+            ),
+            Diagnostic::new(
+                DiagnosticCode::UsageInconsistency,
+                Some(alias_req),
+                [evidence(0, 30)],
+                "inconsistency via request alias",
+            ),
+        ],
+        ..ReconcileInput::default()
+    };
+
+    let ledger = reconcile(input, &LatestRevision).unwrap();
+    assert_eq!(ledger.gaps.len(), 1);
+    assert_eq!(ledger.gaps[0].thread.as_ref(), Some(&canonical_thread.id));
+
+    let subjects: BTreeSet<_> =
+        ledger.diagnostics.iter().filter_map(|diag| diag.subject.as_ref()).collect();
+    assert!(subjects.contains(&canonical_thread.id), "{subjects:?}");
+    assert!(subjects.contains(&canonical_req), "{subjects:?}");
+    assert!(!subjects.contains(&alias_thread.id), "{subjects:?}");
+
+    let totals = selection_totals(&ledger, &BTreeSet::from([canonical_thread.id])).unwrap();
+    assert_eq!(
+        totals.completeness,
+        Completeness::Partial(BTreeSet::from([PartialReason::UnobservedGap]))
+    );
+}

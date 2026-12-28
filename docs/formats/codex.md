@@ -51,8 +51,8 @@ Paths below `payload` are relative to that object unless stated otherwise.
 A usage record takes its model, effort and pricing context from the `turn_context` of
 its own `turn_id`, and from its `root_turn_id` only when it has no `turn_id`: a
 multi-agent subagent’s records name the parent’s turn as their root.
-A counter takes the context of the latest `turn_context` with a `turn_id` before it.
-Delayed direct records therefore keep their turn’s context.
+A counter takes the context of the latest `turn_context` before it, whether or not it
+carries a `turn_id`. Delayed direct records therefore keep their turn’s context.
 
 The pricing context of a turn is the provider and selected tier its thread had when the
 `turn_context` was written:
@@ -76,11 +76,11 @@ The pricing context of a turn is the provider and selected tier its thread had w
   provider override.
 - **Placement:** a snapshot that names a thread sets that thread’s tier and provider
   wherever it sits. One that names no thread sets the rollout’s own: anywhere in a
-  rollout without a declared boundary, unless it is a migrated user fork judged as if
-  its boundary lay past its last line, and otherwise only at or after the boundary,
-  never before it, on a line without an ordinal, or under an invalid boundary.
-  So it never sets the tier of such a fork, or of a migrated child whose boundary lies
-  past its end, until `uro-1uy7` lands.
+  rollout without a declared boundary, at or after a declared boundary, or inside an
+  open turn-inferred start of a migrated fork or child.
+  Before a boundary in an inferring rollout with no start open, a thread-less snapshot
+  is stashed and applied only if the next turn opens an inferred start (and restored on
+  contradiction), never on a line without an ordinal or under an invalid boundary.
 - **Basis:** the tier is the thread’s selected tier, kept with the basis
   `TierBasis::ThreadSetting`, not the tier a request was sent with.
   Codex filters the selected tier by its FastMode feature and model support

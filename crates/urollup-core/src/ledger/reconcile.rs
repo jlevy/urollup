@@ -773,6 +773,21 @@ pub fn reconcile_with_stages(
     let limit_observations =
         reconcile_limit_observations(limit_observations, &thread_ids, &request_ids)?;
 
+    for gap in &mut gaps {
+        if let Some(thread) = &mut gap.thread {
+            *thread = canonical_id(thread, &thread_ids);
+        }
+    }
+    for diagnostic in &mut diagnostics {
+        if let Some(subject) = &mut diagnostic.subject {
+            match subject.prefix() {
+                IdPrefix::Thread => *subject = canonical_id(subject, &thread_ids),
+                IdPrefix::Request => *subject = canonical_id(subject, &request_ids),
+                IdPrefix::Source | IdPrefix::Action | IdPrefix::Report => {}
+            }
+        }
+    }
+
     let diagnostics = super::diagnostics::compact(diagnostics);
     gaps.sort();
     gaps.dedup();
