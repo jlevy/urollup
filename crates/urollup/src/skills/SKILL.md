@@ -31,13 +31,12 @@ If no local executable is installed, use this order and stop at the first channe
 available for the exact version `{{VERSION}}` (do not use `@latest` or unpinned
 runners):
 
-1. Verified GitHub Release native archive (once published): select the exact version and
-   target archive and verify its `SHA256SUMS` digest and build-provenance attestation
-   before running.
-2. Prebuilt PyPI binary wheel (once published):
+1. Verified GitHub Release native archive: select the exact version and target archive
+   and verify its `SHA256SUMS` digest and build-provenance attestation before running.
+2. Prebuilt PyPI binary wheel:
    - Ephemeral run: `uvx --isolated --no-build urollup@{{VERSION}} --version`
    - Persistent tool: `uv tool install --no-build urollup=={{VERSION}}`
-3. Exact crates.io source install (once published, compiles locally):
+3. Exact crates.io source install (compiles locally):
    - `cargo install --locked urollup@{{VERSION}}`
 4. Local checkout (for unreleased builds):
    - `uv tool install --force --reinstall ./crates/urollup`

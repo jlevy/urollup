@@ -27,6 +27,11 @@ export const ALL_STEPS = ["cache-equivalence", "parallel-determinism", "e2e-loca
 
 export class UsageError extends Error {}
 
+/** Default frozen UTC date (yesterday) so active agent sessions cannot race sequential comparisons. */
+export function defaultUntilDate(now = new Date()) {
+  return new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 export function parseArgs(argv) {
   const options = {
     binary: path.join(ROOT, "target", "release", process.platform === "win32" ? "urollup.exe" : "urollup"),
@@ -35,6 +40,8 @@ export function parseArgs(argv) {
     skipE2eLocal: false,
     skipParity: false,
     only: null,
+    until: defaultUntilDate(),
+    live: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -44,7 +51,10 @@ export function parseArgs(argv) {
       options.skipE2eLocal = true;
     } else if (arg === "--skip-parity") {
       options.skipParity = true;
-    } else if (arg === "--binary" || arg === "--out" || arg === "--only") {
+    } else if (arg === "--live") {
+      options.live = true;
+      options.until = null;
+    } else if (arg === "--binary" || arg === "--out" || arg === "--only" || arg === "--until") {
       const value = argv[index + 1];
       if (value === undefined || value.startsWith("--")) {
         throw new UsageError(`${arg} requires a value`);
@@ -54,6 +64,9 @@ export function parseArgs(argv) {
         options.binary = path.resolve(value);
       } else if (arg === "--out") {
         options.out = path.resolve(value);
+      } else if (arg === "--until") {
+        options.until = value;
+        options.live = false;
       } else {
         const steps = value.split(",").map((step) => step.trim()).filter(Boolean);
         if (steps.length === 0 || steps.some((step) => !ALL_STEPS.includes(step))) {
@@ -243,13 +256,15 @@ export function runAcceptance(options, { run = defaultRun, env = process.env, tm
     }
   };
 
+  const untilArgs = options.until && !options.live ? ["--until", options.until] : [];
+
   runStep("cache-equivalence", null, () => {
     const cacheDir = mkdtempSync(path.join(tmpdir, "urollup-alpha-cache-"));
     try {
       const cachedEnv = { ...env, NO_COLOR: "1", UROLLUP_CACHE_DIR: cacheDir };
       const mismatches = [];
       for (const command of ["report", "daily", "sessions"]) {
-        const baseArgs = [command, "--all", "--format", "json", "--timezone", "UTC"];
+        const baseArgs = [command, "--all", ...untilArgs, "--format", "json", "--timezone", "UTC"];
         // Cold run warms the isolated cache; warm run exercises cached reads.
         runJsonCommand(run, options.binary, baseArgs, cachedEnv);
         const warm = runJsonCommand(run, options.binary, baseArgs, cachedEnv);
@@ -264,7 +279,7 @@ export function runAcceptance(options, { run = defaultRun, env = process.env, tm
       if (mismatches.length > 0) {
         throw new Error(`warm-cache vs --no-cache diverged for: ${mismatches.join(", ")}`);
       }
-      return "warm cache matched --no-cache across report, daily, and sessions";
+      return `warm cache matched --no-cache across report, daily, and sessions${options.until && !options.live ? ` (--until ${options.until})` : ""}`;
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }
@@ -274,7 +289,7 @@ export function runAcceptance(options, { run = defaultRun, env = process.env, tm
     const singleEnv = { ...env, NO_COLOR: "1", UROLLUP_JOBS: "1" };
     const parallelEnv = { ...env, NO_COLOR: "1" };
     delete parallelEnv.UROLLUP_JOBS;
-    const args = ["report", "--all", "--format", "json", "--timezone", "UTC", "--no-cache"];
+    const args = ["report", "--all", ...untilArgs, "--format", "json", "--timezone", "UTC", "--no-cache"];
     const single = runJsonCommand(run, options.binary, args, singleEnv);
     const parallel = runJsonCommand(run, options.binary, args, parallelEnv);
     if (!reportMetrics) {
@@ -283,7 +298,7 @@ export function runAcceptance(options, { run = defaultRun, env = process.env, tm
     if (canonicalJson(stripVolatileFields(single.doc)) !== canonicalJson(stripVolatileFields(parallel.doc))) {
       throw new Error("report with UROLLUP_JOBS=1 diverged from default parallel workers");
     }
-    return "report with UROLLUP_JOBS=1 matched default parallel workers exactly";
+    return `report with UROLLUP_JOBS=1 matched default parallel workers exactly${options.until && !options.live ? ` (--until ${options.until})` : ""}`;
   });
 
   runStep("e2e-local", options.skipE2eLocal ? "skipped by --skip-e2e-local" : null, () => {

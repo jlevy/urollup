@@ -83,13 +83,19 @@ test("alpha-accept refuses to run without explicit local-log consent", () => {
   }
 });
 
-test("parseArgs validates --only step names and required option values", () => {
-  const parsed = parseArgs(["--consent", "--skip-parity", "--only", "cache-equivalence,parallel-determinism"]);
+test("parseArgs validates --only step names, --until/--live, and required option values", () => {
+  const parsed = parseArgs(["--consent", "--skip-parity", "--until", "2026-12-27", "--only", "cache-equivalence,parallel-determinism"]);
   assert.equal(parsed.consent, true);
   assert.equal(parsed.skipParity, true);
+  assert.equal(parsed.until, "2026-12-27");
+  assert.equal(parsed.live, false);
   assert.deepEqual([...parsed.only], ["cache-equivalence", "parallel-determinism"]);
+  const live = parseArgs(["--consent", "--live"]);
+  assert.equal(live.live, true);
+  assert.equal(live.until, null);
   assert.throws(() => parseArgs(["--only", "nonexistent"]), UsageError);
   assert.throws(() => parseArgs(["--out"]), UsageError);
+  assert.throws(() => parseArgs(["--until"]), UsageError);
   assert.throws(() => parseArgs(["--unknown"]), UsageError);
 });
 
@@ -138,6 +144,7 @@ test("runAcceptance passes when warm cache, parallelism, e2e-local and parity-lo
       }
       assert.ok(!args.includes("--jobs"), "urollup uses UROLLUP_JOBS env var, never --jobs CLI flag");
       if (args[0] === "report" && args.includes("--no-cache") && !env?.UROLLUP_CACHE_DIR) {
+        assert.ok(args.includes("--until") && args.includes("2026-12-27"), "frozen --until window is forwarded");
         parallelEnvs.push(env?.UROLLUP_JOBS);
       }
       // Vary generated_at between calls to confirm volatile fields are ignored.
@@ -149,7 +156,7 @@ test("runAcceptance passes when warm cache, parallelism, e2e-local and parity-lo
       };
     };
     const { summary, exitCode } = runAcceptance(
-      { binary: "/fake/urollup", out, consent: true, skipE2eLocal: false, skipParity: false, only: null },
+      { binary: "/fake/urollup", out, consent: true, skipE2eLocal: false, skipParity: false, only: null, until: "2026-12-27", live: false },
       { run, env: { UROLLUP_JOBS: "1" } },
     );
     assert.equal(exitCode, 0);
