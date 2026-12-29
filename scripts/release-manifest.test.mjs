@@ -84,7 +84,7 @@ test("the manifest records identity, toolchain, targets, features, digests and h
   assert.equal(manifest.rust_toolchain, "1.98.0");
   assert.equal(manifest.artifacts.length, 10);
   const wheel = manifest.artifacts.find((artifact) => artifact.kind === "wheel" && artifact.target === "x86_64-unknown-linux-gnu");
-  assert.equal(wheel.wheel_platform_tag, "manylinux_2_17_x86_64.manylinux2014_x86_64");
+  assert.equal(wheel.wheel_platform_tag, "manylinux2014_x86_64.manylinux_2_17_x86_64");
   assert.deepEqual(wheel.features, ["default"]);
   assert.match(wheel.build.container, /@sha256:/);
   assert.deepEqual(manifest.cargo_packages.map((item) => item.name), ["urollup-core", "urollup"]);

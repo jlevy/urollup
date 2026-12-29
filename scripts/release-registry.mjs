@@ -540,7 +540,7 @@ export async function publishGithubRelease({ repository, tag, commit, title, not
   }
   const differences = metadataDifferences(observed, releaseMetadata({ tag, commit, title, notes, prerelease }));
   if (differences.length > 0) {
-    throw new Error(`refusing to publish: the release's ${differences.join(", ")} differ from the plan; rerun stage-github`);
+    throw new Error(`refusing to publish: the release's ${differences.join(", ")} differ from the plan; rerun publish-github`);
   }
   if (observed.draft) {
     await beforeWrite();

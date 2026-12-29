@@ -164,7 +164,7 @@ test("a wheel with a missing or wrong script payload or RECORD entry fails", () 
     assert.match(checkWheel(artifact.name, data, artifact, { version: "0.1.0" }).problems.join("\n"), expected);
   }
   const { artifact, data } = wheel("wheel-linux-x86_64");
-  assert.match(checkWheel("urollup-0.1.0-py3-none-linux_x86_64.whl", data, artifact, { version: "0.1.0" }).problems.join("\n"), /expected urollup-0\.1\.0-py3-none-manylinux_2_17_x86_64/);
+  assert.match(checkWheel("urollup-0.1.0-py3-none-linux_x86_64.whl", data, artifact, { version: "0.1.0" }).problems.join("\n"), /expected urollup-0\.1\.0-py3-none-manylinux2014_x86_64\.manylinux_2_17_x86_64/);
   assert.match(checkWheel(artifact.name, Buffer.from("x"), artifact, { version: "0.1.0" }).problems.join("\n"), /not a readable wheel/);
 });
 

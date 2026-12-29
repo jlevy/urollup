@@ -3,7 +3,7 @@ title: "urollup 0.1.0 Publishing and Distribution"
 description: End-to-end plan for building, validating, publishing, and verifying the first urollup release through GitHub Releases, crates.io, and PyPI binary wheels for uvx.
 author: Joshua Levy with LLM assistance
 date: 2026-09-16
-status: Active; Stack #39 merged; Stack #65 (PRs #62–#64) and v0.1 revision Layers 4–8 (PRs #67–#71) prepared; publication not started (updated 2026-12-28)
+status: Active; Stack #39 and Stack #65 (PRs #62–#64, #67–#71) merged on main; v0.1.0 launch plan tracked in plan-2026-12-28-v0.1.0-release-readiness.md; publication not started (updated 2026-12-28)
 ---
 # Feature: urollup 0.1.0 Publishing and Distribution
 
@@ -50,10 +50,10 @@ is not confused with a publishable release:
 
 | Gate | Exit condition | Current state |
 | --- | --- | --- |
-| Automated 0.1 product | Claude Code, Codex and Gemini Antigravity adapters, exact session selection, `--agent`, `--project`/`--exclude-project` globs, `--since`/`--until`, `--sessions-from`/`--sources-from`, `UROLLUP_EXTRA_SOURCES`, `report`, `daily`, `sessions` (with lineage/paths and opt-in `--with-meta`), `skill`, `table`/`text`/`markdown`/`json`/`jsonl`/`yaml` formats, local rebuildable SQLite discovery metadata cache (`--no-cache`, `--rebuild-cache`, `UROLLUP_CACHE_DIR`), offline list-price estimates and cache metrics (`urollup-2026.12`, `--prices`/`--pricing-file` JSON overrides, `--require-priced`), sanitized fixture parity, goldens and repository gates pass | Stack #39 (PRs #40–#49) and multi-format/progress/pricing-refresh PRs merged on `main`. Project attribution, O(M+N) narrowing, `--project`/`--exclude-project`, SQLite metadata cache, `sessions` metadata, composable inputs, `serde_json 1.0.157` (clearing all `deny.toml` ignores, `uro-azp4`), hook manifest scanning (`uro-28fw`), `PriceTable` compaction (`uro-5zmm`), `gpt-6.3-astra`, `--prices` overrides, and open accounting fixes (`uro-3b12`, `uro-r8si`, `uro-zq65`, `uro-p12c`, `uro-eh0d`, `uro-uwv0`, `uro-1uy7`, `uro-2teg`, `uro-4v0g`, `uro-x146`, etc.) are prepared across formal GitHub Stack #65 (PRs #62–#64, #67–#71; [v0.1 revision plan](plan-2026-12-27-v0.1-revision-and-bug-fixes.md)), awaiting maintainer merge confirmation (`github-merge: confirm-every`). Admission slices 5–6 landed; slices 7–8, `uro-z1h1` and `uro-erqo` remain deferred post-0.1.0 per `uro-jzje` |
-| Local alpha acceptance | The privacy-tested local aggregate mode and pinned-ccusage diff run against consented logs; G1, G2, G3 and full-history QA pass; remaining residual decisions are resolved or documented | Local real-history smoke checks on the stabilized stack verify end-to-end Claude, Codex and Antigravity reporting and determinism. Formal G1 (`uro-d36a`), G2 (`uro-rm8z`), G3 (`uro-o69v`), full-history QA (`uro-ky6c`), ccusage cost parity (`uro-ne7g`) and release-notes finalization (`uro-2025`) remain to close after Stack #65 merges |
-| Packaging rehearsal | Every archive, wheel and Cargo package is built and validated through the credential-free release path, with the complete manifest and no external writes | Release machinery merged; dispatch rehearsals validated all ten artifacts and both Cargo packages with no external writes. Still open: the maintainer’s environment and publisher setup ([runbook](../../../publishing.md#maintainer-setup-before-the-first-tag)) and a rehearsal of the accepted 0.1.0 commit on `main` |
-| Publication | The accepted 0.1 commit is merged, release documentation is final, protected publishers are configured, `v0.1.0` is approved, and every registry-backed installation probe passes | Blocked by Stack #65 merge, local acceptance and the packaging rehearsal; release authority remains the maintainer’s alone |
+| Automated 0.1 product | Claude Code, Codex and Gemini Antigravity adapters, exact session selection, `--agent`, `--project`/`--exclude-project` globs, `--since`/`--until`, `--sessions-from`/`--sources-from`, `UROLLUP_EXTRA_SOURCES`, `report`, `daily`, `sessions` (with lineage/paths and opt-in `--with-meta`), `skill`, `table`/`text`/`markdown`/`json`/`jsonl`/`yaml` formats, local rebuildable SQLite discovery metadata cache (`--no-cache`, `--rebuild-cache`, `UROLLUP_CACHE_DIR`), offline list-price estimates and cache metrics (`urollup-2026.12`, `--prices`/`--pricing-file` JSON overrides, `--require-priced`), sanitized fixture parity, goldens and repository gates pass | Stack #39 (PRs #40–#49), multi-format/progress/pricing-refresh PRs, and formal GitHub Stack #65 (PRs #62–#64 and #67–#71; [v0.1 revision plan](plan-2026-12-27-v0.1-revision-and-bug-fixes.md)) are all merged on `main` (`fa45f42`). Admission slices 5–6 landed; slices 7–8, `uro-z1h1` and `uro-erqo` remain deferred post-0.1.0 per `uro-jzje` |
+| Local alpha acceptance | The privacy-tested local aggregate mode and pinned-ccusage diff run against consented logs; G1, G2, G3 and full-history QA pass; remaining residual decisions are resolved or documented | Local real-history smoke checks on the stabilized stack verify end-to-end Claude, Codex and Antigravity reporting and determinism. Formal G1 (`uro-d36a`), G2 (`uro-rm8z`), G3 (`uro-o69v`), full-history QA (`uro-ky6c`), `uro-ne7g` scope disposition (`uro-6pmz`), and release-notes finalization (`uro-2025`) are mapped in [plan-2026-12-28-v0.1.0-release-readiness.md](plan-2026-12-28-v0.1.0-release-readiness.md) (`uro-rjiz`) |
+| Packaging rehearsal | Every archive, wheel and Cargo package is built and validated through the credential-free release path, with the complete manifest and no external writes | Release machinery merged and hardened (`publishGithub`/`evidence` propagation retries, `make release-preflight`, `make release-postcheck`, `make alpha-accept`). Still open: the maintainer’s one-time environment and publisher setup ([runbook](../../../publishing.md#maintainer-setup-before-the-first-tag)) and a rehearsal of the accepted 0.1.0 commit on `main` |
+| Publication | The accepted 0.1 commit is merged, release documentation is final, protected publishers are configured, `v0.1.0` is approved, and every registry-backed installation probe passes | Blocked by local alpha acceptance, maintainer infrastructure setup, and final packaging rehearsal on `main`; release authority remains the maintainer’s alone ([v0.1.0 launch plan](plan-2026-12-28-v0.1.0-release-readiness.md)) |
 
 On 2026-10-23 the [alpha stabilization plan](plan-2026-10-23-alpha-stabilization.md)
 (epic `uro-dl9d`) mapped every remaining bead for these gates, and on 2026-12-06/07
@@ -591,9 +591,11 @@ The [publishing runbook](../../../publishing.md) describes the resulting procedu
   pending publication.
 - **A rehearsal stops on unknown registry state**, as a publication does, so it always
   shows the exact channel actions; GitHub drafts are visible only to the write token, so
-  `stage-github` repeats the GitHub decision with drafts included.
-- **Evidence is attached after the release is public**, as the plan orders, so GitHub’s
-  immutable releases must stay off until evidence is published another way.
+  `publish-github` repeats the GitHub decision with drafts included before staging and
+  publishing.
+- **Evidence is retained and attested on the workflow run** (`evidence` +
+  `attest-evidence`), keeping `release-evidence.json` separate from the immutable
+  release assets and avoiding an extra environment approval gate.
 - **No build code runs beside a publishing credential.** Cargo hands its environment to
   every build script and proc macro, so `cargo publish` verification with the token set
   would expose it to the whole dependency tree (review A1). The workflow passes the
@@ -609,33 +611,31 @@ The [publishing runbook](../../../publishing.md) describes the resulting procedu
 - **A tag run checks its own preconditions.** `plan` peels the remote tag explicitly
   rather than trusting `GITHUB_SHA` and requires an annotated tag naming the checked-out
   commit. It verifies that exact tag object (the one `ls-remote` reported, on the release
-  commit, made under the release tag’s own name) and its SSH signature against
-  `.github/release-allowed-signers`, so a signed tag made for something else cannot be
-  re-pointed as a release (review B1). After the first comparison every check names the
-  object ID, never the tag name, so a stray ref such as `refs/<tag>` cannot shadow it
-  (review C1). These checks cannot tell an older tag the maintainer signed for the same
-  name and version from the one just pushed, so the plan summary prints the tag object
-  and its time, and the approver compares them with the tag they signed (review C6). It
-  refuses to start unless the `release` environment (a required reviewer, a `v*`
-  tag-only deployment policy, no administrator bypass where GitHub reports it) and an
-  active tag ruleset covering `refs/tags/v*`, with nothing excluded and no visible
-  bypass actor, blocking updates and deletions exist.
+  commit, made under the release tag’s own name), so an annotated tag made for something
+  else cannot be re-pointed as a release.
+  After the first comparison every check names the object ID, never the tag name, so a
+  stray ref such as `refs/<tag>` cannot shadow it (review C1). The plan summary prints
+  the tag object and its time so the approver can confirm it matches
+  `git rev-parse <tag>` before approving Gate 1 (review C6). It refuses to start unless
+  the `release` environment (a required reviewer, a `v*` tag-only deployment policy, no
+  administrator bypass where GitHub reports it) and an active tag ruleset covering
+  `refs/tags/v*`, with nothing excluded and no visible bypass actor, blocking updates
+  and deletions exist.
   The job’s read-only token reads these settings, with an anonymous read as the fallback
   if GitHub refuses the token; the summary records which credential served each read,
   and a spent API quota is reported as a rate limit to rerun (review C7). GitHub hides a
-  ruleset’s bypass list from non-administrators, so the maintainer confirms it at setup,
-  and the runbook asks for two rulesets because one bypass list covers every rule in a
-  ruleset (review B2). Whether the job token reads an existing environment has not run
-  yet: the rehearsal before the first tag must show the job token serving that read, and
-  if it shows the fallback, the maintainer decides before tagging (reviews B7 and C7). A
-  rehearsal reports every setting without refusing.
+  ruleset’s bypass list from non-administrators, so the maintainer confirms it at setup.
+  Whether the job token reads an existing environment has not run yet: the rehearsal
+  before the first tag must show the job token serving that read, and if it shows the
+  fallback, the maintainer decides before tagging (reviews B7 and C7). A rehearsal
+  reports every setting without refusing.
   Every write then re-peels the tag and stops if it moved.
 - **The maintainer checks a tag before pushing it.** `make release-verify-tag` runs the
-  same binding and signature checks against the local tag, the tagged commit’s
-  allowed-signers file and workspace version, and `main`, because a pushed release tag
-  cannot be moved (review B6). It prints the tag object and its time, and reads the tag
-  rulesets’ bypass lists with the maintainer’s own `gh` login, refusing when the only
-  ruleset that blocks updates and deletions has a bypass actor (review C9).
+  same binding checks against the local annotated tag, the tagged commit’s workspace
+  version, and `main`, because a pushed release tag cannot be moved (review B6). It
+  prints the tag object and its time, and reads the tag ruleset’s bypass list with the
+  maintainer’s own `gh` login, refusing when the only ruleset that blocks updates and
+  deletions has a bypass actor (review C9).
 - **The rehearsal exercises the publish path’s checks on real bytes** (review B8):
   `assemble` loads the finished bundle with the publish jobs’ own loader.
   The `crates` job packages with the first release’s publish selection, derived from the
@@ -651,23 +651,24 @@ The [publishing runbook](../../../publishing.md) describes the resulting procedu
   native validation both check (review B5). Validation fails rather than skip the check
   when `SOURCE_DATE_EPOCH` is missing, and records the time it checked against (review
   C8).
-- **Signed tags are a technical control on who can release.** The approval boundary
-  cannot tell the maintainer from an agent holding the maintainer’s credentials, so
-  AGENTS.md reserves tags, approvals and release settings to the maintainer, and a tag
-  must carry an SSH signature from a key in the committed allowed-signers file.
+- **Protected `release` environment approval is the release gate.** Following the
+  `xflock` model, release tags are plain annotated tags (`git tag -a`) protected by an
+  immutable `refs/tags/v*` ruleset and two `release` environment approvals (Gate 1 for
+  parallel `publish-crates` and `publish-pypi`; Gate 2 for `publish-github`), while
+  `AGENTS.md` reserves tags, approvals and release settings to the maintainer.
 - **GitHub API assumptions**, both failing closed if wrong: an uploaded release asset
-  reports its SHA-256 `digest` once GitHub has processed it (`stage-github` re-reads for
-  a while before calling a missing digest a conflict), and the tag peeling above
+  reports its SHA-256 `digest` once GitHub has processed it (`publish-github` re-reads
+  for a while before calling a missing digest a conflict), and the tag peeling above
   replaces any assumption about `GITHUB_SHA` for annotated tags.
 - **Attestations are verified against this release only**: `--signer-workflow`,
   `--source-ref`, `--source-digest` and `--deny-self-hosted-runners` in the probes, the
   notes and the runbook.
   The `.crate` files are attested with the archives and wheels.
-- **Release files come from named artifacts.** `assemble`, `evidence` and
-  `attach-evidence` download only the artifacts they need, by name or pattern, into
-  separate directories and read fixed paths; a bundle must agree with itself (manifest,
-  `SHA256SUMS`, files, `.crate` files and plan) before anything is promoted; and an
-  existing draft’s name, notes, prerelease flag and target are reset to the plan.
+- **Release files come from named artifacts.** `assemble` and `evidence` download only
+  the artifacts they need, by name or pattern, into separate directories and read fixed
+  paths; a bundle must agree with itself (manifest, `SHA256SUMS`, files, `.crate` files
+  and plan) before anything is promoted; and an existing draft’s name, notes, prerelease
+  flag and target are reset to the plan before publication.
 - **The gate job keeps its read token for all of `make check`.** Only the supply-chain
   step needs it, but `make check` runs that step itself and would fall back to anonymous
   GitHub API limits without it; splitting `make check` would duplicate its target list

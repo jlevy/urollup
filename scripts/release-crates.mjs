@@ -24,13 +24,13 @@ export const MINIMUM_CARGO = [1, 90];
 export const PACKAGE_METADATA = {
   license: "MIT",
   repository: "https://github.com/jlevy/urollup",
-  "rust-version": "1.85",
+  "rust-version": "1.89",
 };
 
 /** Files a package may contain, beyond Cargo's own generated files. */
 const ALLOWED = {
   "urollup-core": [/^src\/[A-Za-z0-9_/.-]+\.rs$/, /^README\.md$/],
-  urollup: [/^src\/[A-Za-z0-9_/.-]+\.rs$/, /^README\.md$/],
+  urollup: [/^src\/[A-Za-z0-9_/.-]+\.rs$/, /^src\/skills\/SKILL\.md$/, /^README\.md$/],
 };
 const GENERATED = [".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"];
 

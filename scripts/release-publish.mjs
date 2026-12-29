@@ -21,8 +21,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { parseReleaseVersion } from "./release-identity.mjs";
-import { compareChecksums, parseChecksums } from "./release-manifest.mjs";
+import { parseReleaseVersion, pep440Version, tagForVersion } from "./release-identity.mjs";
+import { changelogSection, checkReleaseNotes, compareChecksums, parseChecksums } from "./release-manifest.mjs";
 import {
   USER_AGENT,
   cratesInCommand,
@@ -41,16 +41,18 @@ import {
   stageGithubRelease,
 } from "./release-registry.mjs";
 import { ephemeralUv, extractArchiveTo, installWheel } from "./release-smoke.mjs";
-import { CARGO_PACKAGES, PRODUCT, RELEASE_TARGETS, artifactById, executableName } from "./release-targets.mjs";
-
-/** Where `plan` reads the SSH keys allowed to sign a release tag (an allowed-signers file). */
-export const RELEASE_SIGNERS_FILE = ".github/release-allowed-signers";
+import { CARGO_PACKAGES, PRODUCT, RELEASE_TARGETS, artifactById, executableName, plannedArtifacts } from "./release-targets.mjs";
 
 /** The protected environment every publish job enters. */
 export const RELEASE_ENVIRONMENT = "release";
 
 /** The workflow whose runs may attest release artifacts. */
 export const RELEASE_WORKFLOW = ".github/workflows/release.yml";
+
+/** Files checked by preflight to ensure pre-release placeholders are removed before tagging. */
+export const PREFLIGHT_DOCS_FILES = ["README.md", "crates/urollup/src/skills/SKILL.md"];
+
+const UNPUBLISHED_DOC_PATTERN = /not published yet|\(once published\)|no published release yet/i;
 
 /**
  * Variables that carry a publishing or GitHub credential, or the OIDC token endpoint. The
@@ -133,13 +135,40 @@ async function waitFor(ctx, decide, { attempts = 20, delayMs = 15_000 } = {}) {
     if (last.state === "identical-complete" || last.state === "conflict") {
       return last;
     }
-    await ctx.sleep(delayMs);
+    if (attempt < attempts) {
+      await ctx.sleep(delayMs);
+    }
+  }
+  return last;
+}
+
+/**
+ * Repeat external-registry verification until every checked channel is identical-complete
+ * or any channel reports a conflict (fail-fast). Guards against transient CDN/index lag
+ * (for example PyPI's JSON API returning 404 from another edge node right after upload).
+ */
+export async function waitForRegistries(ctx, readDecisions, { channels = ["crates", "pypi"], attempts = 20, delayMs = 15_000 } = {}) {
+  let last;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    last = await readDecisions();
+    const present = new Set(last.decisions.map((decision) => decision.channel));
+    const missingChannels = channels.filter((channel) => !present.has(channel));
+    if (missingChannels.length > 0) {
+      fail(`waitForRegistries requested unknown channel(s): ${missingChannels.join(", ")}`);
+    }
+    const checked = last.decisions.filter((decision) => channels.includes(decision.channel));
+    if (checked.some((decision) => decision.state === "conflict") || checked.every((decision) => decision.state === "identical-complete")) {
+      return last;
+    }
+    if (attempt < attempts) {
+      await ctx.sleep(delayMs);
+    }
   }
   return last;
 }
 
 // ---------------------------------------------------------------------------------------
-// The tag: its target, its type and its signature
+// The tag: its target and its type
 
 /** Parse `git ls-remote` output for one tag into its object and its peeled commit. */
 export function parseLsRemote(text, tag) {
@@ -176,7 +205,7 @@ export function peelRemoteTag(ctx, tag) {
 export function verifyTagTarget(ctx, { tag, commit }) {
   const peeled = peelRemoteTag(ctx, tag);
   if (!peeled.annotated) {
-    fail(`${tag} is a lightweight tag; a release tag must be annotated (and signed)`);
+    fail(`${tag} is a lightweight tag; a release tag must be annotated`);
   }
   if (peeled.commit !== commit) {
     fail(`${tag} now names ${peeled.commit}, not the release commit ${commit}; refusing to write`);
@@ -184,26 +213,7 @@ export function verifyTagTarget(ctx, { tag, commit }) {
   return peeled;
 }
 
-/**
- * Verify a tag object's SSH signature against the committed allowed-signers file. Git
- * selects the signer by key, so the file needs no e-mail address. `object` is the tag
- * object's ID; without one, the fully qualified `refs/tags/<tag>` is checked, never the
- * short name, which a stray ref such as `refs/<tag>` could shadow. Throws when the file is
- * missing, the tag is unsigned, or no allowed key made the signature.
- */
-export function verifyTagSignature(ctx, { tag, object, signersFile }) {
-  if (!existsSync(signersFile)) {
-    fail(`${path.relative(ctx.root, signersFile)} does not exist; add the maintainer's SSH signing key before tagging (docs/publishing.md)`);
-  }
-  const result = ctx.run("git", ["-c", `gpg.ssh.allowedSignersFile=${signersFile}`, "verify-tag", object ?? `refs/tags/${tag}`], { env: withoutCredentials(ctx.env), cwd: ctx.root });
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-  if (result.error || result.status !== 0) {
-    fail(`${tag} does not carry a signature from an allowed release signer: ${output || result.error?.message || `exit ${result.status}`}`);
-  }
-  return output;
-}
-
-/** The `tag` header of an annotated tag object: the name it was signed under. */
+/** The `tag` header of an annotated tag object: the name it was created under. */
 export function tagObjectName(text) {
   return text.match(/^tag (.+)$/m)?.[1] ?? null;
 }
@@ -218,16 +228,14 @@ export function taggerDate(text) {
 }
 
 /**
- * Verify that the local tag is exactly the release's signed tag: the object `ls-remote`
- * reported (`object`), naming the release commit (`commit`), signed under the release
- * tag's own name, with a signature from an allowed signer. Without the name check, a
- * signed tag made for something else could be re-pointed as the release ref (review B1).
- * After the first comparison every command names the object ID, never the tag name, so a
- * stray ref such as `refs/<tag>` cannot send a check to another object (review C1).
- * Returns `{signature, object, taggerDate}`: the signature line Git printed, and the object
- * ID and tagger time the approver compares with the tag they signed (review C6).
+ * Verify that the local tag is exactly the release's annotated tag: the object `ls-remote`
+ * reported (`object`), naming the release commit (`commit`), and made under the release
+ * tag's own name. After the first comparison every command names the object ID, never the
+ * tag name, so a stray ref such as `refs/<tag>` cannot send a check to another object.
+ * Returns `{object, taggerDate}`: the object ID and tagger time the approver compares
+ * with the tag they pushed before approving the `release` environment.
  */
-export function verifyReleaseTag(ctx, { tag, object, commit, signersFile }) {
+export function verifyReleaseTag(ctx, { tag, object, commit }) {
   const git = (...args) => execIn(ctx, "git", args, { label: `git ${args.join(" ")}` }).trim();
   if (!/^[0-9a-f]{40}$/.test(object ?? "")) {
     fail(`the remote's ${tag} object ${JSON.stringify(object)} is not an object ID`);
@@ -241,22 +249,21 @@ export function verifyReleaseTag(ctx, { tag, object, commit, signersFile }) {
     fail(`${tag} points at ${target}, not the release commit ${commit}`);
   }
   if (git("cat-file", "-t", object) !== "tag") {
-    fail(`${tag} is a lightweight tag; a release tag must be annotated and signed`);
+    fail(`${tag} is a lightweight tag; a release tag must be annotated`);
   }
   const text = git("cat-file", "tag", object);
   const name = tagObjectName(text);
   if (name !== tag) {
-    fail(`the signed object at ${tag} was made for the tag ${JSON.stringify(name)}, not ${tag}`);
+    fail(`the tag object at ${tag} was made for the tag ${JSON.stringify(name)}, not ${tag}`);
   }
-  const signature = verifyTagSignature(ctx, { tag, object, signersFile });
-  return { signature, object, taggerDate: taggerDate(text) };
+  return { object, taggerDate: taggerDate(text) };
 }
 
 /**
- * The maintainer's pre-push check of a local release tag: the same binding and signature
- * checks `plan` makes on the pushed tag, against the signers file and workspace version
- * at the tagged commit, plus the gate's rule that the commit is on main. Run it before
- * `git push`, because a pushed tag cannot be moved once the ruleset protects it.
+ * The maintainer's pre-push check of a local release tag: the same binding checks `plan`
+ * makes on the pushed tag, against the workspace version at the tagged commit, plus the
+ * gate's rule that the commit is on main. Run it before `git push`, because a pushed tag
+ * cannot be moved once the ruleset protects it.
  */
 export function verifyLocalReleaseTag(ctx, { tag, version }) {
   const git = (...args) => execIn(ctx, "git", args, { label: `git ${args.join(" ")}` });
@@ -274,19 +281,8 @@ export function verifyLocalReleaseTag(ctx, { tag, version }) {
   } else {
     notes.push("origin/main is not fetched here, so the main check was skipped");
   }
-  const dir = mkdtempSync(path.join(ctx.tmpdir, "urollup-signers-"));
-  try {
-    const signersFile = path.join(dir, "allowed-signers");
-    const signers = ctx.run("git", ["show", `${commit}:${RELEASE_SIGNERS_FILE}`], { env: withoutCredentials(ctx.env), cwd: ctx.root });
-    if (signers.status !== 0) {
-      fail(`the tagged commit has no ${RELEASE_SIGNERS_FILE}; commit the maintainer's signing key first`);
-    }
-    writeFileSync(signersFile, signers.stdout);
-    const verified = verifyReleaseTag(ctx, { tag, object, commit, signersFile });
-    return { tag, object, commit, signature: verified.signature, taggerDate: verified.taggerDate, notes };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const verified = verifyReleaseTag(ctx, { tag, object, commit });
+  return { tag, object, commit, taggerDate: verified.taggerDate, notes };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -464,9 +460,12 @@ export function githubRepository(url) {
  * does. Returns `{problems, notes, lines}`; a `gh` that cannot read them is a note, so
  * the tag check still runs without it.
  */
-export function localRulesetReport(ctx) {
-  const remote = ctx.run("git", ["remote", "get-url", "origin"], { env: withoutCredentials(ctx.env), cwd: ctx.root });
-  const repository = remote.status === 0 ? githubRepository(remote.stdout) : null;
+export function localRulesetReport(ctx, { repository: explicitRepository } = {}) {
+  let repository = explicitRepository ?? null;
+  if (!repository) {
+    const remote = ctx.run("git", ["remote", "get-url", "origin"], { env: withoutCredentials(ctx.env), cwd: ctx.root });
+    repository = remote.status === 0 ? githubRepository(remote.stdout) : null;
+  }
   const skipped = (reason) => ({ problems: [], lines: [], notes: [`the tag rulesets were not read with your gh login (${reason}); confirm in Settings, Rules that release-tags-immutable has an empty bypass list`] });
   if (!repository) {
     return skipped("origin is not a GitHub remote");
@@ -673,23 +672,6 @@ function releaseDetails(bundle, manifest) {
 // ---------------------------------------------------------------------------------------
 // Publication (tag runs only, inside the protected release environment)
 
-/** Stage the draft GitHub Release with the bundle's assets. */
-export async function stageGithub(ctx, { bundle }) {
-  const { manifest, assets } = loadBundle(bundle);
-  requirePublishRun(ctx, manifest);
-  const result = await stageGithubRelease({
-    repository: ctx.env.GITHUB_REPOSITORY,
-    ...releaseDetails(bundle, manifest),
-    files: assets,
-    token: releaseWriteToken(ctx),
-    fetchImpl: ctx.fetchImpl,
-    sleep: ctx.sleep,
-    beforeWrite: async () => verifyTagTarget(ctx, manifest),
-  });
-  ctx.log([`- GitHub Release draft ${result.releaseId}: ${describeDecision(result.staged)}${result.reconciled.length ? `; reset ${result.reconciled.join(", ")}` : ""}${result.repaired.length ? `; re-uploaded ${result.repaired.join(", ")}` : ""}`]);
-  return result;
-}
-
 /**
  * Publish both crates, or resume a partial publication, with the rehearsed bytes. The
  * crates.io token is taken out of the environment first; `cargo package` runs without it
@@ -797,26 +779,47 @@ export async function publishPypi(ctx, { bundle }) {
   return { before, after, files };
 }
 
-/** Make the staged draft public once both registries hold exactly the planned files. */
-export async function publishGithub(ctx, { bundle }) {
+/**
+ * Stage/reconcile the GitHub Release and make it public once both registries hold
+ * exactly the planned files. Combines idempotent draft staging + asset verification +
+ * publication into one `release` environment gate (matching xflock's 2-gate model).
+ */
+export async function publishGithub(ctx, { bundle, registryWait } = {}) {
   const { manifest, assets } = loadBundle(bundle);
   requirePublishRun(ctx, manifest);
   const token = releaseWriteToken(ctx);
-  const { decisions } = await channelDecisions(ctx, { manifest, assets, firstRelease: false, repository: ctx.env.GITHUB_REPOSITORY, token, includeDrafts: true });
+  const { decisions } = await waitForRegistries(
+    ctx,
+    () => channelDecisions(ctx, { manifest, assets, firstRelease: false, repository: ctx.env.GITHUB_REPOSITORY, token, includeDrafts: true }),
+    { channels: ["crates", "pypi"], ...registryWait },
+  );
   const registries = decisions.filter((decision) => decision.channel !== "github");
   if (registries.some((decision) => decision.state !== "identical-complete")) {
     fail(`both registries must verify before the release is public:\n${registries.map(describeDecision).join("\n")}`);
   }
-  const result = await publishGithubRelease({
+  const details = releaseDetails(bundle, manifest);
+  const beforeWrite = async () => verifyTagTarget(ctx, manifest);
+  const staged = await stageGithubRelease({
     repository: ctx.env.GITHUB_REPOSITORY,
-    ...releaseDetails(bundle, manifest),
+    ...details,
     files: assets,
     token,
     fetchImpl: ctx.fetchImpl,
-    beforeWrite: async () => verifyTagTarget(ctx, manifest),
+    sleep: ctx.sleep,
+    beforeWrite,
   });
-  ctx.log([`- GitHub Release ${result.releaseId}: ${result.alreadyPublic ? "already public" : "published"}`]);
-  return result;
+  const result = await publishGithubRelease({
+    repository: ctx.env.GITHUB_REPOSITORY,
+    ...details,
+    files: assets,
+    token,
+    fetchImpl: ctx.fetchImpl,
+    beforeWrite,
+  });
+  ctx.log([
+    `- GitHub Release ${result.releaseId}: ${result.alreadyPublic ? "already public" : "published"}${staged.reconciled.length ? `; reset ${staged.reconciled.join(", ")}` : ""}${staged.repaired.length ? `; re-uploaded ${staged.repaired.join(", ")}` : ""}`,
+  ]);
+  return { ...result, staged: staged.staged, repaired: staged.repaired, reconciled: staged.reconciled };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -967,7 +970,7 @@ export async function probe(ctx, { host, bundle, out }) {
  * holds exactly the planned files. `probes` holds one `probe-<host>/probe-<host>.json`
  * per release host, as the probe jobs upload them.
  */
-export async function evidence(ctx, { bundle, probes, out }) {
+export async function evidence(ctx, { bundle, probes, out, registryWait } = {}) {
   const { manifest, assets } = loadBundle(bundle);
   const records = RELEASE_TARGETS.map((target) => {
     const file = path.join(probes, `probe-${target.id}`, `probe-${target.id}.json`);
@@ -977,16 +980,32 @@ export async function evidence(ctx, { bundle, probes, out }) {
     const record = readJson(file);
     return record.host === target.id ? record : { host: target.id, status: `mislabeled (${record.host})` };
   });
-  const { decisions } = await channelDecisions(ctx, {
-    manifest,
-    assets,
-    firstRelease: false,
-    repository: ctx.env.GITHUB_REPOSITORY,
-    token: ctx.env.RELEASE_READ_TOKEN,
-    includeDrafts: false,
-  });
+  const missingProbes = records.filter((record) => record.status !== "passed").map((record) => `probe ${record.host} is ${record.status}`);
+  const { decisions } =
+    missingProbes.length > 0
+      ? await channelDecisions(ctx, {
+          manifest,
+          assets,
+          firstRelease: false,
+          repository: ctx.env.GITHUB_REPOSITORY,
+          token: ctx.env.RELEASE_READ_TOKEN,
+          includeDrafts: false,
+        })
+      : await waitForRegistries(
+          ctx,
+          () =>
+            channelDecisions(ctx, {
+              manifest,
+              assets,
+              firstRelease: false,
+              repository: ctx.env.GITHUB_REPOSITORY,
+              token: ctx.env.RELEASE_READ_TOKEN,
+              includeDrafts: false,
+            }),
+          { channels: ["github", "crates", "pypi"], ...registryWait },
+        );
   const incomplete = [
-    ...records.filter((record) => record.status !== "passed").map((record) => `probe ${record.host} is ${record.status}`),
+    ...missingProbes,
     ...decisions.filter((decision) => decision.state !== "identical-complete").map(describeDecision),
   ];
   if (incomplete.length > 0) {
@@ -1009,43 +1028,250 @@ export async function evidence(ctx, { bundle, probes, out }) {
   return record;
 }
 
+// ---------------------------------------------------------------------------------------
+// Local maintainer preflight and post-publish audit (inspired by fdu and xflock)
+
+/** Exit status for `postcheck` when nothing failed but async propagation is still pending. */
+export const POSTCHECK_PENDING_EXIT = 3;
+
 /**
- * Attach the evidence the `attest-evidence` job attested to the public release. The file
- * must describe this bundle's version, tag, commit and manifest, and is never replaced.
+ * Local read-only preflight before creating or pushing a release tag. Checks clean git
+ * state on `origin/main`, dated `CHANGELOG.md`, no unpublished placeholder text in
+ * user-facing docs (`README.md`, `SKILL.md`), free registry names (or unused version),
+ * and GitHub `release` environment / `v*` tag rulesets.
  */
-export async function attachEvidence(ctx, { bundle, evidenceDir }) {
-  const { manifest, assets } = loadBundle(bundle);
-  requirePublishRun(ctx, manifest);
-  const file = path.join(evidenceDir, "release-evidence.json");
-  const data = readFileSync(file);
-  const record = JSON.parse(data.toString("utf8"));
-  const manifestDigest = assets.find((asset) => asset.name === "release-manifest.json").sha256;
-  if (record.complete !== true || record.version !== manifest.version || record.tag !== manifest.tag || record.commit !== manifest.commit || record.manifest_sha256 !== manifestDigest) {
-    fail("release-evidence.json does not describe this release's bundle");
-  }
-  const token = releaseWriteToken(ctx);
-  const repository = ctx.env.GITHUB_REPOSITORY;
-  const observed = await observeGithubRelease(repository, manifest.tag, { token, includeDrafts: true, fetchImpl: ctx.fetchImpl });
-  if (observed.status !== "present" || observed.draft) {
-    fail(`the ${manifest.tag} release must be public before its evidence is attached`);
-  }
-  const existing = observed.assets.find((asset) => asset.name === "release-evidence.json");
-  if (existing) {
-    if (existing.sha256 !== sha256(data)) {
-      fail("a different release-evidence.json is already attached; evidence is never replaced");
+export async function runPreflight(
+  ctx,
+  { version, repository = "jlevy/urollup", changelogText, allowUnreleased = false, firstRelease = true, token, docsFiles = PREFLIGHT_DOCS_FILES } = {},
+) {
+  const tag = tagForVersion(version);
+  const pep440 = pep440Version(version);
+  const checks = [];
+  const problems = [];
+  const notes = [];
+  const record = (name, ok, detail) => {
+    checks.push({ name, status: ok ? "ok" : "fail", detail });
+    if (!ok) {
+      problems.push(`${name}: ${detail}`);
     }
-    ctx.log(["- release-evidence.json is already attached and identical"]);
-    return { attached: false };
+  };
+
+  // 1. Clean tracked working tree.
+  const status = ctx.run("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: ctx.root, env: ctx.env });
+  if (status.error || status.status !== 0) {
+    record("git-clean", false, "could not read git status");
+  } else if ((status.stdout ?? "").trim() !== "") {
+    record("git-clean", false, "working tree has uncommitted tracked changes");
+  } else {
+    record("git-clean", true, "tracked working tree is clean");
   }
-  verifyTagTarget(ctx, manifest);
-  const response = await ctx.fetchImpl(`https://uploads.github.com/repos/${repository}/releases/${observed.id}/assets?name=release-evidence.json`, {
-    method: "POST",
-    headers: { "User-Agent": USER_AGENT, Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/vnd.github+json" },
-    body: data,
-  });
-  if (!response.ok) {
-    fail(`attaching release-evidence.json returned HTTP ${response.status}`);
+
+  // 2. HEAD on origin/main.
+  const onMain = ctx.run("git", ["merge-base", "--is-ancestor", "HEAD", "origin/main"], { cwd: ctx.root, env: ctx.env });
+  if (onMain.error || onMain.status !== 0) {
+    record("git-main", false, "HEAD is not an ancestor of origin/main (fetch/merge onto main before tagging)");
+  } else {
+    record("git-main", true, "HEAD is on origin/main");
   }
-  ctx.log(["- Attached release-evidence.json"]);
-  return { attached: true };
+
+  // 3. Dated CHANGELOG section (refuses Unreleased unless allowUnreleased is set).
+  try {
+    const section = changelogSection(changelogText, version);
+    const noteProblems = checkReleaseNotes(section, { mode: allowUnreleased ? "rehearsal" : "publish" });
+    if (noteProblems.length > 0) {
+      record("changelog", false, noteProblems.join("; "));
+    } else {
+      record("changelog", true, `CHANGELOG.md has a valid section for ${version}`);
+    }
+  } catch (error) {
+    record("changelog", false, error.message);
+  }
+
+  // 4. User-facing docs must not contain unpublished placeholders when tagging.
+  if (allowUnreleased) {
+    record("release-docs", true, "skipped (--allow-unreleased)");
+  } else {
+    const docIssues = [];
+    for (const relPath of docsFiles) {
+      const fullPath = path.join(ctx.root, relPath);
+      if (!existsSync(fullPath)) {
+        docIssues.push(`${relPath} is missing`);
+        continue;
+      }
+      const match = readFileSync(fullPath, "utf8").match(UNPUBLISHED_DOC_PATTERN);
+      if (match) {
+        docIssues.push(`${relPath} still contains ${JSON.stringify(match[0])}`);
+      }
+    }
+    if (docIssues.length > 0) {
+      record("release-docs", false, docIssues.join("; "));
+    } else {
+      record("release-docs", true, `${docsFiles.join(", ")} contain no unpublished placeholders`);
+    }
+  }
+
+  // 5. Registry availability.
+  if (firstRelease) {
+    for (const crate of CARGO_PACKAGES) {
+      const observed = await observeCrateProject(crate, ctx.fetchImpl);
+      if (observed.status === "absent") {
+        record(`crates.io:${crate}`, true, `${crate} is free (404)`);
+      } else if (observed.status === "present") {
+        record(`crates.io:${crate}`, false, `${crate} already exists on crates.io`);
+      } else {
+        record(`crates.io:${crate}`, false, observed.reason ?? "crates.io unavailable");
+      }
+    }
+    const pypi = await observePypiProject(PRODUCT, ctx.fetchImpl);
+    if (pypi.status === "absent") {
+      record(`pypi:${PRODUCT}`, true, `${PRODUCT} is free (404)`);
+    } else if (pypi.status === "present") {
+      record(`pypi:${PRODUCT}`, false, `${PRODUCT} already exists on PyPI`);
+    } else {
+      record(`pypi:${PRODUCT}`, false, pypi.reason ?? "PyPI unavailable");
+    }
+  } else {
+    for (const crate of CARGO_PACKAGES) {
+      const observed = await observeCrate(crate, version, ctx.fetchImpl);
+      if (observed.status === "absent") {
+        record(`crates.io:${crate}`, true, `${crate} ${version} is not published yet`);
+      } else if (observed.status === "present") {
+        record(`crates.io:${crate}`, false, `${crate} ${version} is already published on crates.io`);
+      } else {
+        record(`crates.io:${crate}`, false, observed.reason ?? "crates.io unavailable");
+      }
+    }
+    const pypi = await observePypi(PRODUCT, pep440, ctx.fetchImpl);
+    if (pypi.status === "absent") {
+      record(`pypi:${PRODUCT}`, true, `${PRODUCT} ${pep440} is not published yet`);
+    } else if (pypi.status === "present") {
+      record(`pypi:${PRODUCT}`, false, `${PRODUCT} ${pep440} is already published on PyPI`);
+    } else {
+      record(`pypi:${PRODUCT}`, false, pypi.reason ?? "PyPI unavailable");
+    }
+  }
+
+  // 6. GitHub release environment and v* tag rulesets.
+  const settings = await observeReleaseSettings(ctx, { repository, token });
+  const settingsProblems = judgeReleaseSettings(settings);
+  const rulesets = localRulesetReport(ctx, { repository });
+  notes.push(...describeSettingsReads(settings.reads), ...rulesets.notes);
+  const allSettingsProblems = [...new Set([...settingsProblems, ...rulesets.problems])];
+  if (allSettingsProblems.length > 0) {
+    record("github-settings", false, allSettingsProblems.join("; "));
+  } else {
+    record("github-settings", true, "release environment and v* tag rulesets verified");
+  }
+
+  return { ready: problems.length === 0, version, tag, checks, problems, notes };
+}
+
+/**
+ * Post-publish audit across GitHub Releases (including `release-evidence.json`), PyPI
+ * JSON and Simple APIs, crates.io (`urollup-core` and `urollup`), and docs.rs.
+ *
+ * Returns `exitCode`: 0 when every check passes, 3 (`POSTCHECK_PENDING_EXIT`) when
+ * nothing failed and at least one asynchronous check is still propagating/building,
+ * and 1 when any check failed.
+ */
+export async function runPostcheck(ctx, { version, repository = "jlevy/urollup", token } = {}) {
+  const tag = tagForVersion(version);
+  const pep440 = pep440Version(version);
+  const planned = plannedArtifacts(version);
+  const expectedWheels = planned.filter((artifact) => artifact.kind === "wheel").map((artifact) => artifact.name);
+  const expectedCoreAssets = [...planned.map((artifact) => artifact.name), "SHA256SUMS", "release-manifest.json"];
+  const checks = [];
+  const record = (name, status, detail) => checks.push({ name, status, detail });
+
+  // 1. GitHub Release + assets.
+  const gh = await observeGithubRelease(repository, tag, { token, includeDrafts: true, fetchImpl: ctx.fetchImpl });
+  if (gh.status === "absent" || gh.status === "unavailable") {
+    record("github-release", "pending", gh.status === "absent" ? `${tag} release not visible yet` : gh.reason ?? "GitHub API unavailable");
+  } else if (gh.draft) {
+    record("github-release", "pending", `${tag} release is still a draft`);
+  } else {
+    const assetNames = new Set((gh.assets ?? []).map((asset) => asset.name));
+    const missingCore = expectedCoreAssets.filter((name) => !assetNames.has(name));
+    if (missingCore.length > 0) {
+      record("github-release", "fail", `${tag} is public but missing ${missingCore.join(", ")}`);
+    } else {
+      record("github-release", "ok", `${tag} is public with all ${expectedCoreAssets.length} core assets`);
+    }
+  }
+
+  // 2. PyPI JSON API.
+  const pypi = await observePypi(PRODUCT, pep440, ctx.fetchImpl);
+  if (pypi.status === "absent" || pypi.status === "unavailable") {
+    record("pypi-json", "pending", pypi.status === "absent" ? `PyPI JSON API does not list ${PRODUCT} ${pep440} yet` : pypi.reason ?? "PyPI unavailable");
+  } else {
+    const yanked = pypi.files.filter((file) => file.yanked).map((file) => file.name);
+    const names = new Set(pypi.files.map((file) => file.name));
+    const missing = expectedWheels.filter((name) => !names.has(name));
+    if (yanked.length > 0) {
+      record("pypi-json", "fail", `yanked wheel(s) on PyPI: ${yanked.join(", ")}`);
+    } else if (missing.length > 0) {
+      record("pypi-json", "pending", `PyPI JSON API missing wheel(s): ${missing.join(", ")}`);
+    } else {
+      record("pypi-json", "ok", `all ${expectedWheels.length} wheels listed on PyPI JSON API`);
+    }
+  }
+
+  // 3. PyPI Simple API.
+  try {
+    const response = await ctx.fetchImpl(`https://pypi.org/simple/${PRODUCT}/`, {
+      headers: { "User-Agent": USER_AGENT, Accept: "application/vnd.pypi.simple.v1+json" },
+    });
+    if (!response.ok) {
+      record("pypi-simple", "pending", `PyPI Simple API returned HTTP ${response.status}`);
+    } else {
+      const listed = new Set(((await response.json()).files ?? []).map((file) => file.filename));
+      const missing = expectedWheels.filter((name) => !listed.has(name));
+      if (missing.length > 0) {
+        record("pypi-simple", "pending", `PyPI Simple API missing wheel(s): ${missing.join(", ")}`);
+      } else {
+        record("pypi-simple", "ok", `all ${expectedWheels.length} wheels listed on PyPI Simple API`);
+      }
+    }
+  } catch (error) {
+    record("pypi-simple", "pending", `PyPI Simple API error: ${error.message}`);
+  }
+
+  // 4. crates.io for both workspace crates.
+  for (const crate of CARGO_PACKAGES) {
+    const observed = await observeCrate(crate, version, ctx.fetchImpl);
+    if (observed.status === "absent" || observed.status === "unavailable") {
+      record(`crates.io:${crate}`, "pending", observed.status === "absent" ? `${crate} ${version} not visible on crates.io yet` : observed.reason ?? "crates.io unavailable");
+    } else if (observed.yanked) {
+      record(`crates.io:${crate}`, "fail", `${crate} ${version} is yanked on crates.io`);
+    } else {
+      record(`crates.io:${crate}`, "ok", `${crate} ${version} live on crates.io`);
+    }
+  }
+
+  // 5. docs.rs build status for the library crate (`urollup-core`).
+  try {
+    const response = await ctx.fetchImpl(`https://docs.rs/crate/urollup-core/${encodeURIComponent(version)}/status.json`, {
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+    });
+    if (response.status === 404 || !response.ok) {
+      record("docs.rs:urollup-core", "pending", `docs.rs status for urollup-core ${version} returned HTTP ${response.status}`);
+    } else {
+      const body = await response.json();
+      if (body.doc_status === true) {
+        record("docs.rs:urollup-core", "ok", `docs.rs built urollup-core ${version}`);
+      } else if (body.doc_status === false) {
+        record("docs.rs:urollup-core", "fail", `docs.rs build failed for urollup-core ${version}`);
+      } else {
+        record("docs.rs:urollup-core", "pending", `docs.rs build for urollup-core ${version} is still pending`);
+      }
+    }
+  } catch (error) {
+    record("docs.rs:urollup-core", "pending", `docs.rs unreachable: ${error.message}`);
+  }
+
+  const failed = checks.some((check) => check.status === "fail");
+  const pending = checks.some((check) => check.status === "pending");
+  const status = failed ? "failed" : pending ? "pending" : "passed";
+  const exitCode = failed ? 1 : pending ? POSTCHECK_PENDING_EXIT : 0;
+  return { status, exitCode, version, tag, checks };
 }

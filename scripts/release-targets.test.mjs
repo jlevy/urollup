@@ -23,9 +23,9 @@ test("the matrix is exactly the plan's five archives and five wheels on native r
     artifacts.map((artifact) => [artifact.name, artifact.runner]),
     [
       ["urollup-0.1.0-x86_64-unknown-linux-musl.tar.gz", "ubuntu-24.04"],
-      ["urollup-0.1.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", "ubuntu-24.04"],
+      ["urollup-0.1.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", "ubuntu-24.04"],
       ["urollup-0.1.0-aarch64-unknown-linux-musl.tar.gz", "ubuntu-24.04-arm"],
-      ["urollup-0.1.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", "ubuntu-24.04-arm"],
+      ["urollup-0.1.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", "ubuntu-24.04-arm"],
       ["urollup-0.1.0-aarch64-apple-darwin.tar.gz", "macos-15"],
       ["urollup-0.1.0-py3-none-macosx_11_0_arm64.whl", "macos-15"],
       ["urollup-0.1.0-x86_64-apple-darwin.tar.gz", "macos-15-intel"],

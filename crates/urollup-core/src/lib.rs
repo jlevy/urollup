@@ -1,13 +1,14 @@
 //! The urollup accounting core.
 //!
-//! This library will hold everything a usage rollup needs apart from the process
-//! boundary: source discovery and capture, the reconciled ledger and its analytical
-//! identities, accounting, portable artifacts and the shared query API that the CLI and
-//! the optional `serve` feature both call. Its modules follow the design's layers
-//! (`docs/urollup-design.md` §1.6). Implemented so far: analytical identities, the
-//! normalized ledger and reconciliation ([`ledger`]), ownership-aware totals
-//! ([`accounting`]), and snapshot manifests ([`sources`]); [`artifacts`] and [`query`] are
-//! skeletons until the milestones that implement them.
+//! This library holds everything a usage rollup needs apart from the process boundary:
+//! source discovery ([`sources`]), local rebuildable SQLite discovery metadata caching
+//! ([`cache`]), Claude Code, Codex, and Gemini Antigravity adapters ([`adapters`]),
+//! analytical identities, the normalized ledger and reconciliation ([`ledger`]),
+//! ownership-aware totals and offline list-price estimation ([`accounting`]), exact
+//! session/project/time selection ([`selection`]), progress reporting ([`progress`]),
+//! and the shared query API ([`query`]) that both the CLI and the planned `serve`
+//! feature call. Its modules follow the design's layers (`docs/urollup-design.md` §1.6);
+//! [`artifacts`] remains reserved for portable mergeable summaries and bundles.
 //!
 //! The crate has no CLI, HTTP or async-runtime dependencies.
 

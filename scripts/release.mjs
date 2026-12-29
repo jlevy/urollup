@@ -15,9 +15,11 @@
 //   crates             The crates.io packaging rehearsal
 //   benchmark          Time the static musl and manylinux executables (informational)
 //   assemble           Check the complete matrix; write SHA256SUMS, manifest, notes, actions
-//   stage-github, publish-crates, publish-pypi, publish-github, probe, evidence,
-//   attach-evidence    The tag-only publication path
-//   verify-tag         The maintainer's check of a signed local tag before pushing it
+//   publish-crates, publish-pypi, publish-github, probe, evidence
+//                      The tag-only publication path
+//   verify-tag         The maintainer's check of an annotated local tag before pushing it
+//   preflight          Local read-only checklist before creating or pushing a release tag
+//   postcheck          Post-publish audit across GitHub, PyPI, crates.io and docs.rs
 //   check              Repository release invariants, for `make release-check`
 
 import { spawnSync } from "node:child_process";
@@ -39,7 +41,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { writeTarGz, writeZip } from "./release-archive.mjs";
-import { rehearseCrates } from "./release-crates.mjs";
+import { PACKAGE_METADATA, rehearseCrates } from "./release-crates.mjs";
 import {
   checkCargoManifests,
   checkPyproject,
@@ -62,8 +64,7 @@ import {
 import { describeDecision, LATE_ASSETS } from "./release-registry.mjs";
 import {
   CREDENTIAL_VARIABLES,
-  RELEASE_SIGNERS_FILE,
-  attachEvidence,
+  POSTCHECK_PENDING_EXIT,
   bundleAssets,
   channelDecisions,
   evidence,
@@ -80,7 +81,8 @@ import {
   publishCrates,
   publishGithub,
   publishPypi,
-  stageGithub,
+  runPostcheck,
+  runPreflight,
   unverifiableSettings,
   verifyLocalReleaseTag,
   verifyReleaseTag,
@@ -281,7 +283,7 @@ function observationSummary(observed) {
 export function resolveTagCommit(ctx, tag) {
   const peeled = peelRemoteTag(ctx, tag);
   if (!peeled.annotated) {
-    fail(`${tag} is a lightweight tag; create the release tag with git tag -s (annotated and signed)`);
+    fail(`${tag} is a lightweight tag; create the release tag with git tag -a (annotated)`);
   }
   const head = execIn(ctx, "git", ["rev-parse", "HEAD"], { label: "git rev-parse HEAD" }).trim();
   if (head !== peeled.commit) {
@@ -291,10 +293,10 @@ export function resolveTagCommit(ctx, tag) {
 }
 
 /**
- * The guards a tag publication must pass before any job builds for it: the tag carries a
- * signature from an allowed release signer, and the repository's `release` environment
- * and tag ruleset exist as the runbook configures them. A rehearsal reports the same
- * settings without refusing.
+ * The guards a tag publication must pass before any job builds for it: the tag is an
+ * annotated tag object naming this release commit under this release tag's own name, and
+ * the repository's `release` environment and `v*` tag ruleset exist as the runbook
+ * configures them. A rehearsal reports the same settings without refusing.
  */
 export async function publicationGuards(ctx, { tag, peeled, repository, token, publish }) {
   const problems = [];
@@ -302,15 +304,12 @@ export async function publicationGuards(ctx, { tag, peeled, repository, token, p
   if (publish) {
     execIn(ctx, "git", ["fetch", "--no-tags", "--force", "origin", `refs/tags/${tag}:refs/tags/${tag}`], { label: `git fetch ${tag}` });
     try {
-      const verified = verifyReleaseTag(ctx, { tag, object: peeled.object, commit: peeled.commit, signersFile: path.join(ctx.root, RELEASE_SIGNERS_FILE) });
-      facts.signature = verified.signature;
+      const verified = verifyReleaseTag(ctx, { tag, object: peeled.object, commit: peeled.commit });
       facts.tag_object = verified.object;
       facts.tagger_date = verified.taggerDate;
     } catch (error) {
       problems.push(error.message);
     }
-  } else {
-    facts.signers_file = existsSync(path.join(ctx.root, RELEASE_SIGNERS_FILE)) ? "present" : "missing";
   }
   if (repository) {
     const settings = await observeReleaseSettings(ctx, { repository, token });
@@ -400,15 +399,13 @@ async function plan(argv) {
     ...(guards.facts.offline ? ["- not read (--offline)"] : settings.length === 0 ? ["- The release environment and the v* tag ruleset are configured as the runbook requires"] : settings.map((problem) => `- ${publish ? "" : "A tag publication would stop: "}${problem}`)),
     ...(guards.facts.settings_unverifiable ?? []).map((note) => `- Not verifiable by this job: ${note}`),
     ...describeSettingsReads(guards.facts.settings_reads).map((line) => `- Read with the ${line}`),
-    ...(guards.facts.signers_file ? [`- Release tag signers file (${RELEASE_SIGNERS_FILE}): ${guards.facts.signers_file}`] : []),
-    ...(guards.facts.signature ? [`- Tag signature: ${guards.facts.signature.split("\n")[0]}`] : []),
     ...(guards.facts.tag_object
       ? [
           "",
           "### Before approving",
           "",
           `- Tag object: \`${guards.facts.tag_object}\`, made ${guards.facts.tagger_date ?? "at an unreadable time"}`,
-          `- Approve only if this is the tag you signed: \`git rev-parse ${identity.tag}\` where you made it must print this object ID. A tag you signed earlier for the same name and version would pass every check above (docs/publishing.md).`,
+          `- Approve only if this is the tag you pushed: \`git rev-parse ${identity.tag}\` where you made it must print this object ID (docs/publishing.md).`,
         ]
       : []),
     "",
@@ -986,7 +983,7 @@ async function assemble(argv) {
     mode: identity.mode,
     tag: identity.tag,
     observed_at: new Date().toISOString(),
-    note: "Drafts are visible only to the publish jobs' write token; stage-github repeats this decision with drafts included.",
+    note: "Drafts are visible only to the publish jobs' write token; publish-github repeats this decision with drafts included.",
     observed,
     decisions,
   };
@@ -1017,10 +1014,6 @@ async function assemble(argv) {
 // ---------------------------------------------------------------------------------------
 // Publication, probes and evidence (tag runs only; logic in scripts/release-publish.mjs)
 
-async function stageGithubCommand(argv) {
-  await stageGithub(defaultContext(), { bundle: required(parseOptions(argv, ["bundle"]), "bundle") });
-}
-
 async function publishCratesCommand(argv) {
   await publishCrates(defaultContext(), { bundle: required(parseOptions(argv, ["bundle"]), "bundle") });
 }
@@ -1041,11 +1034,6 @@ async function probeCommand(argv) {
 async function evidenceCommand(argv) {
   const options = parseOptions(argv, ["bundle", "probes", "out"]);
   await evidence(defaultContext(), { bundle: required(options, "bundle"), probes: required(options, "probes"), out: required(options, "out") });
-}
-
-async function attachEvidenceCommand(argv) {
-  const options = parseOptions(argv, ["bundle", "evidence"]);
-  await attachEvidence(defaultContext(), { bundle: required(options, "bundle"), evidenceDir: required(options, "evidence") });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1073,7 +1061,14 @@ async function rehearseHost(argv) {
     build(["--artifact", artifact.id, "--out", dir]);
     smoke(["--artifact", artifact.id, "--input", dir, "--out", path.join(out, `validation-${artifact.id}`)]);
   }
-  crates(["--out", path.join(out, "crates"), "--work", path.join(out, "crates-work"), "--allow-dirty", String(dirty)]);
+  // Extract and build the packaged crates in a temp directory outside this workspace so
+  // Cargo does not walk up into the root Cargo.toml's [workspace].
+  const cratesWork = mkdtempSync(path.join(os.tmpdir(), "urollup-rehearsal-crates-"));
+  try {
+    crates(["--out", path.join(out, "crates"), "--work", cratesWork, "--allow-dirty", String(dirty)]);
+  } finally {
+    rmSync(cratesWork, { recursive: true, force: true });
+  }
   summary([
     "",
     `Local rehearsal of ${host} passed: ${artifacts.map((artifact) => artifact.name).join(", ")} and both Cargo packages${dirty ? " (from a dirty tree, so not a release candidate)" : ""}.`,
@@ -1106,7 +1101,7 @@ function verifyTag(argv) {
   const options = parseOptions(argv, ["tag", "repo"]);
   const ctx = { ...defaultContext(), root: options.repo ? path.resolve(options.repo) : ROOT };
   const result = verifyLocalReleaseTag(ctx, { tag: required(options, "tag"), version: workspaceVersion });
-  console.log(`${result.tag} is an annotated tag of ${result.commit}, made for ${result.tag}, and ${result.signature.split("\n")[0]}`);
+  console.log(`${result.tag} is an annotated tag of ${result.commit}, made for ${result.tag}`);
   console.log(`Tag object: ${result.object}, made ${result.taggerDate ?? "at an unreadable time"}. The tag run's plan summary must show this object before you approve.`);
   const rulesets = localRulesetReport(ctx);
   for (const line of rulesets.lines) {
@@ -1122,6 +1117,77 @@ function verifyTag(argv) {
 }
 
 // ---------------------------------------------------------------------------------------
+// preflight (make release-preflight) and postcheck (make release-postcheck)
+
+function ghCliToken() {
+  const token = readToken();
+  if (token) {
+    return token;
+  }
+  const result = spawnSync("gh", ["auth", "token"], { cwd: ROOT, encoding: "utf8" });
+  return result.status === 0 && result.stdout?.trim() ? result.stdout.trim() : undefined;
+}
+
+async function preflightCommand(argv) {
+  const options = parseOptions(argv, ["allow-unreleased", "first-release", "repo"]);
+  const version = workspaceVersion(readText("Cargo.toml"));
+  const changelogText = readText("CHANGELOG.md");
+  const repository = options.repo ?? process.env.GITHUB_REPOSITORY ?? "jlevy/urollup";
+  let firstRelease;
+  if (options.firstRelease !== undefined) {
+    firstRelease = options.firstRelease === "true";
+  } else {
+    try {
+      firstRelease = Boolean(changelogSection(changelogText, version).first);
+    } catch {
+      firstRelease = false;
+    }
+  }
+  const result = await runPreflight(defaultContext(), {
+    version,
+    repository,
+    changelogText,
+    allowUnreleased: options.allowUnreleased === "true",
+    firstRelease,
+    token: ghCliToken(),
+  });
+  for (const item of result.checks) {
+    console.log(`${item.status === "ok" ? "ok  " : "FAIL"}  ${item.name}: ${item.detail}`);
+  }
+  for (const note of result.notes) {
+    console.log(`note: ${note}`);
+  }
+  if (!result.ready) {
+    fail(`release preflight failed (${result.problems.length} blocker(s)) for ${result.tag}`);
+  }
+  console.log(`release-preflight: ${result.tag} is ready to rehearse and tag`);
+}
+
+async function postcheckCommand(argv) {
+  const options = parseOptions(argv, ["version", "repo"]);
+  const version = options.version ?? workspaceVersion(readText("Cargo.toml"));
+  const repository = options.repo ?? process.env.GITHUB_REPOSITORY ?? "jlevy/urollup";
+  const result = await runPostcheck(defaultContext(), {
+    version,
+    repository,
+    token: ghCliToken(),
+  });
+  for (const item of result.checks) {
+    const label = item.status === "ok" ? "ok  " : item.status === "pending" ? "WAIT" : "FAIL";
+    console.log(`${label}  ${item.name}: ${item.detail}`);
+  }
+  if (result.exitCode === POSTCHECK_PENDING_EXIT) {
+    console.error(`release-postcheck: ${result.tag} has pending propagation/build checks; rerun until exit 0`);
+    process.exitCode = POSTCHECK_PENDING_EXIT;
+    return;
+  }
+  if (result.exitCode !== 0) {
+    fail(`release postcheck failed for ${result.tag}`);
+  }
+  console.log(`release-postcheck: ${result.tag} verified across GitHub, PyPI, crates.io and docs.rs`);
+}
+
+// ---------------------------------------------------------------------------------------
 // check (make release-check)
 
 /** The Maturin the wheel's build backend names must be the one the release jobs lock. */
@@ -1133,7 +1199,14 @@ export function maturinPinProblems(packageToml, developmentToml) {
 
 function check() {
   const repo = repositoryState();
+  const workspaceToml = readText("Cargo.toml");
   const problems = [...repo.problems, ...maturinPinProblems(readText("crates", "urollup", "pyproject.toml"), readText("pyproject.toml"))];
+  const declaredMsrv = workspaceToml.match(/^rust-version\s*=\s*"([^"]+)"/m)?.[1];
+  if (declaredMsrv !== PACKAGE_METADATA["rust-version"]) {
+    problems.push(
+      `scripts/release-crates.mjs expects rust-version ${JSON.stringify(PACKAGE_METADATA["rust-version"])}, but Cargo.toml declares ${JSON.stringify(declaredMsrv ?? null)}`,
+    );
+  }
   try {
     tagForVersion(repo.version);
     pep440Version(repo.version);
@@ -1160,15 +1233,15 @@ export const COMMANDS = {
   crates,
   benchmark,
   assemble,
-  "stage-github": stageGithubCommand,
   "publish-crates": publishCratesCommand,
   "publish-pypi": publishPypiCommand,
   "publish-github": publishGithubCommand,
   probe: probeCommand,
   evidence: evidenceCommand,
-  "attach-evidence": attachEvidenceCommand,
   "rehearse-host": rehearseHost,
   "verify-tag": verifyTag,
+  preflight: preflightCommand,
+  postcheck: postcheckCommand,
   dispatch,
   check,
 };

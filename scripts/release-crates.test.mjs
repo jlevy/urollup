@@ -21,7 +21,7 @@ const CORE_FILES = [".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.t
 
 test("package listings hold sources and generated files only", () => {
   assert.deepEqual(checkPackageListing("urollup-core", CORE_FILES), []);
-  const executable = [".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig", "README.md", "src/main.rs", "src/cli.rs"];
+  const executable = [".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig", "README.md", "src/main.rs", "src/cli.rs", "src/skills/SKILL.md"];
   assert.deepEqual(checkPackageListing("urollup", executable), []);
   assert.match(checkPackageListing("urollup", [...executable, "tests/cli_process.rs"]).join("\n"), /unexpected packaged file tests\/cli_process\.rs/, "tests that need unshipped fixtures stay out of the package");
   assert.match(checkPackageListing("urollup-core", [...CORE_FILES, "tests/fixtures/claude-project/x/README.md"]).join("\n"), /unexpected packaged file tests\/fixtures/);
@@ -42,7 +42,7 @@ test("a package must come from the release commit with a clean tree", () => {
 
 const MANIFEST = `[package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 name = "urollup"
 version = "0.1.0"
 description = "Trustworthy token and usage rollups"
@@ -60,7 +60,7 @@ test("packaged metadata names the release, license, repository, MSRV, README and
   assert.deepEqual(checkPackagedManifest("urollup", MANIFEST, { version: "0.1.0", files }), []);
   assert.match(checkPackagedManifest("urollup", MANIFEST, { version: "0.2.0", files }).join("\n"), /version is "0\.1\.0", expected "0\.2\.0"/);
   assert.match(checkPackagedManifest("urollup", MANIFEST.replace('"MIT"', '"Apache-2.0"'), { version: "0.1.0", files }).join("\n"), /license/);
-  assert.match(checkPackagedManifest("urollup", MANIFEST.replace('rust-version = "1.85"\n', ""), { version: "0.1.0", files }).join("\n"), /rust-version is missing/);
+  assert.match(checkPackagedManifest("urollup", MANIFEST.replace('rust-version = "1.89"\n', ""), { version: "0.1.0", files }).join("\n"), /rust-version is missing/);
   assert.match(checkPackagedManifest("urollup", MANIFEST.replace('default = ["serve"]', "default = []"), { version: "0.1.0", files }).join("\n"), /default features are \[\]/);
   assert.match(checkPackagedManifest("urollup", MANIFEST, { version: "0.1.0", files: ["src/main.rs"] }).join("\n"), /README/);
   assert.match(checkPackagedManifest("urollup", MANIFEST.replace(/^description = .*\n/m, ""), { version: "0.1.0", files }).join("\n"), /description is missing/);

@@ -51,14 +51,14 @@ test("publication jobs hold exactly their authority, only for a tag, inside the 
   assert.match(problemsAfter((copy) => (copy.jobs["publish-pypi"].permissions = { contents: "write", "id-token": "write" })), /job publish-pypi must hold exactly/);
   assert.match(problemsAfter((copy) => (copy.jobs["publish-crates"].permissions = { "id-token": "write" })), /job publish-crates must hold exactly none/);
   assert.match(problemsAfter((copy) => (copy.jobs.attest.permissions = { "id-token": "write", attestations: "write", contents: "write" })), /job attest must hold exactly/);
-  assert.match(problemsAfter((copy) => delete copy.jobs["stage-github"].environment), /job stage-github must enter the release environment/);
+  assert.match(problemsAfter((copy) => delete copy.jobs["publish-github"].environment), /job publish-github must enter the release environment/);
   assert.match(problemsAfter((copy) => delete copy.jobs["publish-pypi"].environment), /job publish-pypi must enter the release environment/);
   assert.match(problemsAfter((copy) => (copy.jobs.probe.environment = "release")), /job probe must not enter an environment/);
   assert.match(
     problemsAfter((copy) => copy.jobs["publish-pypi"].steps.push({ run: "x", env: { TOKEN: "${{ secrets.PYPI_API_TOKEN }}" } })),
     /job publish-pypi must not read secrets PYPI_API_TOKEN/,
   );
-  assert.match(problemsAfter((copy) => (copy.jobs["stage-github"].needs = ["attest"])), /job stage-github must need plan directly/);
+  assert.match(problemsAfter((copy) => (copy.jobs["publish-crates"].needs = ["attest"])), /job publish-crates must need plan directly/);
   assert.match(problemsAfter((copy) => (copy.jobs.attest.needs = ["plan", "build"])), /job attest must come after assemble/);
   assert.match(problemsAfter((copy) => (copy.jobs["publish-sideways"] = { "runs-on": "ubuntu-24.04", steps: [] })), /job publish-sideways is not a known release job/);
   assert.match(problemsAfter((copy) => delete copy.jobs.attest), /has no attest job/);
@@ -119,8 +119,8 @@ test("secrets and the workflow token are found however an expression spells them
 test("the publish condition and order come only from the plan and the plan's job graph", () => {
   assert.match(problemsAfter((copy) => (copy.jobs.plan.outputs.publish = "true")), /plan output publish must come from the tested plan step/);
   assert.match(problemsAfter((copy) => (copy.jobs.plan.outputs.matrix = '{"include":[]}')), /plan output matrix must come from the tested plan step/);
-  assert.match(problemsAfter((copy) => (copy.jobs["publish-crates"].needs = ["plan", "assemble"])), /job publish-crates must need exactly plan, stage-github/);
-  assert.match(problemsAfter((copy) => (copy.jobs["publish-github"].needs = ["plan", "stage-github"])), /job publish-github must need exactly plan, publish-crates, publish-pypi/);
+  assert.match(problemsAfter((copy) => (copy.jobs["publish-crates"].needs = ["plan", "assemble"])), /job publish-crates must need exactly plan, attest/);
+  assert.match(problemsAfter((copy) => (copy.jobs["publish-github"].needs = ["plan", "attest"])), /job publish-github must need exactly plan, publish-crates, publish-pypi/);
   assert.match(problemsAfter((copy) => (copy.jobs.probe.permissions = { contents: "read" })), /job probe must hold exactly/);
 });
 

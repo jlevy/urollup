@@ -11,8 +11,8 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  POSTCHECK_PENDING_EXIT,
   RELEASE_WORKFLOW,
-  attachEvidence,
   attestationVerifyArgs,
   describeSettingsReads,
   evidence,
@@ -27,13 +27,14 @@ import {
   publishGithub,
   publishPypi,
   requirePublishRun,
-  stageGithub,
+  runPostcheck,
+  runPreflight,
   unverifiableSettings,
   verifyLocalReleaseTag,
   verifyReleaseTag,
-  verifyTagSignature,
   verifyTagTarget,
   waitForPypiFiles,
+  waitForRegistries,
   withoutCredentials,
 } from "./release-publish.mjs";
 import { SMOKE_CASES } from "./release-smoke.mjs";
@@ -200,138 +201,90 @@ test("ls-remote output is peeled, and only an annotated tag naming the commit pa
   }
 });
 
-const SSH_KEYGEN = process.platform !== "win32" && spawnSync("ssh-keygen", ["-?"], { encoding: "utf8" }).error === undefined;
-
-test("a release tag must carry a signature from an allowed signer", { skip: !SSH_KEYGEN && "ssh-keygen is not available" }, () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "urollup-signed-tag-"));
-  try {
-    const git = (...args) => {
-      const result = spawnSync("git", ["-c", "user.name=Release Test", "-c", "user.email=release@example.invalid", ...args], { cwd: dir, encoding: "utf8" });
-      assert.equal(result.status, 0, result.stderr);
-      return result.stdout;
-    };
-    for (const name of ["allowed", "other"]) {
-      const made = spawnSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", path.join(dir, name)], { encoding: "utf8" });
-      assert.equal(made.status, 0, made.stderr);
-    }
-    git("init", "-q");
-    writeFileSync(path.join(dir, "file"), "x\n");
-    git("add", "file");
-    git("commit", "-q", "-m", "release");
-    git("-c", "gpg.format=ssh", "-c", `user.signingkey=${path.join(dir, "allowed.pub")}`, "tag", "-s", "v0.1.0", "-m", "urollup 0.1.0");
-    git("-c", "gpg.format=ssh", "-c", `user.signingkey=${path.join(dir, "other.pub")}`, "tag", "-s", "v0.1.1", "-m", "urollup 0.1.1");
-    git("tag", "-a", "v0.1.2", "-m", "unsigned");
-    const signers = path.join(dir, "allowed_signers");
-    writeFileSync(signers, `urollup-release namespaces="git" ${readFileSync(path.join(dir, "allowed.pub"), "utf8")}`);
-    const ctx = { env: { PATH: process.env.PATH, HOME: process.env.HOME }, run: (program, args, options) => spawnSync(program, args, { ...options, encoding: "utf8" }), root: dir };
-    assert.match(verifyTagSignature(ctx, { tag: "v0.1.0", signersFile: signers }), /Good "git" signature for urollup-release/);
-    assert.throws(() => verifyTagSignature(ctx, { tag: "v0.1.1", signersFile: signers }), /does not carry a signature from an allowed release signer/);
-    assert.throws(() => verifyTagSignature(ctx, { tag: "v0.1.2", signersFile: signers }), /does not carry a signature from an allowed release signer/);
-    assert.throws(() => verifyTagSignature(ctx, { tag: "v0.1.0", signersFile: path.join(dir, "missing") }), /does not exist; add the maintainer's SSH signing key/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-/** A git repository with a release commit, signing keys and an allowed-signers file. */
-function signingRepository() {
+/** A git repository with a release commit and helper to create annotated tags. */
+function tagRepository() {
   const dir = mkdtempSync(path.join(tmpdir(), "urollup-release-tag-"));
   const git = (...args) => {
     const result = spawnSync("git", ["-c", "user.name=Release Test", "-c", "user.email=release@example.invalid", ...args], { cwd: dir, encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
-  for (const name of ["allowed", "other"]) {
-    const made = spawnSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", path.join(dir, name)], { encoding: "utf8" });
-    assert.equal(made.status, 0, made.stderr);
-  }
-  const signersLine = `urollup-release namespaces="git" ${readFileSync(path.join(dir, "allowed.pub"), "utf8")}`;
   git("init", "-q");
-  mkdirSync(path.join(dir, ".github"));
-  writeFileSync(path.join(dir, ".github", "release-allowed-signers"), signersLine);
   writeFileSync(path.join(dir, "Cargo.toml"), '[workspace.package]\nversion = "0.1.0"\n');
   git("add", ".");
   git("commit", "-q", "-m", "release");
-  const sign = (key, name, message = name) => git("-c", "gpg.format=ssh", "-c", `user.signingkey=${path.join(dir, `${key}.pub`)}`, "tag", "-s", name, "-m", message);
+  const tag = (name, message = name) => git("tag", "-a", name, "-m", message);
   const ctx = { env: { PATH: process.env.PATH, HOME: process.env.HOME }, run: (program, args, options) => spawnSync(program, args, { ...options, encoding: "utf8" }), root: dir, tmpdir: tmpdir() };
-  return { dir, git, sign, ctx, signersFile: path.join(dir, ".github", "release-allowed-signers"), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  return { dir, git, tag, ctx, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test("the verified signature must be the release tag's own, on the release commit", { skip: !SSH_KEYGEN && "ssh-keygen is not available" }, () => {
-  const repo = signingRepository();
+test("the verified annotated tag must be the release tag's own, on the release commit", () => {
+  const repo = tagRepository();
   try {
-    repo.sign("allowed", "v0.1.0", "urollup 0.1.0");
+    repo.tag("v0.1.0", "urollup 0.1.0");
     const commit = repo.git("rev-parse", "HEAD");
     const object = repo.git("rev-parse", "refs/tags/v0.1.0");
-    const verified = verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object, commit, signersFile: repo.signersFile });
-    assert.match(verified.signature, /Good "git" signature for urollup-release/);
+    const verified = verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object, commit });
     assert.equal(verified.object, object);
     assert.match(verified.taggerDate, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
-    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: OTHER, commit, signersFile: repo.signersFile }), /is object .*, not the d+ the remote reported/);
-    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object, commit: OTHER, signersFile: repo.signersFile }), /points at .*, not the release commit d+/);
+    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: OTHER, commit }), /is object .*, not the d+ the remote reported/);
+    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object, commit: OTHER }), /points at .*, not the release commit d+/);
 
-    // Review B1's reproduction: a tag the maintainer signed for something else, re-pointed
-    // as the release ref by someone who can push but has no key.
-    repo.sign("allowed", "scratch-signing-test", "not a release");
-    const scratch = repo.git("rev-parse", "refs/tags/scratch-signing-test");
+    // An annotated tag created for another name cannot be re-pointed as the release ref.
+    repo.tag("scratch-tag", "not a release");
+    const scratch = repo.git("rev-parse", "refs/tags/scratch-tag");
     repo.git("update-ref", "refs/tags/v0.1.0", scratch);
-    assert.match(verifyTagSignature(repo.ctx, { tag: "v0.1.0", signersFile: repo.signersFile }), /Good "git" signature/, "the signature alone still verifies");
-    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: scratch, commit, signersFile: repo.signersFile }), /was made for the tag "scratch-signing-test", not v0\.1\.0/);
+    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: scratch, commit }), /was made for the tag "scratch-tag", not v0\.1\.0/);
 
     repo.git("tag", "-f", "v0.1.0");
-    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: commit, commit, signersFile: repo.signersFile }), /lightweight tag/);
+    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: commit, commit }), /lightweight tag/);
   } finally {
     repo.cleanup();
   }
 });
 
-test("every tag check after the first names the verified object, so a stray ref cannot shadow the tag", { skip: !SSH_KEYGEN && "ssh-keygen is not available" }, () => {
-  // Review C1's reproduction: refs/tags/v0.1.0 is signed by an unlisted key, and a stray
-  // refs/v0.1.0, which Git resolves before refs/tags/ for the short name, holds an object
-  // the allowed key signed for v0.1.0 on the same commit.
-  const repo = signingRepository();
+test("every tag check after the first names the verified object, so a stray ref cannot shadow the tag", () => {
+  const repo = tagRepository();
   try {
     const commit = repo.git("rev-parse", "HEAD");
-    repo.sign("allowed", "v0.1.0", "urollup 0.1.0");
-    const allowed = repo.git("rev-parse", "refs/tags/v0.1.0");
-    repo.git("tag", "-d", "v0.1.0");
-    repo.sign("other", "v0.1.0", "urollup 0.1.0");
-    const unlisted = repo.git("rev-parse", "refs/tags/v0.1.0");
-    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: unlisted, commit, signersFile: repo.signersFile }), /does not carry a signature from an allowed release signer/, "control");
-    repo.git("update-ref", "refs/v0.1.0", allowed);
-    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: unlisted, commit, signersFile: repo.signersFile }), /does not carry a signature from an allowed release signer/);
-    assert.throws(() => verifyTagSignature(repo.ctx, { tag: "v0.1.0", signersFile: repo.signersFile }), /does not carry a signature/, "without an object, the fully qualified refs/tags/ ref is checked");
-    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: "v0.1.0", commit, signersFile: repo.signersFile }), /is not an object ID/);
+    repo.tag("v0.1.0", "urollup 0.1.0");
+    const good = repo.git("rev-parse", "refs/tags/v0.1.0");
+    repo.tag("other-name", "wrong tag");
+    const wrong = repo.git("rev-parse", "refs/tags/other-name");
+    repo.git("update-ref", "refs/tags/v0.1.0", wrong);
+    repo.git("update-ref", "refs/v0.1.0", good);
+    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: wrong, commit }), /was made for the tag "other-name", not v0\.1\.0/);
+    assert.throws(() => verifyReleaseTag(repo.ctx, { tag: "v0.1.0", object: "v0.1.0", commit }), /is not an object ID/);
   } finally {
     repo.cleanup();
   }
 });
 
-test("the maintainer can check a signed tag locally before pushing it", { skip: !SSH_KEYGEN && "ssh-keygen is not available" }, () => {
-  const repo = signingRepository();
+test("the maintainer can check an annotated tag locally before pushing it", () => {
+  const repo = tagRepository();
   const version = (text) => text.match(/version = "([^"]+)"/)[1];
   try {
-    repo.sign("allowed", "v0.1.0", "urollup 0.1.0");
+    repo.tag("v0.1.0", "urollup 0.1.0");
     const result = verifyLocalReleaseTag(repo.ctx, { tag: "v0.1.0", version });
     assert.equal(result.commit, repo.git("rev-parse", "HEAD"));
     assert.equal(result.object, repo.git("rev-parse", "refs/tags/v0.1.0"));
     assert.equal(result.taggerDate, new Date(Number(repo.git("for-each-ref", "--format=%(taggerdate:unix)", "refs/tags/v0.1.0")) * 1000).toISOString().replace(".000Z", "Z"));
-    assert.match(result.signature, /Good "git" signature/);
     assert.match(result.notes.join(""), /origin\/main is not fetched here/);
-    repo.sign("other", "v0.1.0-other", "urollup 0.1.0");
+    repo.tag("v0.1.0-other", "urollup 0.1.0");
     assert.throws(() => verifyLocalReleaseTag(repo.ctx, { tag: "v0.1.0-other", version }), /workspace version is not 0\.1\.0-other/);
-    repo.git("tag", "-d", "v0.1.0");
-    repo.sign("other", "v0.1.0", "urollup 0.1.0");
-    assert.throws(() => verifyLocalReleaseTag(repo.ctx, { tag: "v0.1.0", version }), /does not carry a signature from an allowed release signer/);
+
+    // Lightweight tags are refused.
+    repo.git("tag", "-f", "v0.1.0");
+    assert.throws(() => verifyLocalReleaseTag(repo.ctx, { tag: "v0.1.0", version }), /lightweight tag/);
 
     // With main fetched, the tagged commit must be on it.
     repo.git("tag", "-d", "v0.1.0");
-    repo.sign("allowed", "v0.1.0", "urollup 0.1.0");
+    repo.tag("v0.1.0", "urollup 0.1.0");
     repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
     assert.deepEqual(verifyLocalReleaseTag(repo.ctx, { tag: "v0.1.0", version }).notes, []);
     repo.git("commit", "-q", "--allow-empty", "-m", "unmerged");
     repo.git("tag", "-d", "v0.1.0");
-    repo.sign("allowed", "v0.1.0", "urollup 0.1.0");
+    repo.tag("v0.1.0", "urollup 0.1.0");
     assert.throws(() => verifyLocalReleaseTag(repo.ctx, { tag: "v0.1.0", version }), /is not on origin\/main; fetch main, or tag a merged commit/);
   } finally {
     repo.cleanup();
@@ -760,40 +713,52 @@ test("PyPI uploads exactly the missing wheels through trusted publishing", async
 // ---------------------------------------------------------------------------------------
 // GitHub Release
 
-test("staging creates the draft, uploads every asset, and waits for GitHub's digests", async () => {
+test("publishGithub creates, uploads every asset, waits for digests, and publishes once registries verify", async () => {
   const bundle = makeBundle();
   try {
-    const { ctx, state, calls } = fakeWorld({ bundle });
+    const wheels = bundle.artifacts.filter((artifact) => artifact.kind === "wheel");
+    const crates = Object.fromEntries(bundle.cargo.map((item) => [item.name, { checksum: item.sha256 }]));
+    const { ctx, state, calls } = fakeWorld({ bundle, crates, pypi: wheels });
     const slept = [];
     ctx.sleep = async (milliseconds) => slept.push(milliseconds);
-    const result = await stageGithub(ctx, { bundle: bundle.dir });
+    const result = await publishGithub(ctx, { bundle: bundle.dir });
     assert.equal(result.releaseId, 9);
+    assert.equal(result.alreadyPublic, false);
     assert.equal(state.uploads.length, 12);
-    assert.equal(state.release.draft, true);
+    assert.equal(state.release.draft, false);
     assert.equal(state.release.target_commitish, COMMIT);
     assert.ok(slept.length >= 1, "a digest missing right after upload is re-read, not treated as a conflict");
-    assert.ok(calls.filter((call) => call.args[0] === "ls-remote").length >= 14, "the tag is re-checked before the create and before each upload");
+    assert.ok(calls.filter((call) => call.args[0] === "ls-remote").length >= 15, "the tag is re-checked before the create, each upload, and publish");
   } finally {
     bundle.cleanup();
   }
 });
 
-test("an existing draft is brought to the planned name, notes, prerelease flag and target", async () => {
+test("publishGithub reconciles an existing stale draft and refuses a mismatched public release", async () => {
   const bundle = makeBundle();
   try {
+    const wheels = bundle.artifacts.filter((artifact) => artifact.kind === "wheel");
+    const crates = Object.fromEntries(bundle.cargo.map((item) => [item.name, { checksum: item.sha256 }]));
     const assets = loadBundle(bundle.dir).assets.map((asset, index) => ({ id: index + 1, name: asset.name, state: "uploaded", digest: `sha256:${asset.sha256}` }));
     const stale = { id: 9, tag_name: "v0.1.0", draft: true, name: "old", body: "old notes", prerelease: true, target_commitish: OTHER, assets };
-    const { ctx, state } = fakeWorld({ bundle, release: stale });
-    const result = await stageGithub(ctx, { bundle: bundle.dir });
+    const { ctx, state } = fakeWorld({ bundle, crates, pypi: wheels, release: stale });
+    const result = await publishGithub(ctx, { bundle: bundle.dir });
     assert.deepEqual(result.reconciled.sort(), ["body", "name", "prerelease", "target_commitish"]);
     assert.deepEqual(state.patches[0], { name: "urollup 0.1.0", body: "First release.\n", prerelease: false, target_commitish: COMMIT });
+    assert.deepEqual(state.patches[1], { draft: false });
     assert.equal(state.uploads.length, 0);
+
+    const mismatchedPublic = { ...stale, draft: false, name: "something else" };
+    await assert.rejects(
+      publishGithub(fakeWorld({ bundle, crates, pypi: wheels, release: mismatchedPublic }).ctx, { bundle: bundle.dir }),
+      /public v0\.1\.0 release differs from the plan in name/,
+    );
   } finally {
     bundle.cleanup();
   }
 });
 
-test("the release goes public only after both registries verify, and with planned metadata", async () => {
+test("the release goes public only after both registries verify, retrying transient edge-node 404s", async () => {
   const bundle = makeBundle();
   try {
     const wheels = bundle.artifacts.filter((artifact) => artifact.kind === "wheel");
@@ -802,15 +767,83 @@ test("the release goes public only after both registries verify, and with planne
     const draft = () => ({ id: 9, tag_name: "v0.1.0", draft: true, name: "urollup 0.1.0", body: "First release.\n", prerelease: false, target_commitish: COMMIT, assets: structuredClone(assets) });
 
     const missingPypi = fakeWorld({ bundle, crates, release: draft() });
-    await assert.rejects(publishGithub(missingPypi.ctx, { bundle: bundle.dir }), /both registries must verify/);
+    await assert.rejects(publishGithub(missingPypi.ctx, { bundle: bundle.dir, registryWait: { attempts: 2, delayMs: 0 } }), /both registries must verify/);
+
+    // Transient PyPI CDN 404 on the first two reads recovers without failing publication.
+    let pypiCalls = 0;
+    const transient = fakeWorld({ bundle, crates, pypi: wheels, release: draft() });
+    const slept = [];
+    transient.ctx.sleep = async (ms) => slept.push(ms);
+    const origFetch = transient.ctx.fetchImpl;
+    transient.ctx.fetchImpl = async (url, options) => {
+      if (url === "https://pypi.org/pypi/urollup/0.1.0/json") {
+        pypiCalls += 1;
+        if (pypiCalls <= 2) {
+          return response(404);
+        }
+      }
+      return origFetch(url, options);
+    };
+    const recovered = await publishGithub(transient.ctx, { bundle: bundle.dir, registryWait: { attempts: 5, delayMs: 1 } });
+    assert.equal(recovered.alreadyPublic, false);
+    assert.equal(pypiCalls, 3);
+    assert.equal(slept.length, 2);
+
+    // A digest conflict fails immediately with zero retries.
+    const conflict = fakeWorld({ bundle, crates, pypi: [{ ...wheels[0], sha256: "f".repeat(64) }], release: draft() });
+    const conflictSleeps = [];
+    conflict.ctx.sleep = async (ms) => conflictSleeps.push(ms);
+    await assert.rejects(publishGithub(conflict.ctx, { bundle: bundle.dir, registryWait: { attempts: 5, delayMs: 1 } }), /pypi: conflict/);
+    assert.equal(conflictSleeps.length, 0);
+
+    // Transient crates.io 404 recovers cleanly when PyPI is already complete (A1).
+    let crateCalls = 0;
+    const cratesTransient = fakeWorld({ bundle, crates, pypi: wheels, release: draft() });
+    const crateSleeps = [];
+    cratesTransient.ctx.sleep = async (ms) => crateSleeps.push(ms);
+    const origCrateFetch = cratesTransient.ctx.fetchImpl;
+    cratesTransient.ctx.fetchImpl = async (url, options) => {
+      if (url === "https://crates.io/api/v1/crates/urollup/0.1.0") {
+        crateCalls += 1;
+        if (crateCalls <= 2) {
+          return response(404);
+        }
+      }
+      return origCrateFetch(url, options);
+    };
+    const crateRecovered = await publishGithub(cratesTransient.ctx, { bundle: bundle.dir, registryWait: { attempts: 5, delayMs: 1 } });
+    assert.equal(crateRecovered.alreadyPublic, false);
+    assert.equal(crateCalls, 3);
+    assert.equal(crateSleeps.length, 2);
+
+    // A crates.io conflict fails immediately (0 retries) even while PyPI is still 404 (A1).
+    const cratesConflict = fakeWorld({
+      bundle,
+      crates: { ...crates, urollup: { checksum: "f".repeat(64) } },
+      release: draft(),
+    });
+    const cratesConflictSleeps = [];
+    cratesConflict.ctx.sleep = async (ms) => cratesConflictSleeps.push(ms);
+    await assert.rejects(
+      publishGithub(cratesConflict.ctx, { bundle: bundle.dir, registryWait: { attempts: 5, delayMs: 1 } }),
+      /crates: conflict/,
+    );
+    assert.equal(cratesConflictSleeps.length, 0);
+
+    // Misspelled channel names in waitForRegistries fail loudly rather than passing vacuously (A1).
+    await assert.rejects(
+      waitForRegistries(cratesConflict.ctx, async () => ({ decisions: [{ channel: "crates", state: "identical-complete" }] }), {
+        channels: ["crates.io"],
+        attempts: 1,
+        delayMs: 0,
+      }),
+      /unknown channel\(s\): crates\.io/,
+    );
 
     const ready = fakeWorld({ bundle, crates, pypi: wheels, release: draft() });
     const result = await publishGithub(ready.ctx, { bundle: bundle.dir });
     assert.equal(result.alreadyPublic, false);
     assert.deepEqual(ready.state.patches, [{ draft: false }]);
-
-    const renamed = fakeWorld({ bundle, crates, pypi: wheels, release: { ...draft(), name: "something else" } });
-    await assert.rejects(publishGithub(renamed.ctx, { bundle: bundle.dir }), /release's name differ from the plan/);
   } finally {
     bundle.cleanup();
   }
@@ -925,7 +958,27 @@ test("evidence is written only when every probe passed and every registry is com
     writeProbes(probes, "passed", "windows-x86_64");
     await assert.rejects(evidence(fakeWorld({ bundle, crates, pypi: wheels, release }).ctx, { bundle: bundle.dir, probes, out }), /probe windows-x86_64 is missing/);
     writeProbes(probes, "passed");
-    await assert.rejects(evidence(fakeWorld({ bundle, crates, release }).ctx, { bundle: bundle.dir, probes, out }), /pypi: absent/);
+    await assert.rejects(evidence(fakeWorld({ bundle, crates, release }).ctx, { bundle: bundle.dir, probes, out, registryWait: { attempts: 2, delayMs: 0 } }), /pypi: absent/);
+
+    // Transient PyPI edge-node 404 during evidence check retries and succeeds.
+    let evPypiCalls = 0;
+    const evTransient = fakeWorld({ bundle, crates, pypi: wheels, release });
+    const evSleeps = [];
+    evTransient.ctx.sleep = async (ms) => evSleeps.push(ms);
+    const evOrigFetch = evTransient.ctx.fetchImpl;
+    evTransient.ctx.fetchImpl = async (url, options) => {
+      if (url === "https://pypi.org/pypi/urollup/0.1.0/json") {
+        evPypiCalls += 1;
+        if (evPypiCalls === 1) {
+          return response(404);
+        }
+      }
+      return evOrigFetch(url, options);
+    };
+    const recoveredRecord = await evidence(evTransient.ctx, { bundle: bundle.dir, probes, out, registryWait: { attempts: 4, delayMs: 1 } });
+    assert.equal(recoveredRecord.complete, true);
+    assert.equal(evSleeps.length, 1);
+
     const record = await evidence(fakeWorld({ bundle, crates, pypi: wheels, release }).ctx, { bundle: bundle.dir, probes, out });
     assert.equal(record.complete, true);
     assert.equal(record.manifest_sha256, loadBundle(bundle.dir).assets.find((asset) => asset.name === "release-manifest.json").sha256);
@@ -936,32 +989,194 @@ test("evidence is written only when every probe passed and every registry is com
   }
 });
 
-test("evidence is attached once, only to the public release it describes", async () => {
-  const bundle = makeBundle();
-  const evidenceDir = mkdtempSync(path.join(tmpdir(), "urollup-evidence-"));
+// ---------------------------------------------------------------------------------------
+// Local preflight and postcheck
+
+test("runPreflight verifies git, dated CHANGELOG, release docs, free registries, and GitHub settings", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "urollup-preflight-"));
   try {
-    const manifestDigest = loadBundle(bundle.dir).assets.find((asset) => asset.name === "release-manifest.json").sha256;
-    const record = { complete: true, version: "0.1.0", tag: "v0.1.0", commit: COMMIT, manifest_sha256: manifestDigest };
-    writeFileSync(path.join(evidenceDir, "release-evidence.json"), JSON.stringify(record));
-    const data = readFileSync(path.join(evidenceDir, "release-evidence.json"));
-    const release = (draft, extra = []) => ({ id: 9, tag_name: "v0.1.0", draft, assets: extra });
+    mkdirSync(path.join(root, "crates", "urollup", "src", "skills"), { recursive: true });
+    writeFileSync(path.join(root, "README.md"), "# urollup\n\nurollup 0.1.0 is not published yet.\n");
+    writeFileSync(path.join(root, "crates", "urollup", "src", "skills", "SKILL.md"), "# urollup\n\nInstall (once published).\n");
+    const datedChangelog = "# Changelog\n\n## 0.1.0 - 2026-12-28\n\nInitial alpha release.\n";
+    const unreleasedChangelog = "# Changelog\n\n## 0.1.0 - Unreleased\n\nDraft.\n";
+    const goodEnv = {
+      protection_rules: [{ type: "required_reviewers", reviewers: [{ reviewer: { login: "jlevy" } }] }],
+      deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+      can_admins_bypass: false,
+    };
+    const goodPolicies = { branch_policies: [{ type: "tag", name: "v*" }] };
+    const goodRulesets = [
+      {
+        id: 1,
+        name: "release-tags-immutable",
+        target: "tag",
+        enforcement: "active",
+        conditions: { ref_name: { include: ["refs/tags/v*"], exclude: [] } },
+        rules: [{ type: "update" }, { type: "deletion" }],
+        bypass_actors: [],
+      },
+    ];
+    const makeCtx = ({ dirty = false, offMain = false, pypiTaken = false, envPresent = true, bypassActors = [] } = {}) => {
+      const ghRoutes = [];
+      const rulesetList = envPresent ? [{ ...goodRulesets[0], bypass_actors: bypassActors }] : [];
+      return {
+        ghRoutes,
+        ctx: {
+          root,
+          env: { PATH: process.env.PATH },
+          run: (program, args) => {
+            if (program === "git" && args[0] === "status") {
+              return { status: 0, stdout: dirty ? " M Cargo.toml\n" : "", stderr: "" };
+            }
+            if (program === "git" && args[0] === "merge-base") {
+              return { status: offMain ? 1 : 0, stdout: "", stderr: "" };
+            }
+            if (program === "gh" && args[0] === "api") {
+              ghRoutes.push(args[1]);
+              if (args[1].endsWith("/rulesets/1")) {
+                return { status: 0, stdout: JSON.stringify(rulesetList[0]), stderr: "" };
+              }
+              return { status: 0, stdout: JSON.stringify(rulesetList), stderr: "" };
+            }
+            return { status: 0, stdout: "", stderr: "" };
+          },
+          fetchImpl: async (url) => {
+            if (url === "https://pypi.org/pypi/urollup/json") {
+              return pypiTaken ? response(200, {}) : response(404);
+            }
+            if (url.startsWith("https://crates.io/api/v1/crates/")) {
+              return response(404);
+            }
+            if (url.endsWith("/environments/release")) {
+              return envPresent ? response(200, goodEnv) : response(404);
+            }
+            if (url.endsWith("/deployment-branch-policies")) {
+              return envPresent ? response(200, goodPolicies) : response(404);
+            }
+            if (url.includes("/rulesets?")) {
+              return envPresent ? response(200, rulesetList) : response(200, []);
+            }
+            if (url.endsWith("/rulesets/1")) {
+              return response(200, rulesetList[0]);
+            }
+            return response(404);
+          },
+        },
+      };
+    };
 
-    await assert.rejects(attachEvidence(fakeWorld({ bundle, release: release(true) }).ctx, { bundle: bundle.dir, evidenceDir }), /must be public/);
-    const same = await attachEvidence(fakeWorld({ bundle, release: release(false, [{ id: 1, name: "release-evidence.json", digest: `sha256:${sha256(data)}` }]) }).ctx, { bundle: bundle.dir, evidenceDir });
-    assert.equal(same.attached, false);
-    await assert.rejects(
-      attachEvidence(fakeWorld({ bundle, release: release(false, [{ id: 1, name: "release-evidence.json", digest: `sha256:${"f".repeat(64)}` }]) }).ctx, { bundle: bundle.dir, evidenceDir }),
-      /evidence is never replaced/,
-    );
-    const world = fakeWorld({ bundle, release: release(false) });
-    const attached = await attachEvidence(world.ctx, { bundle: bundle.dir, evidenceDir });
-    assert.equal(attached.attached, true);
-    assert.ok(world.fetches.some((call) => call.method === "POST" && call.url.endsWith("name=release-evidence.json")));
+    const missing = await runPreflight(makeCtx({ dirty: true, offMain: true, pypiTaken: true, envPresent: false }).ctx, {
+      version: "0.1.0",
+      repository: REPOSITORY,
+      changelogText: unreleasedChangelog,
+      token: "read",
+    });
+    assert.equal(missing.ready, false);
+    assert.match(missing.problems.join("\n"), /git-clean/);
+    assert.match(missing.problems.join("\n"), /git-main/);
+    assert.match(missing.problems.join("\n"), /changelog.*Unreleased/);
+    assert.match(missing.problems.join("\n"), /release-docs.*README\.md.*not published yet/);
+    assert.match(missing.problems.join("\n"), /release-docs.*SKILL\.md.*\(once published\)/);
+    assert.match(missing.problems.join("\n"), /pypi:urollup.*already exists/);
+    assert.match(missing.problems.join("\n"), /github-settings/);
 
-    writeFileSync(path.join(evidenceDir, "release-evidence.json"), JSON.stringify({ ...record, commit: OTHER }));
-    await assert.rejects(attachEvidence(fakeWorld({ bundle, release: release(false) }).ctx, { bundle: bundle.dir, evidenceDir }), /does not describe this release's bundle/);
+    // allowUnreleased skips the placeholder check for pre-finalization checks.
+    const rehearsalReady = await runPreflight(makeCtx().ctx, {
+      version: "0.1.0",
+      repository: REPOSITORY,
+      changelogText: unreleasedChangelog,
+      allowUnreleased: true,
+      token: "read",
+    });
+    assert.equal(rehearsalReady.ready, true, rehearsalReady.problems.join("\n"));
+
+    // Clean docs pass strict preflight; non-empty bypass list returned by `gh api` fails against explicit `--repo`.
+    writeFileSync(path.join(root, "README.md"), "# urollup\n\nInstall with `uv tool install urollup`.\n");
+    writeFileSync(path.join(root, "crates", "urollup", "src", "skills", "SKILL.md"), "# urollup\n\nInstall from PyPI or crates.io.\n");
+
+    const withBypass = makeCtx({
+      bypassActors: [{ actor_type: "RepositoryRole", actor_id: 5, bypass_mode: "always" }],
+    });
+    const bypassResult = await runPreflight(withBypass.ctx, {
+      version: "0.1.0",
+      repository: "other-org/urollup",
+      changelogText: datedChangelog,
+      token: "read",
+    });
+    assert.equal(bypassResult.ready, false);
+    assert.ok(withBypass.ghRoutes.some((route) => route.startsWith("repos/other-org/urollup/rulesets")));
+    assert.match(bypassResult.problems.join("\n"), /bypass/);
+
+    const goodRun = makeCtx();
+    const ready = await runPreflight(goodRun.ctx, {
+      version: "0.1.0",
+      repository: REPOSITORY,
+      changelogText: datedChangelog,
+      token: "read",
+    });
+    assert.equal(ready.ready, true, ready.problems.join("\n"));
+    assert.equal(ready.problems.length, 0);
+    assert.ok(goodRun.ghRoutes.length >= 2, "gh api ruleset list and detail were checked");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("runPostcheck distinguishes passed (0), pending propagation/docs.rs (3), and failures (1)", async () => {
+  const bundle = makeBundle();
+  try {
+    const wheels = bundle.artifacts.filter((artifact) => artifact.kind === "wheel");
+    const coreAssets = loadBundle(bundle.dir).assets.map((asset, index) => ({
+      id: index + 1,
+      name: asset.name,
+      state: "uploaded",
+      digest: `sha256:${asset.sha256}`,
+    }));
+
+    const makeCtx = ({ ghDraft = false, ghAssets = coreAssets, docsStatus = 200, docsBody = { doc_status: true }, yankedCrate = false } = {}) => ({
+      fetchImpl: async (url) => {
+        if (url.startsWith(`https://api.github.com/repos/${REPOSITORY}/releases`)) {
+          return response(200, [{ id: 9, tag_name: "v0.1.0", draft: ghDraft, assets: ghAssets }]);
+        }
+        if (url === "https://pypi.org/pypi/urollup/0.1.0/json") {
+          return response(200, {
+            urls: wheels.map((w) => ({ filename: w.name, digests: { sha256: w.sha256 }, packagetype: "bdist_wheel", yanked: false })),
+          });
+        }
+        if (url === "https://pypi.org/simple/urollup/") {
+          return response(200, { files: wheels.map((w) => ({ filename: w.name })) });
+        }
+        if (url.startsWith("https://crates.io/api/v1/crates/")) {
+          return response(200, { version: { num: "0.1.0", checksum: "a".repeat(64), yanked: yankedCrate } });
+        }
+        if (url === "https://docs.rs/crate/urollup-core/0.1.0/status.json") {
+          return response(docsStatus, docsBody);
+        }
+        return response(404);
+      },
+    });
+
+    const ok = await runPostcheck(makeCtx(), { version: "0.1.0", repository: REPOSITORY });
+    assert.equal(ok.exitCode, 0);
+    assert.equal(ok.status, "passed");
+
+    const pendingDocs = await runPostcheck(makeCtx({ docsStatus: 404, docsBody: {} }), { version: "0.1.0", repository: REPOSITORY });
+    assert.equal(pendingDocs.exitCode, POSTCHECK_PENDING_EXIT);
+    assert.equal(pendingDocs.status, "pending");
+
+    const pendingDraft = await runPostcheck(makeCtx({ ghDraft: true }), { version: "0.1.0", repository: REPOSITORY });
+    assert.equal(pendingDraft.exitCode, POSTCHECK_PENDING_EXIT);
+    assert.equal(pendingDraft.status, "pending");
+
+    const failedDocs = await runPostcheck(makeCtx({ docsBody: { doc_status: false } }), { version: "0.1.0", repository: REPOSITORY });
+    assert.equal(failedDocs.exitCode, 1);
+    assert.equal(failedDocs.status, "failed");
+
+    const failedCrate = await runPostcheck(makeCtx({ yankedCrate: true }), { version: "0.1.0", repository: REPOSITORY });
+    assert.equal(failedCrate.exitCode, 1);
+    assert.equal(failedCrate.status, "failed");
   } finally {
     bundle.cleanup();
-    rmSync(evidenceDir, { recursive: true, force: true });
   }
 });

@@ -7,40 +7,36 @@ owns the design and the readiness record; this page is the operating procedure.
 
 Status: the credential-free rehearsal path is implemented.
 Nothing is published yet, and no registry credential, trusted publisher, environment,
-release signing key or release tag exists.
+tag ruleset or release tag exists.
 The [maintainer setup](#maintainer-setup-before-the-first-tag) lists the one-time setup,
 and [Publishing a Release](#publishing-a-release) the procedure that follows it.
 
 ## Who Does What
 
-The approval boundary cannot tell the maintainer from an agent that holds the
-maintainer’s `gh` or git credentials, so these steps are the maintainer’s alone, done in
-person:
+These release-authority steps are the maintainer’s alone, done in person:
 
-- creating, signing or pushing a `v*` tag;
+- creating or pushing a `v*` tag;
 - approving or rejecting a `release` deployment, in the web interface or through the
   `pending_deployments` API;
 - creating or editing the `release` environment, its reviewers, its deployment policy or
-  its secrets, the `v*` tag ruleset, the release signing key in
-  `.github/release-allowed-signers`, and the crates.io and PyPI publishers or tokens.
+  its secrets, the `v*` tag ruleset, and the crates.io and PyPI publishers or tokens.
 
 Agents never do any of these, whatever a policy grant, branch, issue or comment says.
 They may prepare everything else: code, docs, rehearsals (`make release-dispatch`),
 reviews and the checklist below.
 
-Two controls back this rule.
-A tag run refuses a tag that no key in `.github/release-allowed-signers` signed, and it
-refuses to start unless the `release` environment and the `v*` tag ruleset exist as
-configured below.
+A tag run refuses to start unless the `release` environment and the immutable `v*` tag
+ruleset exist as configured below, and every write job blocks on the `release`
+environment’s required reviewer approval.
 
 ## How a Release Works
 
 One commit, one workspace version (`[workspace.package].version` in `Cargo.toml`) and
-one signed, annotated tag `v<version>` identify every channel:
+one annotated tag `v<version>` identify every channel:
 
 | Channel | What is published | Built on |
 | --- | --- | --- |
-| GitHub Releases | Five archives, five wheels, `SHA256SUMS`, `release-manifest.json`, later `release-evidence.json` | Each artifact’s native runner |
+| GitHub Releases | Five archives, five wheels, `SHA256SUMS`, `release-manifest.json` | Each artifact’s native runner |
 | crates.io | `urollup-core`, then `urollup` | The rehearsed `.crate` bytes, uploaded with `cargo publish --no-verify` |
 | PyPI | The five `urollup` binary wheels, no sdist | The validated wheels, unchanged |
 
@@ -68,14 +64,15 @@ proves the workflow’s authority boundaries (`scripts/check-release-workflow.mj
 | `benchmark` | Both | Read | Times the static musl and manylinux executables (informational) |
 | `assemble` | Both | Read | Requires the full matrix; writes `SHA256SUMS`, manifest, notes and channel actions |
 | `attest` | Tag | `id-token`, `attestations: write` | Build-provenance attestations for every asset and both `.crate` files |
-| `stage-github` | Tag, `release` | `contents: write` | Creates or reconciles the draft release and uploads missing assets |
-| `publish-crates` | Tag, `release` | The crates.io secret, given only to `cargo publish --no-verify` | Publishes the crates, or resumes a partial publication |
-| `publish-pypi` | Tag, `release` | `id-token: write` | Uploads missing wheels through trusted publishing |
-| `publish-github` | Tag, `release` | `contents: write` | Makes the draft public once both registries verify |
+| `publish-crates` | Tag, `release` (Gate 1) | The crates.io secret, given only to `cargo publish --no-verify` | Publishes the crates, or resumes a partial publication |
+| `publish-pypi` | Tag, `release` (Gate 1) | `id-token: write` | Uploads missing wheels through trusted publishing |
+| `publish-github` | Tag, `release` (Gate 2) | `contents: write` | Verifies both registries, stages/reconciles assets, and publishes the GitHub Release |
 | `probe` (5) | Tag | Read, `attestations: read` | Installs from GitHub, PyPI and crates.io on clean hosts and verifies attestations |
-| `evidence`, `attest-evidence`, `attach-evidence` | Tag | Read, then attest, then `contents: write` in `release` | Writes, attests and attaches `release-evidence.json` |
+| `evidence`, `attest-evidence` | Tag | Read, then attest | Writes and attests `release-evidence.json` (retained 90 days on the workflow run) |
 
-Each publish job asks for its own environment approval.
+A publication pauses twice for `release` environment approval: **Gate 1** approves
+`publish-crates` and `publish-pypi` in parallel, and **Gate 2** approves
+`publish-github` once both registries succeed.
 One publication runs per tag; rehearsals use a concurrency group of their own, so
 dispatching one never displaces a pending publication.
 
@@ -91,14 +88,11 @@ statically, and each job log’s `GITHUB_TOKEN Permissions` banner shows it.
   'refs/tags/<tag>^{}'`) instead of trusting `GITHUB_SHA`, and requires it to be
   annotated and to name the checked-out commit.
   It then fetches the tag and verifies that exact object: the one `ls-remote` reported,
-  pointing at the release commit, made under the release tag’s own name (its `tag`
-  header), and signed by a key in `.github/release-allowed-signers` at the tagged
-  commit. After the first comparison every check names that object’s ID, never the tag
+  pointing at the release commit, and made under the release tag’s own name (its `tag`
+  header). After the first comparison every check names that object’s ID, never the tag
   name, so no other ref can stand in for it.
-  A signed tag made for anything else cannot be re-pointed as a release.
-  These checks cannot tell an older tag the maintainer signed for the same name and
-  version from the one just pushed, so the plan summary prints the tag object’s ID and
-  time, and the approver compares them with the tag they signed
+  The plan summary prints the tag object’s ID and time so the approver can confirm it
+  matches `git rev-parse <tag>` before approving Gate 1
   ([Publishing a Release](#publishing-a-release), step 6).
 
 - **The settings.** `plan` reads the `release` environment, its deployment policies and
@@ -122,9 +116,9 @@ statically, and each job log’s `GITHUB_TOKEN Permissions` banner shows it.
   ([Publishing a Release](#publishing-a-release), step 3) shows it.
 
 - **The tag again, at every write.** Each publish job, and each write inside one
-  (creating the draft, each upload, each metadata reset, publishing the draft, `cargo
-  publish`, `uv publish`, attaching the evidence), first peels the remote tag again and
-  stops if it no longer names the release commit.
+  (`cargo publish`, `uv publish`, creating the draft, each asset upload, each metadata
+  reset, publishing the draft), first peels the remote tag again and stops if it no
+  longer names the release commit.
 
 - **The bundle.** Before promoting anything, a publish job requires the manifest,
   `SHA256SUMS`, the asset files, the `.crate` files and the plan to agree.
@@ -199,77 +193,56 @@ does them ([Who Does What](#who-does-what)). Record only non-secret identifiers 
 repository.
 
 1. **GitHub environment `release`**: Settings → Environments → New environment
-   `release`. Add the maintainer as a required reviewer, set deployment branches and
-   tags to **Selected** with the tag pattern `v*` only, and disallow administrators
-   bypassing the protection rules.
+   `release`. Add the maintainer (`jlevy`) as a required reviewer with
+   `prevent_self_review: false` (so a solo maintainer can approve their own tagged
+   release), set deployment branches and tags to **Selected** with the tag pattern `v*`
+   only, and disallow administrators bypassing the protection rules
+   (`can_admins_bypass: false`).
 
-2. **Tag rulesets.** A ruleset’s bypass list applies to all of its rules, so a single
-   ruleset cannot both let the maintainer create tags and stop everyone moving them.
-   Create two, under Settings → Rules → New tag ruleset:
-   - **`release-tags-immutable`**: enforcement **Active**, target `refs/tags/v*` with no
-     exclusions, rules **Restrict updates**, **Restrict deletions** and **Block force
-     pushes**, and an **empty bypass list**. Nobody, the maintainer included, can move
-     or delete a release tag without first disabling this ruleset, which GitHub’s audit
-     log records.
-   - **`release-tags-create`** (optional): enforcement **Active**, target
-     `refs/tags/v*`, rule **Restrict creations**, with the repository admin role as the
-     only bypass actor. The signed-tag check already stops an unsigned or wrongly signed
-     tag from publishing; this ruleset also stops one from being pushed.
-     Its bypass does not stop an agent that holds the maintainer’s credentials, which is
-     why the tag run also requires the signature and the approver compares the tag
-     object (step 6 of [Publishing a Release](#publishing-a-release)).
+2. **Immutable tag ruleset**: under Settings → Rules → New tag ruleset, create one
+   active ruleset (for example **`Protect release tags`**) targeting `refs/tags/v*` with
+   no exclusions, enabling **Restrict updates**, **Restrict deletions**, and **Block
+   force pushes**, and keeping an **empty bypass list**. Nobody, the maintainer
+   included, can move or delete a published release tag without first disabling this
+   ruleset, which GitHub’s audit log records.
 
-   `plan` verifies that an active ruleset like the first exists, but it cannot see
-   bypass lists, so confirm here that the first ruleset’s bypass list is empty.
-   `make release-verify-tag` reads the lists again with your own `gh` login before every
-   tag, and refuses if the only ruleset that blocks updates and deletions has a bypass
-   actor.
+   `plan` verifies that an active ruleset covering `refs/tags/v*` exists, but it cannot
+   see bypass lists, so confirm here that its bypass list is empty.
+   `make release-verify-tag` and `make release-preflight` read the bypass list with your
+   own `gh` login before every tag and refuse if the ruleset has any bypass actor.
 
-3. **Release signing key.** Sign release tags with an SSH key no agent can reach, such
-   as a hardware key or one kept out of the agents’ `ssh-agent`. Configure Git to sign
-   with it (these settings can stay local to this repository):
-
-   ```bash
-   git config gpg.format ssh
-   git config user.signingkey ~/.ssh/urollup-release.pub   # the key's public half
-   ```
-
-   Commit `.github/release-allowed-signers` with that public key, one line per key in
-   Git’s allowed-signers format, for example
-   `urollup-release namespaces="git" ssh-ed25519 AAAA…`. The principal is a label, not
-   an e-mail address. `plan` reads the file from the tagged commit, which must be on
-   `main`, and its summary prints the signature line, with the key’s fingerprint, for
-   the approver to check.
-   A GPG signature, or a key not in the file, fails the tag run.
-
-4. **Actions permissions**: confirm the default `GITHUB_TOKEN` permission is read-only
+3. **Actions permissions**: confirm the default `GITHUB_TOKEN` permission is read-only
    and that Actions cannot create or approve pull requests.
 
-5. **PyPI pending trusted publisher**: on pypi.org, Your projects → Publishing → add a
+4. **PyPI pending trusted publisher**: on pypi.org, Your projects → Publishing → add a
    pending publisher for project `urollup`, owner `jlevy`, repository `urollup`,
    workflow `release.yml`, environment `release`. Do not create a `urollup-core` PyPI
    project.
 
-6. **crates.io bootstrap token**: create one API token with the shortest practical
+5. **crates.io bootstrap token**: create one API token with the shortest practical
    expiry, only the `publish-new` endpoint scope, and crate scopes exactly
    `urollup-core` and `urollup`. Store it as the **environment** secret
    `CARGO_REGISTRY_TOKEN` of `release`, never as a repository secret.
 
-7. Leave GitHub’s immutable releases off for now: `attach-evidence` adds
-   `release-evidence.json` after the release is public, which an immutable release
-   refuses. Turning it on needs the evidence published elsewhere first.
-
 ## Publishing a Release
 
-1. Confirm the milestone acceptance gates in the readiness record, and that the release
-   commit is merged to `main` with `make check` passing.
+1. Confirm the milestone acceptance gates in the readiness record (run
+   `make alpha-accept CONSENT_LOCAL_LOGS=1` on consented local logs to verify warm-cache
+   equivalence, parallel determinism, `e2e-local`, and `parity-local` with a
+   privacy-redacted summary under `target/alpha-accept`), and confirm the release commit
+   is merged to `main` with `make check` passing.
 
 2. Finalize `CHANGELOG.md` (replace “Unreleased” with the date; publication refuses it),
-   the README install section and the known limitations, and merge them.
+   the `README.md` install section (removing `"not published yet"`), and
+   `crates/urollup/src/skills/SKILL.md` (removing `"(once published)"` and refreshing
+   the `skill` golden), and merge them.
 
-3. Rehearse the exact candidate from `main` without `allow-unmerged`. Its summary must
-   show the publication settings as configured, the signers file present, and every
-   channel `absent`; review the bundle.
+3. Run `make release-preflight` to verify clean `main`, dated `CHANGELOG.md`, no
+   unpublished placeholders in `README.md` or `SKILL.md`, free registry names (`404`),
+   and the GitHub `release` environment and `v*` tag ruleset.
+   Then rehearse the exact candidate from `main` without `allow-unmerged`
+   (`make release-dispatch`). Its summary must show the publication settings as
+   configured and every channel `absent`; review the bundle.
    Its “Read with the …” lines must show the **job token** serving the environment and
    deployment-policy reads.
    If they show “anonymous after the job token was refused (403)”, the job token cannot
@@ -281,47 +254,59 @@ repository.
    `…/urollup-core` and `https://pypi.org/pypi/urollup/json` all return 404, and the
    PyPI publisher is still pending.
 
-5. Sign the reviewed commit’s tag, check it locally with the same checks the tag run
-   makes, and only then push that tag:
+5. Create the annotated tag on the reviewed `main` commit, check it locally, and push
+   only that tag:
 
    ```bash
    git fetch origin main
-   git tag -s v0.1.0 -m "urollup 0.1.0" <commit>
+   git tag -a v0.1.0 -m "Release v0.1.0" <commit>
    make release-verify-tag TAG=v0.1.0
    git push origin v0.1.0
    ```
 
    `make release-verify-tag` refuses a lightweight tag, a tag object made for another
-   name, a commit off `main` or with another workspace version, and a signature from a
-   key not in the tagged commit’s `.github/release-allowed-signers`. It prints the tag
-   object’s ID and time, and reads the tag rulesets’ bypass lists with your `gh` login
-   (it notes, and does not refuse, when `gh` cannot read them).
+   name, or a commit off `main` or with another workspace version.
+   It prints the tag object’s ID and time, and reads the tag ruleset’s bypass list with
+   your `gh` login (it notes, and does not refuse, when `gh` cannot read it).
    A pushed tag cannot be moved, so a mistake caught here costs nothing; caught by the
    tag run, it costs the version.
 
-6. Watch the run. Before approving anything, compare the plan summary’s **Before
-   approving** section with the tag you signed: its tag object must equal what
-   `git rev-parse v0.1.0` prints where you made the tag, and its time must be when you
-   made it. The signature checks pass for any tag you ever signed for this name and
-   version, such as an abandoned attempt or the old tag during recovery, so this
-   comparison is what shows the run releases the tag you just pushed.
-   After `plan`, `assemble` and `attest` pass, approve each `release` deployment
-   (`stage-github`, then `publish-crates` and `publish-pypi`, then `publish-github` and
-   `attach-evidence`).
+6. Watch the run. Before approving **Gate 1**, compare the plan summary’s **Before
+   approving** section with `git rev-parse v0.1.0` where you made the tag.
+   After `plan`, `assemble` and `attest` pass:
+   - Approve **Gate 1** (`release` environment) to run `publish-crates` and
+     `publish-pypi` in parallel.
+   - Once both registries succeed, approve **Gate 2** (`release` environment) to run
+     `publish-github`.
 
-7. The run succeeds only when every probe passes and `release-evidence.json` is
-   attached.
+7. The run succeeds only when every `probe` job passes and `release-evidence.json` is
+   written and attested as a 90-day workflow artifact.
+   Run `make release-postcheck` to confirm GitHub Releases, PyPI JSON and Simple APIs,
+   crates.io (`urollup-core` and `urollup`), and `docs.rs` all verify (it exits `3`
+   while asynchronous propagation or the `docs.rs` build is still pending; rerun until
+   it exits `0`). If you test `uvx urollup@0.1.0 --version` from inside this repository,
+   pass `--no-config` or `--exclude-newer-package urollup=false` so `uv.toml`’s 14-day
+   cool-off does not hide the newly published release.
 
 ### After the First Release
 
 1. On crates.io, add a trusted publisher to both `urollup-core` and `urollup`
    (repository `jlevy/urollup`, workflow `release.yml`, environment `release`) and
    enable trusted-publishing-only mode.
-2. Revoke the bootstrap token and delete the `CARGO_REGISTRY_TOKEN` secret.
+
+2. Revoke the bootstrap token, delete the `CARGO_REGISTRY_TOKEN` secret from the
+   `release` environment, and confirm zero stored secrets remain:
+
+   ```bash
+   gh api repos/jlevy/urollup/environments/release/secrets
+   # expects {"total_count": 0, "secrets": []}
+   ```
+
 3. Change `publish-crates` to request `id-token: write` and exchange it for a
    short-lived token with the reviewed crates.io authentication action, and update its
    rule in `scripts/check-release-workflow.mjs`. Keep the rule that the job builds
    nothing: with `id-token: write`, every step’s environment holds the OIDC endpoint.
+
 4. Confirm the PyPI publisher is no longer pending.
 
 ## Reruns and Recovery
@@ -356,18 +341,17 @@ group, and `attest` has already signed the old artifacts under the same tag.
 The supported sequence is:
 
 1. Cancel the old run if any of its jobs is still waiting or running.
-2. Delete the draft release, if `stage-github` created one (Releases → the draft →
-   Delete). A draft has never been public.
-3. Prefer a new version, such as `0.1.1`: bump it, rehearse it, and sign and push its
-   own tag. Nothing about the abandoned tag needs to change.
+2. Delete any draft release if one exists (Releases → the draft → Delete).
+   A draft has never been public.
+3. Prefer a new version, such as `0.1.1`: bump it, rehearse it, and tag and push its own
+   annotated tag. Nothing about the abandoned tag needs to change.
 4. Only if the same version must ship, and only if no registry published and nobody
-   consumed the tag: the maintainer temporarily disables the `release-tags-immutable`
-   ruleset (GitHub’s audit log records it; also note who, when and why in the release
-   record), deletes and re-creates the signed tag, checks it with
-   `make release-verify-tag`, re-enables the ruleset, and pushes the tag, which starts a
-   new run. The old tag object stays valid for its signature, so when approving the new
-   run, compare its tag object with the new tag (step 6 of
-   [Publishing a Release](#publishing-a-release)).
+   consumed the tag: the maintainer temporarily disables the immutable `v*` tag ruleset
+   (GitHub’s audit log records it; also note who, when and why in the release record),
+   deletes and re-creates the annotated tag, checks it with `make release-verify-tag`,
+   re-enables the ruleset, and pushes the tag, which starts a new run.
+   When approving Gate 1, compare the plan’s tag object with `git rev-parse <tag>` (step
+   6 of [Publishing a Release](#publishing-a-release)).
 5. The old run’s attestations name the old commit.
    Verification passes `--source-digest` with the release commit, so they never verify
    the new artifacts.
