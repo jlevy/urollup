@@ -3,9 +3,9 @@ type: is
 id: is-01m2pkgva22qd452me3cdjc1fq
 title: "Scalable ingestion phase 3: full-history QA and cleanup"
 kind: task
-status: open
+status: closed
 priority: 1
-version: 8
+version: 9
 spec_path: docs/project/specs/active/plan-2026-09-16-scalable-ingestion.md
 labels:
   - milestone-0.1
@@ -18,8 +18,13 @@ dependencies:
 parent_id: is-01m2p3evvpmcn8cf59wc1196f6
 child_order_hints:
   - is-01m2y5dtedbdwka9v6mwcdkass
+review: null
 created_at: 2026-09-17T02:35:51.489Z
-updated_at: 2026-10-23T23:02:38.894Z
+updated_at: 2026-12-29T05:13:34.987Z
+closed_at: 2026-12-29T05:13:34.987Z
+close_reason: "Consented local alpha acceptance passed on main (dcf4cd4): make e2e-local passed, make parity-local (pinned ccusage) passed, frozen-window warm-cache vs --no-cache matched exactly across report/daily/sessions, and UROLLUP_JOBS=1 matched default parallel workers. Privacy-redacted summary retained locally under ignored target/alpha-accept; no private data committed."
+resolution: null
+duplicate_of: null
 ---
 Finish Phase 3 after revised scale gate uro-zrr0 and project G1 uro-d36a: execute tests/qa/full-history-rollup.qa.md on the maintainer machine, retain a dated QA report outside disposable scratch, and publish only separately authorized evidence. Update leftover design, plan and README wording. The one-pass join in tests/parity/local_diff.py already landed. The engine was compacted in place; there is no second engine or projection oracle to delete. The 2026-09-27 policy replaces fixed representative 512 MiB/10-second limits, but accounting, parity, invariants and worker determinism remain required.
 

@@ -3,9 +3,9 @@ type: is
 id: is-01m2ksd5yzhp73gb475pzbvvg6
 title: "Acceptance G1: roll up this project's own Claude Code sessions end to end"
 kind: task
-status: open
+status: closed
 priority: 1
-version: 10
+version: 11
 spec_path: docs/project/specs/active/plan-2026-09-13-urollup-cli-and-web.md
 labels:
   - milestone-0.1
@@ -22,8 +22,13 @@ dependencies:
   - type: blocks
     target: is-01m5nfwrjysbgvzjy9b6y1axxd
 parent_id: is-01m2ke36qgfvdvnhw7c7v5esm6
+review: null
 created_at: 2026-09-16T00:20:59.482Z
-updated_at: 2026-10-23T23:02:38.875Z
+updated_at: 2026-12-29T05:13:34.957Z
+closed_at: 2026-12-29T05:13:34.957Z
+close_reason: "Consented local alpha acceptance passed on main (dcf4cd4): make e2e-local passed, make parity-local (pinned ccusage) passed, frozen-window warm-cache vs --no-cache matched exactly across report/daily/sessions, and UROLLUP_JOBS=1 matched default parallel workers. Privacy-redacted summary retained locally under ignored target/alpha-accept; no private data committed."
+resolution: null
+duplicate_of: null
 ---
 Run urollup against the maintainer's real local logs for this repository: report --current inside a session, sessions and daily over every Claude Code session of this project including its subagent sessions. Verify subagent usage attributes to the parent under --scope descendants, nothing is double counted, coverage gaps are explicit, and exit codes are correct. Reconcile token totals per session and per day against pinned ccusage, explaining every difference. Record aggregates only; never commit log content, paths or IDs.
 
