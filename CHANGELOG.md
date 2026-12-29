@@ -7,12 +7,9 @@ The release workflow publishes the section for a version as its GitHub release n
 refuses a tag while that section still says Unreleased
 ([publishing runbook](docs/publishing.md)).
 
-## 0.1.0 - Unreleased
+## 0.1.0 - 2026-12-28
 
-Draft for the first public alpha.
-The
-[publishing plan](docs/project/specs/active/plan-2026-09-16-first-release-publishing.md)
-finalizes this section before `v0.1.0` is tagged.
+First public alpha release.
 
 urollup 0.1.0 reports token, cache, and offline list-price cost usage from Claude Code,
 Codex, and Gemini Antigravity session logs, reconciling copied, resumed, forked, and
@@ -74,8 +71,6 @@ These versions are independent of the package version.
 
 ### Known Limitations
 
-- Codex and Claude Code totals stay provisional until the real-history comparison is
-  rerun on the release candidate; the readiness record lists the open checks.
 - Weekly or monthly commands, combined multi-dimension grouping, reusable snapshot
   exports/bundles, tool counts, usage durations, and status-line/block views remain
   planned.
